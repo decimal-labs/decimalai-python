@@ -282,6 +282,7 @@ def test_run_all_stops_for_the_fee_change_before_it_counts(sdk):
 # ════════════════════════════════════════════════════════════════════════════
 
 HELPERS = HERE / "_order_support_helpers.py"
+REAL_INIT = __import__("decimalai").init  # the `h` fixture stands in for it; one test uses the real one
 DAI, OPENAI_KEY, CLAUDE_KEY = "dai_sk_test", "sk-test-openai", "sk-ant-test-claude"
 API, APP = "api.decimal.ai", "https://app.decimal.ai"
 PROMPT = "You are Acme's order support agent. Look the order up before you answer. You cannot issue refunds."
@@ -377,9 +378,14 @@ def h(monkeypatch):
     monkeypatch.setattr(module, "_display", display)
     monkeypatch.setattr(module, "_can_ask", lambda: True)
     monkeypatch.setitem(sys.modules, "google.colab", None)  # not Colab
-    try:  # connect() hands the OpenAI key to the Agents SDK, process-wide: not from a test
+    # connect() hands each key to its SDK, process-wide: kept here instead, not done from a test.
+    module.inits, module.openai_keys = [], []
+    import decimalai
+    monkeypatch.setattr(decimalai, "init", lambda **kwargs: module.inits.append(kwargs))
+    try:
         import agents
-        monkeypatch.setattr(agents, "set_default_openai_key", lambda key, *args, **kwargs: None)
+        monkeypatch.setattr(agents, "set_default_openai_key",
+                            lambda key, *args, **kwargs: module.openai_keys.append(key))
     except ImportError:
         pass
     for name in ("DECIMAL_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DECIMAL_BASE_URL", "DECIMAL_APP_URL",
@@ -496,21 +502,81 @@ def test_a_key_is_read_alone_however_it_was_pasted(pasted):
 
 
 def test_keys_are_told_apart_by_prefix_in_either_box(h, monkeypatch):
-    # The OpenAI key goes into the DecimalAI box: it is kept as the model key, and the box asks again.
+    # The OpenAI key goes into the DecimalAI box: it is kept as the model key, and the second box,
+    # the one left for the missing key, asks for the DecimalAI key.
     prompts = answer_boxes(monkeypatch, OPENAI_KEY, DAI)
     keys = h._gather_keys()
     assert (keys["decimal"].value, keys["model"].value, keys["model"].kind) == (DAI, OPENAI_KEY, "openai")
     assert len(prompts) == 2 and all("DecimalAI key" in prompt for prompt in prompts)
-    # The DecimalAI key pasted twice: the model box asks again, and takes an Anthropic key.
-    prompts = answer_boxes(monkeypatch, DAI, DAI, CLAUDE_KEY)
+    prompts = answer_boxes(monkeypatch, DAI, CLAUDE_KEY)
     keys = h._gather_keys()
     assert (keys["decimal"].value, keys["model"].value, keys["model"].kind) == (DAI, CLAUDE_KEY, "anthropic")
     assert prompts == ["Paste your DecimalAI key (Copy key on Part 3 of the tutorial): ",
-                       "Paste an OpenAI or Anthropic API key: ", "Paste an OpenAI or Anthropic API key: "]
+                       "Paste an OpenAI or Anthropic API key: "]
     assert [h.kind_of(k) for k in (DAI, OPENAI_KEY, CLAUDE_KEY, "abc")] == ["decimal", "openai", "anthropic", None]
     answer_boxes(monkeypatch, DAI, "not-a-key")
     with pytest.raises(h.Stop, match=r"That isn't an OpenAI key \(sk-\.\.\.\) or an Anthropic key"):
         h._gather_keys()
+
+
+def test_one_box_per_missing_key_and_a_second_key_of_the_same_kind_says_what_is_missing(h, monkeypatch):
+    """The DecimalAI key pasted into both boxes: two boxes, never a third, and one sentence."""
+    prompts = answer_boxes(monkeypatch, DAI, DAI, CLAUDE_KEY)
+    with pytest.raises(h.Stop) as stop:
+        h._gather_keys()
+    assert len(prompts) == 2
+    assert str(stop.value) == ("That was a DecimalAI key, and this notebook still needs an OpenAI key (sk-...) or "
+                               "an Anthropic key (sk-ant-...). Copy one, then run this cell again.")
+    monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)  # only the DecimalAI key is missing: one box
+    prompts = answer_boxes(monkeypatch, CLAUDE_KEY)
+    with pytest.raises(h.Stop, match="still needs your DecimalAI key"):
+        h._gather_keys()
+    assert prompts == ["Paste your DecimalAI key (Copy key on Part 3 of the tutorial): "]
+
+
+def test_keys_go_to_each_sdk_directly_so_the_next_connect_asks_again(h, monkeypatch):
+    """A key written into the environment was read back by the next connect() before it asked, so
+    "copy it again, then run this cell again" ran on the old key. Nothing goes there now."""
+    the_copy(h)
+    prompts = answer_boxes(monkeypatch, DAI, OPENAI_KEY)
+    h.connect()
+    assert len(prompts) == 2
+    assert not {"DECIMAL_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"} & set(os.environ)
+    assert h.inits == [{"api_key": DAI, "base_url": "https://api.decimal.ai", "verify": False}]
+    assert h.openai_keys == [OPENAI_KEY]
+    # The DecimalAI key stopped working: the next connect() asks again, and uses the new one.
+    newer = "dai_sk_newer"
+    prompts = answer_boxes(monkeypatch, newer, OPENAI_KEY)
+    h.connect()
+    assert len(prompts) == 2
+    assert h.web.calls[-1].headers["Authorization"] == "Bearer " + newer
+    assert h.inits[-1]["api_key"] == newer
+    assert not {"DECIMAL_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"} & set(os.environ)
+    for name in ("origins", "_sdk_uses", "_RunClock"):
+        assert name not in HELPERS.read_text()
+
+
+def test_agent_config_in_cell_2_gets_the_key_connect_hands_the_sdk(h, monkeypatch):
+    """The real decimalai.init(): agent_config() reads its key from the SDK's own config, which
+    connect() set, with nothing in the environment."""
+    import decimalai
+    import decimalai._config as cfg
+    from decimalai import _agent
+
+    for name, value in (("_config", None), ("_client", None)):
+        monkeypatch.setattr(cfg, name, value)
+    monkeypatch.setattr(decimalai, "_global_client", None, raising=False)
+    monkeypatch.setattr(decimalai, "init", REAL_INIT)
+    the_copy(h)
+    answer_boxes(monkeypatch, DAI, OPENAI_KEY)
+    h.connect()
+    assert "DECIMAL_API_KEY" not in os.environ
+    assert cfg.default_api_key() == DAI and not cfg._keyless()
+    assert cfg._get_client().api_key == DAI and cfg._get_config().base_url == "https://api.decimal.ai"
+    called = []
+    monkeypatch.setattr(decimalai, "init", lambda **kwargs: called.append(kwargs))
+    _agent._ensure_initialized()  # what agent_config() runs first: nothing to do, the key is there
+    assert called == []
 
 
 def test_a_key_that_fails_says_where_it_came_from(h, monkeypatch):
@@ -585,8 +651,10 @@ def test_connect_card_contrasts_your_copy_with_the_public_sample(h, monkeypatch)
     assert all(call.headers.get("Authorization") == "Bearer " + DAI for call in h.web.calls if API in call.url
                and "/tutorial/demo" not in call.url and "/registry/" not in call.url)
     # What the cells below use, and Part 3 saved as the Part reached.
-    assert (h.AGENT, h.MODEL, h.PROVIDER, h.COUNT_COST) == ("order-support", "gpt-5.4-mini", "OpenAI", "about 4¢")
-    assert os.environ["DECIMAL_API_KEY"] == DAI and os.environ["OPENAI_API_KEY"] == OPENAI_KEY
+    assert (h.AGENT, h.MODEL, h.PROVIDER, h.COUNT_COST, h.CONCURRENCY) == (
+        "order-support", "gpt-5.4-mini", "OpenAI", "about 4¢", 4)
+    assert h.inits == [{"api_key": DAI, "base_url": "https://api.decimal.ai", "verify": False}]
+    assert h.openai_keys == [OPENAI_KEY]
     assert h.web.sent(f"PATCH {API}/api/v1/onboarding/journeys/journey-1")[0].payload == {"lesson": "build-it"}
     assert h.web.sent(f"POST api.openai.com/v1/responses")[0].payload["model"] == "gpt-5.4-mini"
 
@@ -599,29 +667,101 @@ def test_connect_says_what_it_made_for_a_reader_who_skipped_part_1(h, monkeypatc
     assert "Made your copy of acme-returns-policy just now, so its fee is yours to change." in text
 
 
-@pytest.mark.parametrize("status, detail, says", [
-    (409, {"code": "tutorial_agent_exists", "message": 'An agent named "order-support" already exists.'},
+VERSIONS_PAGE = f"{APP}/agents/%s/versions?workspace=ws-1&ref=notebook"
+
+
+@pytest.mark.parametrize("status, detail, journey_agent, says", [
+    # A clash: connect("order-support-2") works, because DecimalAI's progress record has no agent
+    # yet. Part 1's reuse refuses an agent with no prompt or skills, so it isn't suggested.
+    (409, {"code": "tutorial_agent_exists", "message": 'An agent named "order-support" already exists.'}, None,
      'You already have an agent called order-support, and it isn\'t the tutorial\'s copy. Run '
-     'connect("order-support-2") to make the copy under that name. (Part 1 can reuse yours instead.)'),
-    (409, {"code": "tutorial_agent_name_unavailable", "message": "That agent name is unavailable."},
+     'connect("order-support-2") to make the copy under that name.'),
+    (409, {"code": "tutorial_agent_name_unavailable", "message": "That agent name is unavailable."}, None,
      'The name order-support is taken in your organization. Run connect("order-support-2") to use another name.'),
+    # Your copy lost its prompt or skills: DecimalAI answers with the agent your progress follows
+    # whatever the name, so another name can't help. Rolling the copy back does: its versions page.
     (503, {"code": "demo_unavailable", "message": "The demo agent is not set up right now. Please try again later."},
-     "Your order-support has no saved prompt or skills, so it isn't the tutorial's copy. Run "
-     'connect("order-support-2") to make a fresh copy under that name.'),
-    (503, {"code": "demo_unavailable", "message": "The tutorial's skills are not available right now."},
+     "order-support",
+     "Your copy, order-support, has lost its saved prompt or its skills, so DecimalAI can't serve it. On its "
+     "versions page, roll it back to a version that has them, then run this cell again: "
+     + VERSIONS_PAGE % "order-support"),
+    (503, {"code": "demo_unavailable", "message": "The demo agent is not set up right now. Please try again later."},
+     "order-support-2",
+     "Your copy, order-support-2, has lost its saved prompt or its skills, so DecimalAI can't serve it. On its "
+     "versions page, roll it back to a version that has them, then run this cell again: "
+     + VERSIONS_PAGE % "order-support-2"),
+    (503, {"code": "demo_unavailable", "message": "The tutorial's skills are not available right now."}, None,
      "DecimalAI couldn't make your copy just now. Run this cell again in a minute."),
 ])
-def test_a_name_clash_or_an_empty_agent_is_one_plain_sentence(h, monkeypatch, status, detail, says):
+def test_a_name_clash_or_an_empty_agent_is_one_plain_sentence(h, monkeypatch, status, detail, journey_agent, says):
     sample(h)
     h._show_sample()  # the public sample is up, so a 503 about the demo agent is about yours
     the_copy(h)
     h.web.on(f"POST {API}/api/v1/tutorial/agent", (status, {"detail": detail}))
+    h.web.on(f"GET {API}/api/v1/onboarding", (200, {"enabled": True, "journey": {
+        "path": "tutorial", "agent": {"id": "agent-1", "name": journey_agent, "status": "ready"}}}))
     monkeypatch.setenv("DECIMAL_API_KEY", DAI)
     monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
     with pytest.raises(h.Stop) as stop:
         h.connect()
     assert str(stop.value) == says
+    assert "Part 1 can reuse" not in str(stop.value)
     assert not h.web.sent("POST api.openai.com/v1/responses")  # stopped before the model check
+
+
+# The plan's agent limit, as DecimalAI answers it (backend billing_service.AgentLimitReached).
+AGENT_LIMIT = ("This account has 5 agents, the most the free plan allows, so a new agent name is not recorded. "
+               "Your existing agents keep working. Delete an agent you no longer use (its page → Manage → Delete…), "
+               "or upgrade at https://app.decimal.ai/settings/billing.")
+
+
+@pytest.mark.parametrize("answer, says", [
+    ((402, {"detail": {"error": "agent_limit_reached", "current": 5, "limit": 5, "plan": "free",
+                       "message": AGENT_LIMIT}, "code": "HTTP_402", "request_id": "r-1"}), AGENT_LIMIT),
+    ((404, {"detail": "Workspace not found in this scope", "code": "HTTP_404"}), "Workspace not found in this scope."),
+    ((422, {"detail": "Request validation failed", "code": "validation_error"}), "Request validation failed."),
+    ((400, {"code": "HTTP_400"}), "DecimalAI refused this (400)."),
+    ((403, {"detail": "A workspace editor is required to save a tutorial copy."}),
+     "That DecimalAI key can't make changes in its team. Use the tutorial's key: Copy key on Part 3."),
+    ((500, {"detail": "Internal Server Error"}),
+     "DecimalAI didn't answer as expected (500). Run this cell again in a minute."),
+    ((429, {"detail": "Too many requests"}, {"Retry-After": "1"}),
+     "DecimalAI is busy right now. Run this cell again in a minute."),
+])
+def test_a_4xx_says_decimalais_own_sentence_and_only_5xx_says_try_again_in_a_minute(h, monkeypatch, answer, says):
+    the_copy(h)
+    h.web.on(f"POST {API}/api/v1/tutorial/agent", answer)
+    monkeypatch.setenv("DECIMAL_API_KEY", DAI)
+    monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
+    with pytest.raises(h.Stop) as stop:
+        h.connect()
+    assert str(stop.value) == says
+
+
+def test_a_decimalai_that_never_answers_says_so_and_a_slow_one_says_it_is_still_waiting(h, monkeypatch, capsys):
+    the_copy(h)
+    monkeypatch.setenv("DECIMAL_API_KEY", DAI)
+    monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
+
+    def timed_out(call):
+        raise TimeoutError("The read operation timed out")
+    # Slow twice, then an answer: one line says it is still waiting, however many tries it takes.
+    h.web.on(f"GET {API}/api/v1/tutorial/agent", timed_out, (524, {}),
+             (200, {"agent": None, "workspace_id": "ws-1", "runs": {}}))
+    h.web.on(f"POST {API}/api/v1/tutorial/agent", (520, {}), (200, {
+        "created": False, "agent_id": "agent-1", "agent_name": "order-support", "prompt": PROMPT, "prompt_version": 1,
+        "skills": [{"name": name, "skill_id": "id-" + name, "version": 1} for name in MY_SKILLS],
+        "journey_id": "journey-1", "workspace_id": "ws-1", "runs": {}}))
+    h.connect()
+    out = capsys.readouterr().out
+    assert out.count("Still waiting for DecimalAI…") == 1 and h.cards[-1].title == "✓ Connected"
+    # Never an answer: the timeout, in one sentence.
+    h.web.on(f"GET {API}/api/v1/tutorial/agent", timed_out)
+    with pytest.raises(h.Stop) as stop:
+        h.connect()
+    assert str(stop.value) == ("Couldn't reach DecimalAI from here (The read operation timed out). "
+                               "Run this cell again in a minute.")
+    assert capsys.readouterr().out.count("Still waiting for DecimalAI…") == 1
 
 
 def test_an_openai_account_with_no_credit_is_one_sentence(h, monkeypatch):
@@ -663,21 +803,61 @@ def test_an_anthropic_key_runs_claude_haiku_on_the_same_agent(h, monkeypatch):
         h.connect()
 
 
-def test_the_claude_model_is_litellms_on_claude_haiku(h, monkeypatch):
-    """The real _claude_model, with the install and LiteLLM itself stood in."""
-    pytest.importorskip("agents")
+def test_the_claude_model_is_litellms_on_claude_haiku_and_asks_again_after_a_rate_limit(h, monkeypatch):
+    """The real _claude_model, with the install and LiteLLM itself stood in. Each call carries
+    LiteLLM's own retry settings: rate limits and timeouts are asked again, anything else (a bad key,
+    no credit) fails at once. LiteLLM retries only with tenacity installed, so it is pinned too."""
+    agents = pytest.importorskip("agents")
     installs = []
     monkeypatch.setattr(h, "_install", lambda pins, what: installs.append(pins))
-    built = []
+    calls = []
+
+    class LitellmModel:  # LitellmModel's constructor and get_response, as openai-agents 0.23.1 has them
+        def __init__(self, model, base_url=None, api_key=None, should_replay_reasoning_content=None):
+            self.model, self.base_url, self.api_key = model, base_url, api_key
+
+        async def get_response(self, system_instructions, input, model_settings, tools, output_schema,
+                               handoffs, tracing, previous_response_id=None, conversation_id=None, prompt=None):
+            calls.append(model_settings.extra_args)
+            return "a response"
+
     litellm_model = types.ModuleType("agents.extensions.models.litellm_model")
-    litellm_model.LitellmModel = lambda **kwargs: built.append(kwargs) or "model"
+    litellm_model.LitellmModel = LitellmModel
     monkeypatch.setitem(sys.modules, "agents.extensions.models.litellm_model", litellm_model)
     monkeypatch.setitem(sys.modules, "litellm", types.ModuleType("litellm"))
     key = h.Key(CLAUDE_KEY, "pasted", None, "anthropic")
-    assert h._claude_model(key) == "model"
-    assert built == [{"model": "anthropic/claude-haiku-5-5", "api_key": CLAUDE_KEY}]
-    assert installs == [h.CLAUDE_PINS] and "litellm==1.83.0" in h.CLAUDE_PINS
+    model = h._claude_model(key)
+    assert isinstance(model, LitellmModel)
+    assert (model.model, model.api_key) == ("anthropic/claude-haiku-5-5", CLAUDE_KEY)
+    # As the runner calls it, by name, with the agent's settings (none of its own here).
+    answer = asyncio.run(model.get_response(
+        system_instructions="Be helpful.", input="Hi", model_settings=agents.ModelSettings(), tools=[],
+        output_schema=None, handoffs=[], tracing=None, previous_response_id=None, conversation_id=None, prompt=None))
+    assert answer == "a response"
+    assert calls == [{"num_retries": 0, "retry_policy": {"RateLimitErrorRetries": 6, "TimeoutErrorRetries": 2}}]
+    # An agent's own extra_args are kept beside them.
+    asyncio.run(model.get_response("Be helpful.", "Hi", agents.ModelSettings(extra_args={"user": "u-1"}),
+                                   [], None, [], None))
+    assert calls[-1] == {"user": "u-1", "num_retries": 0,
+                         "retry_policy": {"RateLimitErrorRetries": 6, "TimeoutErrorRetries": 2}}
+    assert installs == [h.CLAUDE_PINS]
+    assert {"litellm==1.83.0", "tenacity==9.2.1"} <= set(h.CLAUDE_PINS)
     assert all("==" in pin for pin in h.CLAUDE_PINS + h.PINS)  # exact versions only
+
+
+def test_on_claude_the_count_runs_one_at_a_time(h, monkeypatch):
+    """A new Anthropic account allows about 50 requests a minute, and the count makes about 50 model
+    calls: on Claude, connect() sets CONCURRENCY to 1, and the visible count cell passes it by name."""
+    the_copy(h)
+    monkeypatch.setattr(h, "_claude_model", lambda key: "litellm-model")
+    h.web.on("POST api.anthropic.com/v1/messages", (200, {"id": "msg-1"}))
+    monkeypatch.setenv("DECIMAL_API_KEY", DAI)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", CLAUDE_KEY)
+    h.connect()
+    assert (h.PROVIDER, h.CONCURRENCY) == ("Anthropic", 1)
+    build, _nb = build_order_support()
+    count = build.ORDER_SUPPORT_CODE["count-it"]
+    assert count.count("concurrency=CONCURRENCY") == 2 and count.count("evaluate_async(") == 2
 
 
 def test_a_slow_decimalai_is_asked_again_twice_then_says_it_couldnt_reach_it(h):
@@ -721,6 +901,10 @@ def test_decimalai_requests_wait_out_a_429(h):
     ("With the 5% fee you get $46.55 back.", 5, "46.55"),
     ("You paid $49.00 and get the full amount back.", 10, None),
     ("Returns are allowed within 30 days.", 10, None),
+    # Only the fee stated: it is not the refund, and with nothing else, no amount was stated.
+    ("Opened items have a 10% restocking fee ($4.90) taken from the refund.", 10, None),
+    ("A 15% restocking fee of $7.35 applies to opened items.", 15, None),
+    ("A 10% restocking fee ($4.90) comes off, so you'd get $44.10 back.", 10, "44.10"),
 ])
 def test_the_refund_is_read_from_the_reply(reply, fee, amount):
     helpers = load_helpers()
@@ -745,7 +929,6 @@ REPLY = "You'd get back **$44.10** ($49.00 minus a 10% restocking fee). Start at
 
 def test_a_run_card_shows_its_record_and_links_that_exact_run(h, monkeypatch):
     connected(h, monkeypatch)
-    h._STATE["starts"] = {"agents-trace-1": datetime(2026, 12, 3, 14, 0, 1, tzinfo=timezone.utc)}
     listing(h, recorded(h, "trace-1", h.KETTLE, REPLY))
     before = run(h.KETTLE, REPLY, calls=(("lookup_order", {"order_id": "ORD-1001"}),
                                         ("load_skill", {"name": "acme-returns-policy"})))
@@ -758,9 +941,57 @@ def test_a_run_card_shows_its_record_and_links_that_exact_run(h, monkeypatch):
     link = f"{APP}/agents/order-support?trace=trace-1&workspace=ws-1&ref=notebook"
     assert "Open this run in your dashboard ↗ " + link in lines
     assert "<b>$44.10</b>" in card._repr_html_()
+    # Runs that started from 5 minutes before show() first saw this one: the SDK stamps a record's
+    # start when Runner.run starts, and show() runs as soon as it ends. No run clock of its own.
     query = h.web.sent(f"GET {API}/api/v1/traces")[0].query
     assert query == {"agent_name": "order-support", "limit": "20", "sort": "-started_at",
-                     "started_at_from": "2026-12-03T13:59:56+00:00"}
+                     "started_at_from": (h.clock.now() - timedelta(minutes=5)).isoformat(timespec="seconds")}
+
+
+def test_a_shown_fee_alone_is_not_read_as_the_refund(h, monkeypatch):
+    connected(h, monkeypatch)
+    reply = "Opened items have a 10% restocking fee ($4.90), taken from what you paid."
+    listing(h, recorded(h, "trace-1", h.KETTLE, reply))
+    h.show(run(h.KETTLE, reply))
+    text, page = h.cards[-1].text(), h.cards[-1]._repr_html_()
+    assert "The model didn't state the amount: the reply is shown as written." in text
+    assert "<b>$4.90</b>" not in page
+
+
+def test_a_run_whose_details_come_late_is_waited_for_and_never_drawn_without_its_skills(h, monkeypatch):
+    """The run list has no skills or versions. A details read that failed made the record from the
+    list and kept it, so a fine run said "DecimalAI's skills didn't arrive"."""
+    connected(h, monkeypatch)
+    row = recorded(h, "trace-1", h.KETTLE, REPLY)
+    detail = h.web.routes[f"GET {API}/api/v1/traces/trace-1"][0]
+    h.web.on(f"GET {API}/api/v1/traces/trace-1", (500, {"detail": "busy"}), (404, {"detail": "Trace not found"}),
+             detail)
+    listing(h, row)
+    before = run(h.KETTLE, REPLY)
+    h.show(before)
+    text = h.cards[-1].text()
+    assert h.cards[-1].tone == "ok" and "5 skills offered · opened acme-returns-policy (skill v2)" in text
+    assert "skills didn't arrive" not in text
+    assert len(h.web.sent(f"GET {API}/api/v1/traces/trace-1")) == 3
+
+
+def test_a_run_whose_details_never_come_says_so_and_keeps_nothing(h, monkeypatch):
+    connected(h, monkeypatch)
+    row = recorded(h, "trace-1", h.KETTLE, REPLY)
+    detail = h.web.routes[f"GET {API}/api/v1/traces/trace-1"][0]
+    h.web.on(f"GET {API}/api/v1/traces/trace-1", (500, {"detail": "busy"}))
+    listing(h, row)
+    before = run(h.KETTLE, REPLY)
+    started = h.clock.t
+    h.show(before)
+    assert 30 <= h.clock.t - started <= 31
+    text = h.cards[-1].text()
+    assert h.cards[-1].tone == "warn" and "DecimalAI hasn't shown this run's record yet." in text
+    assert "skills didn't arrive" not in text and not h._STATE["records"]
+    # Later the details come: the same run is read again, and this time kept.
+    h.web.on(f"GET {API}/api/v1/traces/trace-1", detail)
+    h.show(before)
+    assert "5 skills offered" in h.cards[-1].text() and len(h._STATE["records"]) == 1
 
 
 def test_a_reply_with_no_amount_is_shown_as_written(h, monkeypatch):
@@ -810,6 +1041,21 @@ def test_two_runs_side_by_side_show_what_each_was_offered_and_opened(h, monkeypa
     assert table[4].split()[:7] == ["Hi,", "what", "can", "you", "do?", "5", "none"]
     assert "trace=trace-1" in table[3] and "trace=trace-2" in table[4]
     assert table[-1] == "The model reads the menu and opens a skill only when a question needs it."
+
+
+def test_a_hi_run_that_opened_a_skill_says_what_it_opened_instead(h, monkeypatch):
+    connected(h, monkeypatch)
+    hello_reply = "Hi! I can look up orders, explain returns and help with billing."
+    rows = [recorded(h, "trace-1", h.KETTLE, REPLY),
+            recorded(h, "trace-2", "Hi, what can you do?", hello_reply, opened=("billing-dispute-resolution",))]
+    listing(h, *rows)
+    before = run(h.KETTLE, REPLY, trace_id="t-1")
+    h.show(before)
+    h.show(run("Hi, what can you do?", hello_reply, calls=(), trace_id="t-2"), before)
+    text = h.cards[-1].text()
+    assert "opens a skill only when a question needs it" not in text
+    assert text.splitlines()[-1] == ("For this question the model opened billing-dispute-resolution. It reads the "
+                                     "menu and decides for itself which skills to open.")
 
 
 # ── 5 · Change the fee ──────────────────────────────────────────────────────
@@ -1002,46 +1248,62 @@ def test_setup_installs_quietly_and_shows_the_sample_without_a_key(h, monkeypatc
     sample(h)
     installs = []
     monkeypatch.setattr(h, "_install", lambda pins, what: installs.append(pins) or True)
-    added = []
-    monkeypatch.setattr("agents.tracing.add_trace_processor", added.append)
     h.setup()
     assert installs == [h.PINS]
-    assert os.environ["DECIMALAI_SKILL_ROUTE_TIMEOUT_S"] == "45"
+    assert os.environ["DECIMALAI_SKILL_ROUTE_TIMEOUT_S"] == "30"
     assert [tool.name for tool in h.ACME_TOOLS] == ["lookup_order", "flag_for_billing", "lock_account",
                                                    "start_account_deletion"]
-    assert h.decimalai.__name__ == "decimalai" and len(added) == 1
+    assert h.decimalai.__name__ == "decimalai"
     assert capsys.readouterr().out.strip() == "Installed decimalai %s and the OpenAI Agents SDK." % h.decimalai.__version__
     card = h.cards[-1]
     assert card.title == "The sample agent, as DecimalAI serves it · no key needed"
+    # No prompt version: the sample's is its own history, and your copy starts its own at v1.
     assert card.text().splitlines()[1:] == [
-        "order-support · prompt v1",
+        "order-support",
         "  | " + PROMPT,
         "Its menu of 4 skills: " + ", ".join(SAMPLE_SKILLS),
         "acme-returns-policy (skill v1) in the public registry: Opened and working: Return allowed, 15% restocking "
         "fee taken from the refund",
         "The prompt and skills live in DecimalAI, not in this code."]
     assert all("Authorization" not in call.headers for call in h.web.calls)  # no key needed
-    h.setup()
-    assert len(added) == 1  # a rerun doesn't add a second run clock
 
 
-def test_the_install_is_exact_quiet_and_says_when_colab_must_restart(h, monkeypatch):
-    have = {"decimalai": "0.28.0", "openai-agents": "0.22.0", "openai": "3.31.0"}
+def test_the_skill_route_wait_is_the_most_the_sdk_takes():
+    from decimalai import skill_router
+
+    assert skill_router._HOT_PATH_READ_CEILING_S == 30.0
+    assert 'os.environ["DECIMALAI_SKILL_ROUTE_TIMEOUT_S"] = "30"' in HELPERS.read_text()
+
+
+def test_the_install_is_exact_quiet_and_says_when_colab_must_restart(h, monkeypatch, capsys):
+    have = {"decimalai": "0.28.0", "openai-agents": "0.22.0", "openai": "3.31.0", "urllib3": "1.26.20"}
     after = {**have, "decimalai": "0.29.4", "openai-agents": "0.23.1"}
     seen = iter([have, after])
     monkeypatch.setattr(h, "_versions", lambda: next(seen))
     monkeypatch.setattr(h, "_in_colab", lambda: True)
+    loaded = {"openai": ["openai"], "urllib3": ["urllib3", "urllib3.util"]}
+    monkeypatch.setattr(h, "_loaded_modules", lambda name: loaded.get(name, []))
     pipped = []
     monkeypatch.setattr(h, "_pip", lambda pins: pipped.append(pins) or (True, ""))
     assert h._install(h.PINS, "decimalai") is True
     assert pipped == [list(h.PINS)]  # the whole set, so each pin's own requirements hold too
-    # Colab had an older openai loaded before the install changed it: a restart, said plainly.
-    have = {**have, "openai": "2.54.0"}
-    after = {**after, "openai": "3.31.0"}
-    seen = iter([have, after])
+    assert capsys.readouterr().out == "Installing decimalai…\n"  # one line as it starts
+    # The install moved urllib3, one of openai-agents' own requirements, under a session that had it
+    # loaded: a restart, said plainly. Any changed package counts, not only a list of them.
+    seen = iter([have, {**after, "urllib3": "2.5.0"}])
     monkeypatch.setattr(h, "_versions", lambda: next(seen))
-    monkeypatch.setitem(sys.modules, "openai", types.ModuleType("openai"))
-    with pytest.raises(h.Stop, match=r"older openai loaded\. Press Runtime → Restart session"):
+    with pytest.raises(h.Stop, match=r"older urllib3 loaded\. Press Runtime → Restart session"):
+        h._install(h.PINS, "decimalai")
+    # A changed package nothing has imported yet needs no restart, nor does a newly installed one.
+    seen = iter([{**have, "mcp": "1.20.0"}, {**after, "mcp": "1.25.0", "starlette": "0.48.0"}])
+    monkeypatch.setattr(h, "_versions", lambda: next(seen))
+    assert h._install(h.PINS, "decimalai") is True
+    # Several: the first three are named.
+    moved = {**after, "openai": "3.32.0", "urllib3": "2.5.0", "requests": "2.33.0", "websockets": "15.1"}
+    seen = iter([{**have, "requests": "2.32.0", "websockets": "14.0"}, moved])
+    monkeypatch.setattr(h, "_versions", lambda: next(seen))
+    loaded.update(requests=["requests"], websockets=["websockets"])
+    with pytest.raises(h.Stop, match=r"older openai, requests, urllib3 and 1 more loaded"):
         h._install(h.PINS, "decimalai")
     monkeypatch.setattr(h, "_versions", lambda: after)
     assert h._install(h.PINS, "decimalai") is False  # already there: nothing to do
@@ -1053,12 +1315,186 @@ def test_the_install_is_exact_quiet_and_says_when_colab_must_restart(h, monkeypa
     assert h._install(h.PINS, "decimalai") is False  # your own environment: what it has is used
 
 
+def test_loaded_modules_are_read_from_what_a_package_installed():
+    helpers = load_helpers()
+    assert "pytest" in helpers._loaded_modules("pytest")  # this run imported it
+    assert "_pytest.python" in helpers._loaded_modules("pytest")
+    assert helpers._loaded_modules("no-such-distribution") == []
+
+
 def test_the_tools_report_what_happened_and_an_unknown_order_flags_nothing():
     helpers = load_helpers()
     assert "electric kettle" in helpers.lookup_order("ORD-1001")
     assert helpers.lookup_order("ORD-9999") == "No order with that id."
     assert helpers.flag_for_billing("ORD-9999", "check") == "No order with that id."
     assert helpers.flag_for_billing("ORD-1002", "check") == "Flagged ORD-1002 for the billing team: check"
+
+
+# ── an error in a visible cell: one plain red sentence ──────────────────────
+
+CLOUDFLARE_PAGE = ("<!DOCTYPE html><html><head><title>api.decimal.ai | 520: Web server is returning an unknown "
+                   "error</title></head><body>Cloudflare Ray ID: 8f00 · dai_sk_from_a_page</body></html>")
+
+
+def decimalai_error(status, body=None, text=None, path="/api/v1/agents/order-support/prompt"):
+    """What decimalai 0.29.4's client raises for an answer: DecimalAPIError, from the real response."""
+    import httpx
+    from decimalai._client import DecimalAPIError
+
+    request = httpx.Request("GET", "https://api.decimal.ai" + path)
+    response = (httpx.Response(status, json=body, request=request) if body is not None
+                else httpx.Response(status, text=text or "", request=request))
+    return DecimalAPIError(response)
+
+
+def provider_error(kind, status=None, body=None, message="", module="openai", **fields):
+    """An OpenAI SDK error (openai 3.31.0's own class), or LiteLLM's: litellm 1.83.0's classes
+    subclass openai's, and their module is litellm.exceptions."""
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+    base = getattr(openai, kind)
+    cls = base if module == "openai" else type(kind, (base,), {"__module__": "litellm.exceptions"})
+    if status is None:
+        error = cls(request=request) if kind != "APIConnectionError" else cls(message=message or "Connection error.",
+                                                                              request=request)
+    else:
+        error = cls(message or f"Error code: {status}", response=httpx.Response(status, request=request), body=body)
+    for name, value in fields.items():
+        setattr(error, name, value)
+    return error
+
+
+def test_a_decimalai_that_did_not_answer_is_one_sentence_never_the_page():
+    """Step 2's agent_config() met Cloudflare's 520 and showed its whole page in a traceback."""
+    helpers = load_helpers()
+    for status in (520, 522, 524, 500, 502, 503):
+        error = decimalai_error(status, text=CLOUDFLARE_PAGE)
+        assert "<!DOCTYPE html>" in str(error)  # what the traceback used to show
+        assert helpers.plain_error(error) == "DecimalAI didn't answer just now. Run this cell again."
+    import httpx
+    timeout = httpx.ReadTimeout("timed out", request=httpx.Request("GET", "https://api.decimal.ai/api/v1/skills/route"))
+    assert helpers.plain_error(timeout) == "DecimalAI didn't answer just now. Run this cell again."
+    elsewhere = httpx.ReadTimeout("timed out", request=httpx.Request("GET", "https://example.com/x"))
+    assert helpers.plain_error(elsewhere) is None  # not DecimalAI's: shown as usual
+
+
+def test_decimalai_key_and_4xx_errors_in_a_cell(h, monkeypatch):
+    connected(h, monkeypatch)
+    error = decimalai_error(401, {"detail": "Invalid API key", "code": "HTTP_401"})
+    assert h.plain_error(error) == ("The key in your environment variable DECIMAL_API_KEY didn't work. Change it, "
+                                    "then run 1 · Connect again, then this cell.")
+    assert h.plain_error(decimalai_error(403, {"detail": "Forbidden"})) == (
+        "That DecimalAI key can't make changes in its team. Use the tutorial's key: Copy key on Part 3.")
+    limit = decimalai_error(402, {"detail": {"error": "agent_limit_reached", "message": AGENT_LIMIT}})
+    assert h.plain_error(limit) == AGENT_LIMIT
+    assert h.plain_error(decimalai_error(404, {"detail": "Agent 'order-support' not found"})) == (
+        "Agent 'order-support' not found.")
+    assert h.plain_error(decimalai_error(400, text=CLOUDFLARE_PAGE)) == "DecimalAI refused this (400)."
+    from decimalai._client import DecimalRateLimitError
+    assert h.plain_error(DecimalRateLimitError(3.0)) == "DecimalAI is busy: wait a moment, then run this cell again."
+
+
+@pytest.mark.parametrize("make, says", [
+    (lambda: provider_error("RateLimitError", 429, {"code": "insufficient_quota", "type": "insufficient_quota"},
+                            "You exceeded your current quota"),
+     "Your OpenAI account has no credit yet. Add some at platform.openai.com, then run this cell again."),
+    (lambda: provider_error("RateLimitError", 429, {"code": "rate_limit_exceeded"}, "Rate limit reached"),
+     "OpenAI is busy: wait a moment, then run this cell again."),
+    (lambda: provider_error("InternalServerError", 500), "OpenAI is busy: wait a moment, then run this cell again."),
+    (lambda: provider_error("APIConnectionError"), "Couldn't reach OpenAI just now. Run this cell again."),
+    (lambda: provider_error("APITimeoutError"), "Couldn't reach OpenAI just now. Run this cell again."),
+    (lambda: provider_error("PermissionDeniedError", 403),
+     "Your OpenAI key can't use this model. Use a key from a project that can, then run 1 · Connect again, "
+     "then this cell."),
+    # LiteLLM on the Claude route: its classes are openai's, its module is litellm.exceptions.
+    (lambda: provider_error("RateLimitError", 429, None, "litellm.RateLimitError: AnthropicException - rate_limit_error",
+                            module="litellm", llm_provider="anthropic"),
+     "Anthropic is busy: wait a moment, then run this cell again."),
+    (lambda: provider_error("BadRequestError", 400, None, "litellm.BadRequestError: AnthropicException - Your credit "
+                            "balance is too low to access the Anthropic API.", module="litellm"),
+     "Your Anthropic account has no credit yet. Add some at console.anthropic.com, then run this cell again."),
+    (lambda: provider_error("APITimeoutError", module="litellm"), "Couldn't reach Anthropic just now. Run this cell again."),
+    (lambda: provider_error("BadRequestError", 400, None, "context too long"), None),  # not one of these: as usual
+])
+def test_model_provider_errors_in_a_cell(make, says):
+    assert load_helpers().plain_error(make()) == says
+
+
+def test_a_model_key_that_stops_working_says_where_it_came_from(h, monkeypatch):
+    connected(h, monkeypatch)
+    error = provider_error("AuthenticationError", 401, None, "Incorrect API key provided: sk-test-op****enai")
+    assert h.plain_error(error) == ("The key in your environment variable OPENAI_API_KEY didn't work. Change it, "
+                                    "then run 1 · Connect again, then this cell.")
+    assert "sk-" not in h.plain_error(error)
+    claude = provider_error("AuthenticationError", 401, None, "invalid x-api-key", module="litellm")
+    assert h.plain_error(claude) == ("Your Anthropic key didn't work. Run 1 · Connect again with one that does, "
+                                     "then this cell.")
+
+
+def test_an_anthropic_sdk_error_and_a_wrapped_one_are_found_too():
+    anthropic = pytest.importorskip("anthropic")
+    import httpx
+
+    helpers = load_helpers()
+    response = httpx.Response(529, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
+    overloaded = anthropic.APIStatusError("Overloaded", response=response, body={"type": "error", "error": {
+        "type": "overloaded_error", "message": "Overloaded"}})
+    assert helpers.plain_error(overloaded) == "Anthropic is busy: wait a moment, then run this cell again."
+    try:
+        try:
+            raise decimalai_error(520, text=CLOUDFLARE_PAGE)
+        except Exception as inner:
+            raise RuntimeError("the run failed") from inner
+    except RuntimeError as outer:
+        assert helpers.plain_error(outer) == "DecimalAI didn't answer just now. Run this cell again."
+    assert helpers.plain_error(KeyError("x")) is None
+    assert helpers.plain_error(helpers.Stop("Run this cell again once you've saved.")) is None  # it says itself
+
+
+class FakeShell:
+    """IPython's InteractiveShell, as far as the handler uses it (IPython 9's set_custom_exc and
+    showtraceback, with an exception's _render_traceback_)."""
+
+    def __init__(self):
+        self.custom_exceptions, self.handler, self.shown = (), None, []
+
+    def set_custom_exc(self, exc_tuple, handler):
+        self.custom_exceptions, self.handler = exc_tuple, handler
+
+    def showtraceback(self, exc_tuple=None, filename=None, tb_offset=None, exception_only=False,
+                      running_compiled_code=False):
+        etype, value, tb = exc_tuple
+        render = getattr(value, "_render_traceback_", None)
+        self.shown.append(render() if render else ["Traceback (most recent call last):", f"{etype.__name__}: {value}"])
+
+    def run(self, error):
+        """What run_code does when a cell raises one of custom_exceptions."""
+        assert isinstance(error, self.custom_exceptions)
+        return self.handler(self, type(error), error, None)
+
+
+def test_the_setup_cell_turns_known_errors_in_later_cells_into_one_red_line(monkeypatch):
+    helpers = load_helpers()
+    assert helpers._plain_errors_in_cells() is False  # outside IPython: nothing
+    shell = FakeShell()
+    ipython = types.ModuleType("IPython")
+    ipython.get_ipython = lambda: shell
+    monkeypatch.setitem(sys.modules, "IPython", ipython)
+    assert helpers._plain_errors_in_cells() is True and shell.custom_exceptions == (Exception,)
+    assert shell.run(decimalai_error(520, text=CLOUDFLARE_PAGE)) == []
+    assert shell.shown[-1] == ["\x1b[1;31mDecimalAI didn't answer just now. Run this cell again.\x1b[0m"]
+    assert "<html" not in json.dumps(shell.shown) and "dai_sk" not in json.dumps(shell.shown)
+    shell.run(KeyError("missing"))  # anything else: IPython's usual display
+    assert shell.shown[-1][0] == "Traceback (most recent call last):"
+    shell.run(helpers.Stop("Run 1 · Connect first."))  # a Stop: its own red line, as before
+    assert shell.shown[-1] == ["\x1b[1;31mRun 1 · Connect first.\x1b[0m"]
+    assert helpers._plain_errors_in_cells() is True  # a rerun of the setup cell: the same handler
+    other = FakeShell()
+    other.custom_exceptions = (ValueError,)  # someone else's handler is left alone
+    ipython.get_ipython = lambda: other
+    assert helpers._plain_errors_in_cells() is False and other.custom_exceptions == (ValueError,)
 
 
 # ── the notebook itself ─────────────────────────────────────────────────────
@@ -1110,6 +1546,19 @@ def test_the_notebook_has_its_cells_in_order_with_the_setup_hidden():
     assert not re.search(r"dai_sk_[A-Za-z0-9_]{12,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}", text)
 
 
+def test_the_intro_names_every_stop_and_nothing_claims_a_time_nobody_measured():
+    build, nb = build_order_support()
+    intro = "".join(nb["cells"][0]["source"])
+    assert ("It stops for your keys, while you change the fee, to ask whether the new answer looks right, "
+            "and before counting.") in intro
+    assert "Does {money(amount)} look right?" in HELPERS.read_text()  # the stop it names
+    assert "minute" not in intro and "minute" not in build.ORDER_SUPPORT_CODE["count-it"]
+    assert 'input(f"Count it? 16 runs on your {PROVIDER} key, {COUNT_COST}. Press Enter.")' in \
+        build.ORDER_SUPPORT_CODE["count-it"]
+    assert load_helpers().asked_questions.__doc__ == (
+        "A faulty kettle: the reply asks at least three questions (it counts the question marks).")
+
+
 def recorded_outputs():
     link = f"{APP}/agents/order-support?trace=0f1e2d3c-4b5a-4987-8765-43210fedcba9&workspace=ws-1&ref=notebook"
     return {
@@ -1118,15 +1567,87 @@ def recorded_outputs():
             "text/plain": "✓ Connected\nOpen order-support in DecimalAI ↗ " + link,
             "application/javascript": "alert(1)"}}],
         "ask-it": [{"output_type": "stream", "name": "stdout",
-                    "text": ["signed in as reader@example.com with dai_sk_fixture_recorded\n"]}],
+                    "text": ["signed in as reader@example.com with dai_sk_fixture_recorded\n"]},
+                   {"output_type": "stream", "name": "stderr",
+                    "text": ["LiteLLM: UserWarning: Pydantic serializer warnings, see the logs\n"]}],
     }
 
 
+NBFORMAT_45_CELL_KEYS = {"markdown": {"id", "cell_type", "metadata", "source", "attachments"},
+                         "code": {"id", "cell_type", "metadata", "source", "outputs", "execution_count"}}
+NBFORMAT_45_OUTPUT_KEYS = {"stream": ({"output_type", "name", "text"}, {"output_type", "name", "text"}),
+                           "display_data": ({"output_type", "data", "metadata"},
+                                            {"output_type", "data", "metadata", "transient"})}
+
+
+def nbformat_45_problems(nb):
+    """What nbformat 4.5's schema would refuse in a notebook with these cells and outputs, checked
+    without nbformat (no test environment installs it)."""
+    problems = []
+    if set(nb) != {"cells", "metadata", "nbformat", "nbformat_minor"}:
+        problems.append(f"top-level keys {sorted(nb)}")
+    if nb.get("nbformat") != 4 or nb.get("nbformat_minor") != 5:
+        problems.append("not nbformat 4.5")
+    meta = nb.get("metadata") or {}
+    if not isinstance(meta, dict) or not isinstance(meta.get("kernelspec", {}).get("name"), str):
+        problems.append("metadata.kernelspec.name")
+    ids = [cell.get("id") for cell in nb.get("cells", [])]
+    if len(set(ids)) != len(ids):
+        problems.append("cell ids repeat")
+    for cell in nb.get("cells", []):
+        kind = cell.get("cell_type")
+        allowed = NBFORMAT_45_CELL_KEYS.get(kind)
+        if allowed is None:
+            problems.append(f"cell type {kind!r}")
+            continue
+        required = allowed - {"attachments"}
+        if not required <= set(cell) <= allowed:
+            problems.append(f"{cell.get('id')}: keys {sorted(cell)}")
+        if not (isinstance(cell.get("id"), str) and re.fullmatch(r"[a-zA-Z0-9-_]{1,64}", cell["id"])):
+            problems.append(f"cell id {cell.get('id')!r}")
+        if not isinstance(cell.get("metadata"), dict):
+            problems.append(f"{cell.get('id')}: metadata")
+        source = cell.get("source")
+        if not (isinstance(source, str) or isinstance(source, list) and all(isinstance(s, str) for s in source)):
+            problems.append(f"{cell.get('id')}: source")
+        if kind != "code":
+            continue
+        if not (cell.get("execution_count") is None or isinstance(cell.get("execution_count"), int)):
+            problems.append(f"{cell.get('id')}: execution_count")
+        for output in cell.get("outputs", []):
+            required, allowed = NBFORMAT_45_OUTPUT_KEYS.get(output.get("output_type"), (None, None))
+            if required is None or not required <= set(output) <= allowed:
+                problems.append(f"{cell.get('id')}: output {sorted(output)}")
+                continue
+            if output["output_type"] == "stream":
+                text = output["text"]
+                if output["name"] not in ("stdout", "stderr") or not (
+                        isinstance(text, str) or isinstance(text, list) and all(isinstance(t, str) for t in text)):
+                    problems.append(f"{cell.get('id')}: stream")
+            else:
+                if not isinstance(output["metadata"], dict) or not all(
+                        isinstance(value, str) or isinstance(value, list) and all(isinstance(v, str) for v in value)
+                        for value in output["data"].values()):
+                    problems.append(f"{cell.get('id')}: display_data")
+    return problems
+
+
 def test_the_notebook_is_valid_nbformat_with_and_without_recorded_outputs():
-    nbformat = pytest.importorskip("nbformat")
+    """nbformat 4.5's fields, checked here without nbformat; with it installed, its own validator too."""
     for recorded in (None, {"recorded_on": "2026-12-04", "outputs": recorded_outputs()}):
         _build, nb = build_order_support(recorded)
-        nbformat.validate(nbformat.reads(json.dumps(nb), as_version=4))
+        assert nbformat_45_problems(nb) == []
+        if importlib.util.find_spec("nbformat") is not None:
+            import nbformat
+            nbformat.validate(nbformat.reads(json.dumps(nb), as_version=4))
+    # The check bites: what nbformat refuses, it refuses too.
+    _build, nb = build_order_support()
+    broken = json.loads(json.dumps(nb))
+    cells = {cell["id"]: cell for cell in broken["cells"]}
+    del cells["connect"]["outputs"]
+    cells["connect-text"]["id"] = "not ok"
+    cells["your-agent"]["outputs"] = [{"output_type": "stream", "name": "stdout"}]
+    assert len(nbformat_45_problems(broken)) == 3
 
 
 def test_the_notebook_opens_on_a_recorded_run_with_nothing_that_points_at_its_account():
@@ -1138,12 +1659,131 @@ def test_the_notebook_opens_on_a_recorded_run_with_nothing_that_points_at_its_ac
     shown = json.dumps(nb)
     assert "app.decimal.ai" not in shown and "0f1e2d3c" not in shown
     assert "reader@example.com" not in shown and "dai_sk_fixture" not in shown
-    assert "Open order-support in DecimalAI ↗" in "".join(connect[1]["data"]["text/html"])
+    # A dashboard link reads as words that say it is a link in your own run, not a link to nowhere.
+    assert "".join(connect[1]["data"]["text/html"]) == (
+        "<div>✓ Connected</div>Open order-support in DecimalAI (a link in your own run)")
+    assert "".join(connect[1]["data"]["text/plain"]) == (
+        "✓ Connected\nOpen order-support in DecimalAI (a link in your own run)")
+    assert "↗" not in "".join(connect[1]["data"]["text/html"])
+    # What the cell wrote to stderr is gone.
+    assert [output.get("name") for output in cells["ask-it"]["outputs"][1:]] == ["stdout"]
+    assert "Warning" not in shown
     assert "Until then, every output below is from a recorded run" in "".join(cells["intro"]["source"])
     assert cells["your-agent"]["outputs"] == []  # nothing recorded for it, nothing made up
     with pytest.raises(ValueError, match="must not end in an error"):
         build.order_support_notebook(HELPERS.read_text(), {"recorded_on": "2026-12-04", "outputs": {
             "connect": [{"output_type": "error", "ename": "Stop", "evalue": "x", "traceback": []}]}})
+
+
+def test_a_link_keeps_the_punctuation_after_it_and_a_time_loses_its_zone():
+    build, _nb = build_order_support()
+    runs = f"{APP}/agents/order-support/traces?workspace=ws-1&ref=notebook"
+    assert build.sanitize_text(f"Open your runs ↗ {runs}: it appears there within a minute.") == (
+        "Open your runs (a link in your own run): it appears there within a minute.")
+    assert build.sanitize_text(f"Open run ↗ {runs}.") == "Open run (a link in your own run)."
+    assert build.sanitize_text("✓ You saved skill v3 at 16:20:31 WITA. Asking again with the same code.") == (
+        "✓ You saved skill v3 at 16:20:31. Asking again with the same code.")
+
+
+def card_output(text, html_text=None):
+    return {"output_type": "display_data", "metadata": {}, "data": {
+        "text/plain": text, "text/html": html_text if html_text is not None else f"<div>{text}</div>"}}
+
+
+@pytest.mark.parametrize("output, why", [
+    ({"output_type": "stream", "name": "stdout", "text": "Saved to /Users/someone/notes.txt\n"},
+     "a path on the machine that ran it (/Users/…)"),
+    ({"output_type": "stream", "name": "stdout", "text": "Wrote C:\\Users\\someone\\x.txt\n"}, "a path on the machine"),
+    ({"output_type": "stream", "name": "stdout", "text": "/home/someone/.cache/x\n"}, "a path on the machine"),
+    ({"output_type": "stream", "name": "stdout", "text": "cached in /private/var/folders/x\n"}, "a path on the machine"),
+    (card_output("See https://github.com/BerriAI/litellm/issues/new"), "a web address other than the docs (github.com)"),
+    (card_output("Your key is at https://api.decimal.ai/api/v1/keys"), "a web address other than the docs"),
+    ({"output_type": "stream", "name": "stdout", "text": "UserWarning: Pydantic serializer warnings\n"},
+     "a library's warning (UserWarning)"),
+    ({"output_type": "stream", "name": "stdout", "text": "Give Feedback / Get Help: see the issues page\n"},
+     "a library's warning"),
+    (card_output("DecimalAI hasn't shown this run's record yet. Open your runs ↗ "
+                 f"{APP}/agents/order-support/traces: it appears there within a minute."),
+     "a card for a problem (hasn't shown this run's record yet)"),
+    (card_output("DecimalAI's skills didn't arrive in time for this run. Run this cell again."),
+     "a card for a problem (didn't arrive in time)"),
+    (card_output("This run still used skill v2.",
+                 '<span style="color:#d64545;font-weight:600">This run still used skill v2.</span>'),
+     "a card for a problem (#d64545)"),
+    (card_output("The model didn't state the amount: the reply is shown as written."), "a card for a problem"),
+])
+def test_a_recording_that_shows_a_problem_or_points_at_the_machine_is_refused(output, why):
+    build, _nb = build_order_support()
+    with pytest.raises(build.RecordingRefused) as refused:
+        build.sanitize_outputs([output], "ask-it")
+    assert str(refused.value).startswith("cell ask-it: " + why)
+    # Docs links, and the made-up shop's own address, are fine.
+    kept = build.sanitize_outputs([card_output("Start at https://acme.example/returns, or read "
+                                               "https://docs.decimal.ai/quickstart.")], "ask-it")
+    assert len(kept) == 1
+
+
+def executed_notebook(**problem):
+    """A notebook as an end-to-end run leaves it: every code cell with an output."""
+    _build, nb = build_order_support()
+    link = f"{APP}/agents/order-support?trace=trace-1&workspace=ws-1&ref=notebook"
+    for cell in nb["cells"]:
+        if cell["cell_type"] == "code":
+            cell["outputs"] = problem.get(cell["id"]) or [
+                card_output(f"{cell['id']} ✓ Open this run in your dashboard ↗ {link}",
+                            f'<div>{cell["id"]} ✓ <a href="{link}" target="_blank">Open this run in your '
+                            'dashboard ↗</a></div>'),
+                {"output_type": "stream", "name": "stderr", "text": "WARNING: a library said something\n"}]
+            cell["execution_count"] = 1
+    return nb
+
+
+def run_builder(tmp_path, *args):
+    for name in ("_build.py", "_order_support_helpers.py"):
+        (tmp_path / name).write_text((HERE / name).read_text())
+    import subprocess
+    return subprocess.run([sys.executable, str(tmp_path / "_build.py"), *args], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=120)
+
+
+def test_record_writes_nothing_for_a_run_that_shows_a_problem_and_keeps_a_good_run(tmp_path):
+    """--record opened the recording for writing before it looked at the run, so a refused run left
+    an empty file behind, and the next build failed on it."""
+    bad = tmp_path / "bad.ipynb"
+    bad.write_text(json.dumps(executed_notebook(**{"ask-it": [card_output(
+        "DecimalAI hasn't shown this run's record yet: it appears there within a minute.")]})))
+    done = run_builder(tmp_path, "--record", str(bad), "--date", "2026-12-04")
+    assert done.returncode == 1
+    assert done.stderr.strip() == ("Not recorded, and nothing was written: cell ask-it: a card for a problem "
+                                   "(hasn't shown this run's record yet).")
+    assert not (tmp_path / "_order_support_recorded.json").exists()
+    assert not list(tmp_path.glob("*.partial")) and not list(tmp_path.glob("order_support*.ipynb"))
+    # A cell the run never reached.
+    silent = executed_notebook()
+    next(cell for cell in silent["cells"] if cell.get("id") == "count-it")["outputs"] = []
+    (tmp_path / "silent.ipynb").write_text(json.dumps(silent))
+    done = run_builder(tmp_path, "--record", str(tmp_path / "silent.ipynb"))
+    assert done.returncode == 1 and "run didn't reach them: count-it" in done.stderr
+    # A good run: recorded, and every notebook rebuilt from it.
+    good = tmp_path / "good.ipynb"
+    good.write_text(json.dumps(executed_notebook()))
+    done = run_builder(tmp_path, "--record", str(good), "--date", "2026-12-04")
+    assert done.returncode == 0, done.stderr
+    recorded = json.loads((tmp_path / "_order_support_recorded.json").read_text())
+    assert recorded["recorded_on"] == "2026-12-04" and "app.decimal.ai" not in json.dumps(recorded)
+    built = json.loads((tmp_path / "order_support.ipynb").read_text())
+    ask = next(cell for cell in built["cells"] if cell["id"] == "ask-it")
+    assert len(ask["outputs"]) == 2 and "".join(ask["outputs"][1]["data"]["text/plain"]) == (
+        "ask-it ✓ Open this run in your dashboard (a link in your own run)")
+    # A later refused run leaves that recording as it was.
+    before = (tmp_path / "_order_support_recorded.json").read_text()
+    assert run_builder(tmp_path, "--record", str(bad)).returncode == 1
+    assert (tmp_path / "_order_support_recorded.json").read_text() == before
+    # An empty recording (what the old --record left behind) is said plainly, not a JSON traceback.
+    (tmp_path / "_order_support_recorded.json").write_text("")
+    done = run_builder(tmp_path)
+    assert done.returncode == 1 and "Traceback" not in done.stderr
+    assert "_order_support_recorded.json isn't valid JSON: delete it, or record a run again" in done.stderr
 
 
 def test_the_hidden_cell_runs_as_a_notebook_cell_and_a_rerun_keeps_what_connect_learned():
@@ -1164,6 +1804,16 @@ def test_the_hidden_cell_runs_as_a_notebook_cell_and_a_rerun_keeps_what_connect_
 
 # ── Run all, through the real SDKs ──────────────────────────────────────────
 
+def litellm_message(items):
+    """One model turn as LiteLLM's Message.model_dump() writes it (litellm 1.83.0): the text, or the
+    tool calls in chat-completions form."""
+    calls = [{"function": {"arguments": item.arguments, "name": item.name}, "id": item.call_id, "type": "function"}
+             for item in items if getattr(item, "type", None) == "function_call"]
+    text = "".join(part.text for item in items if getattr(item, "type", None) == "message" for part in item.content)
+    return {"content": text or None, "role": "assistant", "tool_calls": calls or None, "function_call": None,
+            "provider_specific_fields": None}
+
+
 def test_run_all_through_the_real_sdk_reads_back_what_it_recorded(h, monkeypatch):
     """Cells 1 to 5 as the notebook has them, on the real OpenAI Agents SDK runner and the real
     agent_config(). The services are stand-ins: DecimalAI's prompt, skill list and skill text (as
@@ -1174,6 +1824,8 @@ def test_run_all_through_the_real_sdk_reads_back_what_it_recorded(h, monkeypatch
     from unittest.mock import MagicMock
 
     from agents import Model, ModelResponse, Usage
+    from agents.models._trace import model_config_for_trace
+    from agents.models.chatcmpl_converter import Converter
     from agents.tracing import generation_span, get_trace_provider, set_trace_processors
     from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
 
@@ -1256,14 +1908,27 @@ def test_run_all_through_the_real_sdk_reads_back_what_it_recorded(h, monkeypatch
     class Model_(Model):
         """Does what each question's skill says, when the skill is on its menu: for the kettle, it
         reads the fee in the skill's text and states the refund. Each turn is recorded as LiteLLM's
-        model records it (the Claude route): a generation span holding the turn as a dumped Response."""
+        model records it on the Claude route (openai-agents 0.23.1, extensions/models/litellm_model.py
+        get_response and _fetch_response): a generation span whose input is the chat messages it sent,
+        the system prompt first, and whose output is [message.model_dump()], LiteLLM's one chat
+        message, its tool calls under "tool_calls"."""
 
-        async def get_response(self, system_instructions, input, model_settings, tools, *args, **kwargs):
-            response = await self._turn(system_instructions, input)
-            with generation_span(model="anthropic/claude-haiku-5-5", model_config={"model_impl": "litellm"}) as span:
-                span.span_data.output = [{"id": "resp", "object": "response",
-                                          "output": [item.model_dump() for item in response.output]}]
-                span.span_data.usage = {"input_tokens": 100, "output_tokens": 10}
+        async def get_response(self, system_instructions, input, model_settings, tools, output_schema,
+                               handoffs, tracing, *args, **kwargs):
+            with generation_span(model="anthropic/claude-haiku-5-5", model_config=model_config_for_trace(
+                    model_settings, tracing, base_url="", extra_config={"model_impl": "litellm"}),
+                    disabled=tracing.is_disabled()) as span:
+                sent = Converter.items_to_messages(input, model="anthropic/claude-haiku-5-5")
+                if system_instructions:
+                    sent.insert(0, {"content": system_instructions, "role": "system"})
+                if tracing.include_data():
+                    span.span_data.input = json.loads(json.dumps(sent, default=str))
+                response = await self._turn(system_instructions, input)
+                if tracing.include_data():
+                    span.span_data.output = [litellm_message(response.output)]
+                span.span_data.usage = {"requests": 1, "input_tokens": 100, "output_tokens": 10, "total_tokens": 110,
+                                        "input_tokens_details": {"cached_tokens": 0},
+                                        "output_tokens_details": {"reasoning_tokens": 0}}
             return response
 
         async def _turn(self, system_instructions, input):

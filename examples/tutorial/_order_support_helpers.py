@@ -10,6 +10,7 @@ The agent itself is in the cells below: this only sets the stage and draws the c
 decimalai-python repository this cell is examples/tutorial/_order_support_helpers.py.)
 """
 import asyncio
+import dataclasses
 import getpass
 import html
 import importlib
@@ -33,12 +34,20 @@ DECIMALAI_VERSION = "0.29.4"
 AGENTS_VERSION = "0.23.1"
 PINS = ("decimalai[openai-agents]==" + DECIMALAI_VERSION, "openai-agents==" + AGENTS_VERSION, "openai==3.31.0")
 # Claude runs through the OpenAI Agents SDK's LiteLLM model. LiteLLM 1.83.0 is the release that
-# installs beside openai 3 (the SDK's release check pins the same set).
-CLAUDE_PINS = ("openai-agents[litellm]==" + AGENTS_VERSION, "litellm==1.83.0", "tokenizers==0.23.3")
+# installs beside openai 3 (the SDK's release check pins the same set). LiteLLM asks again after a
+# rate limit only with tenacity installed, and doesn't install it itself.
+CLAUDE_PINS = ("openai-agents[litellm]==" + AGENTS_VERSION, "litellm==1.83.0", "tokenizers==0.23.3",
+               "tenacity==9.2.1")
 ANTHROPIC_ROUTE = True  # False: an Anthropic key is refused with one sentence, OpenAI only
 OPENAI_MODEL = "gpt-5.4-mini"
 CLAUDE_MODEL = "claude-haiku-5-5"
 COSTS = {"OpenAI": ("about 5¢", "about 4¢"), "Anthropic": ("under 1¢", "under 1¢")}  # notebook, count
+# How many of the count's runs go at once: evaluate_async's own 4 on OpenAI, one at a time on
+# Claude, where a new account allows about 50 requests a minute and the count makes about 50.
+AT_ONCE = {"OpenAI": 4, "Anthropic": 1}
+# A Claude call Anthropic turns away for its rate limit is asked again up to this many times
+# (LiteLLM waits 1, 2, 4, 8, then 10 seconds between them). Any other error fails at once.
+CLAUDE_RATE_LIMIT_RETRIES = 6
 TUTORIAL_SKILL = "acme-returns-policy"
 TARGET_FEE = Decimal("5")
 USER_AGENT = "decimalai-tutorial-notebook"
@@ -123,15 +132,14 @@ def did_the_action(trace):
 
 
 def asked_questions(trace):
-    """A faulty kettle: the reply asks the customer questions before anything else."""
+    """A faulty kettle: the reply asks at least three questions (it counts the question marks)."""
     asks = trace.case.get("asks")
     return None if asks is None else str(trace.output).count("?") >= asks
 
 
 CHECKS = [gave_the_answer, opened_the_right_skill, did_the_action, asked_questions]
 
-# What the cells below have learned: your workspace, your copy, the runs. A rerun of this cell
-# keeps it.
+# What the cells below have learned: your team, your copy, the runs. A rerun of this cell keeps it.
 _STATE = globals().get("_STATE") or {}
 
 
@@ -187,11 +195,16 @@ def amounts(text):
 
 def refund_amount(reply, fee=None, order_id="ORD-1001"):
     """The refund a reply states: the expected one when it is there, else the largest amount under
-    the price. None when the reply states no refund."""
+    the price. With the fee known, the fee itself ("a 10% fee ($4.90)") is never taken for the
+    refund. None when the reply states no refund."""
     price = order_price(order_id)
     values = amounts(reply)
-    if fee is not None and refund(price, fee) in values:
-        return refund(price, fee)
+    if fee is not None:
+        expected = refund(price, fee)
+        if expected in values:
+            return expected
+        charged = (price * Decimal(fee) / Decimal(100)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+        values = [value for value in values if value not in (charged, price - expected)]
     under = [value for value in values if value < price]
     if under:
         return max(under)
@@ -262,7 +275,10 @@ def _problem(body):
     if isinstance(body, dict):
         detail = body.get("detail")
         if isinstance(detail, dict):
-            code, message = detail.get("code"), detail.get("message")
+            # {"code", "message"}; a plan limit (402) is {"error": "agent_limit_reached", "message"}
+            named = detail.get("code") or detail.get("error")
+            code = named if isinstance(named, str) else None
+            message = detail.get("message") if isinstance(detail.get("message"), str) else None
         elif isinstance(detail, str):
             message = detail
         error = body.get("error")
@@ -286,11 +302,12 @@ def _timed_out(error):
             or "timed out" in str(error).lower())
 
 
-def _request(method, url, *, headers=None, payload=None, timeout=60, retries=5, slow=2):
+def _request(method, url, *, headers=None, payload=None, timeout=60, retries=5, slow=2, waiting=None):
     """A JSON request. A 429 (DecimalAI: a Free key allows 10 requests at once) is sent again
     after the wait it asks for. No answer in time, or the edge saying DecimalAI didn't answer
     (502/520/522/524), is asked again up to `slow` times: every request here is safe to send
-    twice. Any other error is an ApiError."""
+    twice. `waiting` is called before each wait, so a cell can say it is still waiting. Any other
+    error is an ApiError."""
     data = None if payload is None else json.dumps(payload).encode()
     sent = {"User-Agent": USER_AGENT, "Accept": "application/json", **(headers or {})}
     if data is not None:
@@ -303,11 +320,15 @@ def _request(method, url, *, headers=None, payload=None, timeout=60, retries=5, 
         except Exception as error:  # no answer at all: DNS, a refused connection, a timeout
             if _timed_out(error) and slowed < slow:
                 slowed += 1
+                if waiting:
+                    waiting()
                 _sleep(2.0)
                 continue
             raise ApiError(None, "unreachable", str(error) or type(error).__name__, where=where) from None
         if status in SLOW_STATUSES and slowed < slow:
             slowed += 1
+            if waiting:
+                waiting()
             _sleep(2.0)
             continue
         try:
@@ -320,6 +341,8 @@ def _request(method, url, *, headers=None, payload=None, timeout=60, retries=5, 
                 wait = float(_header(answered, "Retry-After") or 2)
             except ValueError:
                 wait = 2.0
+            if waiting:
+                waiting()
             _sleep(min(max(wait, 0.5), 30))
             continue
         if status >= 400:
@@ -342,14 +365,14 @@ def _app():
     return base.replace("://api.", "://app.")
 
 
-def _api(method, path, *, key=None, params=None, payload=None, workspace=None):
+def _api(method, path, *, key=None, params=None, payload=None, workspace=None, waiting=None):
     url = _base() + path + ("?" + urllib.parse.urlencode(params) if params else "")
     headers = {}
     if key:
         headers["Authorization"] = "Bearer " + key
     if workspace:
         headers["X-Workspace-Id"] = workspace
-    return _request(method, url, headers=headers, payload=payload)
+    return _request(method, url, headers=headers, payload=payload, waiting=waiting)
 
 
 def _key():
@@ -377,8 +400,8 @@ def _agent_path():
     return "/agents/" + urllib.parse.quote(_STATE.get("agent_name") or "order-support", safe="")
 
 
-def _with(params):
-    workspace = _STATE.get("workspace")
+def _with(params, workspace=None):
+    workspace = workspace or _STATE.get("workspace")
     pairs = list(params) + ([("workspace", workspace)] if workspace else []) + [("ref", "notebook")]
     return "?" + urllib.parse.urlencode(pairs)
 
@@ -553,16 +576,14 @@ class Key:
     def provider(self):
         return {"decimal": "DecimalAI", "anthropic": "Anthropic", "openai": "OpenAI"}[self.kind]
 
-    def failed(self):
+    def failed(self, then="then run this cell again"):
         """The key didn't work: where it came from, and what to do."""
         if self.source == "secret":
-            return (f"The key in your Colab secret {self.name} didn't work. Update or delete that secret, "
-                    "then run this cell again.")
+            return f"The key in your Colab secret {self.name} didn't work. Update or delete that secret, {then}."
         if self.source == "env":
-            return (f"The key in your environment variable {self.name} didn't work. Change it, "
-                    "then run this cell again.")
+            return f"The key in your environment variable {self.name} didn't work. Change it, {then}."
         where = " Copy it again on Part 3 (Copy key)," if self.kind == "decimal" else " Copy it again,"
-        return f"The {self.provider} key you pasted didn't work.{where} then run this cell again."
+        return f"The {self.provider} key you pasted didn't work.{where} {then}."
 
 
 def _in_colab():
@@ -603,24 +624,35 @@ def _ask(prompt):
     return clean(getpass.getpass(prompt))
 
 
+_NAMED = {"DECIMAL_API_KEY": "decimal", "OPENAI_API_KEY": "openai", "ANTHROPIC_API_KEY": "anthropic"}
+_BOX = {"decimal": "Paste your DecimalAI key (Copy key on Part 3 of the tutorial): ",
+        "model": "Paste an OpenAI or Anthropic API key: "}
+_NO_KEY = {"decimal": "No DecimalAI key. Copy it on Part 3 of the tutorial (Copy key), then run this cell again.",
+           "model": "No OpenAI or Anthropic key. Make one at platform.openai.com or console.anthropic.com, "
+                    "then run this cell again."}
+_NOT_A_KEY = {"decimal": "That isn't a DecimalAI key: they start with dai_sk_. Copy it on Part 3 (Copy key), "
+                         "then run this cell again.",
+              "model": "That isn't an OpenAI key (sk-...) or an Anthropic key (sk-ant-...). Copy it again, "
+                       "then run this cell again."}
+_STILL_NO_KEY = {"decimal": "That was an OpenAI or Anthropic key, and this notebook still needs your DecimalAI key "
+                            "(dai_sk_...). Copy it on Part 3 (Copy key), then run this cell again.",
+                 "model": "That was a DecimalAI key, and this notebook still needs an OpenAI key (sk-...) or an "
+                          "Anthropic key (sk-ant-...). Copy one, then run this cell again."}
+
+
 def _gather_keys():
     """Your DecimalAI key and one model key. In Colab: Secrets, then the environment, then boxes;
-    elsewhere: the environment, then boxes. Each is told apart by its prefix, whichever slot it is in."""
+    elsewhere: the environment, then boxes. One box per missing key, and a pasted key goes where its
+    prefix says, whichever box it was pasted in. Nothing is kept for next time: every run of
+    1 · Connect reads the keys again, so a new key is the one it uses."""
     found = {"decimal": None, "model": None}
     notes = []
 
     def offer(value, source, name):
-        kind = kind_of(value) or {"DECIMAL_API_KEY": "decimal", "OPENAI_API_KEY": "openai",
-                                  "ANTHROPIC_API_KEY": "anthropic"}.get(name)
+        kind = kind_of(value) or _NAMED.get(name)
         slot = "decimal" if kind == "decimal" else "model"
         if kind and found[slot] is None:
-            # A key an earlier connect() put in the environment still says where it came from.
-            origin = (_STATE.get("origins") or {}).get(name) if source == "env" else None
-            if origin and origin[0] == value:
-                source, name = origin[1], origin[2]
             found[slot] = Key(value, source, name, kind)
-            return True
-        return False
 
     for source in (("secret", "env") if _in_colab() else ("env",)):
         for name in _KEY_NAMES:
@@ -631,40 +663,24 @@ def _gather_keys():
                 offer(value, source, name)
     for note in notes:
         print(note)
-    if found["decimal"] and found["model"]:
-        return found
-    if not _can_ask():
-        missing = "DECIMAL_API_KEY" if not found["decimal"] else "OPENAI_API_KEY or ANTHROPIC_API_KEY"
-        raise Stop(f"Set {missing} in the environment, then run this cell again.")
-    for _ in range(3):  # a key pasted into the other box is kept, and that box asks again
-        if not found["decimal"]:
-            value = _ask("Paste your DecimalAI key (Copy key on Part 3 of the tutorial): ")
-            if not value:
-                raise Stop("No DecimalAI key. Copy it on Part 3 of the tutorial (Copy key), then run this cell again.")
-            kind = kind_of(value)
-            if kind in ("openai", "anthropic"):
-                offer(value, "pasted", None)
-                continue
-            if kind != "decimal":
-                raise Stop("That isn't a DecimalAI key: they start with dai_sk_. Copy it on Part 3 (Copy key), "
-                           "then run this cell again.")
-            offer(value, "pasted", None)
-        if not found["model"]:
-            value = _ask("Paste an OpenAI or Anthropic API key: ")
-            if not value:
-                raise Stop("No OpenAI or Anthropic key. Make one at platform.openai.com or console.anthropic.com, "
-                           "then run this cell again.")
-            kind = kind_of(value)
-            if kind == "decimal":
-                offer(value, "pasted", None)
-                continue
-            if kind is None:
-                raise Stop("That isn't an OpenAI key (sk-...) or an Anthropic key (sk-ant-...). "
-                           "Copy it again, then run this cell again.")
-            offer(value, "pasted", None)
-        if found["decimal"] and found["model"]:
-            return found
-    raise Stop("Both keys are needed: your DecimalAI key and an OpenAI or Anthropic key. Run this cell again.")
+    missing = [slot for slot in ("decimal", "model") if found[slot] is None]
+    if missing and not _can_ask():
+        names = "DECIMAL_API_KEY" if "decimal" in missing else "OPENAI_API_KEY or ANTHROPIC_API_KEY"
+        raise Stop(f"Set {names} in the environment, then run this cell again.")
+    for _ in missing:
+        slot = next((slot for slot in ("decimal", "model") if found[slot] is None), None)
+        if slot is None:
+            break
+        value = _ask(_BOX[slot])
+        if not value:
+            raise Stop(_NO_KEY[slot])
+        if kind_of(value) is None:
+            raise Stop(_NOT_A_KEY[slot])
+        offer(value, "pasted", None)
+    still = next((slot for slot in ("decimal", "model") if found[slot] is None), None)
+    if still:
+        raise Stop(_STILL_NO_KEY[still])
+    return found
 
 
 # ── the model key: does it work, and is there credit? ───────────────────────
@@ -722,37 +738,51 @@ def _quiet_openai_trace_upload():
 
 
 def _claude_model(key):
-    """The same Agents SDK agent on Claude, through its LiteLLM model."""
+    """The same Agents SDK agent on Claude, through its LiteLLM model, which holds your key itself."""
     _install(CLAUDE_PINS, "the Anthropic adapter (LiteLLM)")
     import litellm
     from agents.extensions.models.litellm_model import LitellmModel
 
     litellm.suppress_debug_info = True
     _quiet_openai_trace_upload()
-    return LitellmModel(model="anthropic/" + CLAUDE_MODEL, api_key=key.value)
+
+    class Claude(LitellmModel):
+        """LiteLLM's model, asking again when Anthropic says to slow down (LiteLLM's own retries, per
+        call, for rate limits and timeouts only). A bad key or no credit fails at once."""
+
+        def _settings(self, model_settings):
+            extra = dict(model_settings.extra_args or {})
+            extra.setdefault("num_retries", 0)
+            extra.setdefault("retry_policy", {"RateLimitErrorRetries": CLAUDE_RATE_LIMIT_RETRIES,
+                                              "TimeoutErrorRetries": 2})
+            return dataclasses.replace(model_settings, extra_args=extra)
+
+        async def get_response(self, system_instructions, input, model_settings, *args, **kwargs):
+            return await super().get_response(system_instructions, input, self._settings(model_settings),
+                                              *args, **kwargs)
+
+        def stream_response(self, system_instructions, input, model_settings, *args, **kwargs):
+            return super().stream_response(system_instructions, input, self._settings(model_settings),
+                                           *args, **kwargs)
+
+    return Claude(model="anthropic/" + CLAUDE_MODEL, api_key=key.value)
 
 
 def _use_model(key):
+    """The model the agent runs on, holding the key: nothing goes into the environment, so the next
+    1 · Connect asks again and a new key replaces the old one."""
     if key.kind == "anthropic" and not ANTHROPIC_ROUTE:
         raise Stop("This notebook runs on an OpenAI key for now. Add OPENAI_API_KEY (or paste an OpenAI key), "
                    "then run this cell again.")
     _check_model_key(key)
     if key.kind == "anthropic":
-        os.environ["ANTHROPIC_API_KEY"] = key.value
         return Model("Anthropic", _claude_model(key), "Claude Haiku on your Anthropic key")
-    os.environ["OPENAI_API_KEY"] = key.value
-    try:
-        from agents import set_default_openai_key
-        set_default_openai_key(key.value)  # a rerun with another key reaches the SDK's client too
-    except Exception:
-        pass
+    from agents import set_default_openai_key
+    set_default_openai_key(key.value)  # the Agents SDK's own way to take a key: each run reads it
     return Model("OpenAI", OPENAI_MODEL, OPENAI_MODEL + " on your OpenAI key")
 
 
 # ── installing ──────────────────────────────────────────────────────────────
-_RESTART_IF_CHANGED = ("pydantic", "pydantic_core", "typing_extensions", "httpx", "httpcore", "anyio", "openai")
-
-
 def _versions():
     from importlib import metadata
     out = {}
@@ -778,6 +808,28 @@ def _pip(pins):
     return done.returncode == 0, tail[-1] if tail else ""
 
 
+def _loaded_modules(dist_name):
+    """The modules this session has already imported from the distribution `dist_name`, read from
+    the list of files it installed."""
+    from importlib import metadata
+    try:
+        files = metadata.distribution(dist_name).files or []
+    except Exception:  # not installed, or no list of its files
+        return []
+    names = set()
+    for path in files:
+        parts = list(getattr(path, "parts", ()) or str(path).replace("\\", "/").split("/"))
+        if not parts or any(part in ("", "..") or "-" in part or "." in part for part in parts[:-1]):
+            continue  # outside the package folders: scripts, a .dist-info folder
+        stem, _dot, suffix = parts[-1].partition(".")
+        if suffix.rsplit(".", 1)[-1] not in ("py", "so", "pyd"):
+            continue
+        name = ".".join(parts[:-1] if stem == "__init__" else parts[:-1] + [stem])
+        if name:
+            names.add(name)
+    return sorted(name for name in names if name in sys.modules)
+
+
 def _install(pins, what):
     """Install exact versions, quietly, unless they are here. Outside Colab, what is installed is used."""
     have = _versions()
@@ -788,45 +840,23 @@ def _install(pins, what):
         names = [pin.split("[")[0].split("==")[0] for pin in needed]
         if all(name.lower() in have for name in names):
             return False  # your own environment: use what it has
-    loaded = {name for name in _RESTART_IF_CHANGED if name in sys.modules}
+    print(f"Installing {what}…")
     worked, last = _pip(list(pins))  # the whole set, so each pin's own requirements hold too
     if not worked:
         raise Stop(f"Installing {what} didn't finish ({last}). Run this cell again.")
     importlib.invalidate_caches()
     now = _versions()
-    stale = sorted(name for name in loaded if have.get(name.replace("_", "-")) != now.get(name.replace("_", "-")))
+    # pip changes more than the pins (each one's own requirements: urllib3, starlette, mcp…). A
+    # package whose version changed under a module this session already imported needs a restart.
+    stale = sorted(name for name, version in have.items() if now.get(name) != version and _loaded_modules(name))
     if stale:
-        raise Stop(f"This session already had an older {', '.join(stale)} loaded. Press Runtime → Restart "
+        shown = ", ".join(stale[:3]) + (f" and {len(stale) - 3} more" if len(stale) > 3 else "")
+        raise Stop(f"This session already had an older {shown} loaded. Press Runtime → Restart "
                    "session, then Runtime → Run all.")
     return True
 
 
 # ── setup: no keys needed ───────────────────────────────────────────────────
-class _RunClock:
-    """Notes when each OpenAI Agents SDK run started, so show() can find that run's record."""
-
-    def on_trace_start(self, trace):
-        starts = _STATE.setdefault("starts", {})
-        starts[getattr(trace, "trace_id", None)] = _now()
-        while len(starts) > 200:
-            starts.pop(next(iter(starts)))
-
-    def on_trace_end(self, trace):
-        pass
-
-    def on_span_start(self, span):
-        pass
-
-    def on_span_end(self, span):
-        pass
-
-    def shutdown(self):
-        pass
-
-    def force_flush(self):
-        pass
-
-
 def _acme_tools():
     from agents import function_tool
     return [function_tool(fn) for fn in (lookup_order, flag_for_billing, lock_account, start_account_deletion)]
@@ -836,17 +866,15 @@ def setup():
     """Install, define what the cells use, and show the sample agent as DecimalAI serves it."""
     names = globals()
     installed = _install(PINS, "decimalai and the OpenAI Agents SDK")
-    os.environ["DECIMALAI_SKILL_ROUTE_TIMEOUT_S"] = "45"  # the first run waits for the skill list
+    # How long a run waits for the skill list: 30 s, the most the SDK takes (it caps the setting).
+    os.environ["DECIMALAI_SKILL_ROUTE_TIMEOUT_S"] = "30"
     try:
         import decimalai
     except ImportError as error:
         raise Stop(f"decimalai didn't install ({error}). Run this cell again.") from None
     names["decimalai"] = decimalai
     names["ACME_TOOLS"] = _acme_tools()
-    if not _STATE.get("clock"):
-        from agents.tracing import add_trace_processor
-        add_trace_processor(_RunClock())
-        _STATE["clock"] = True
+    _plain_errors_in_cells()
     print(("Installed" if installed else "Ready:") + f" decimalai {decimalai.__version__} and the OpenAI Agents SDK.")
     _show_sample()
 
@@ -878,8 +906,8 @@ def _sample_card():
     _STATE["sample"] = {"prompt": demo.get("prompt") or "", "prompt_version": demo.get("prompt_version"),
                         "skills": [s.get("name") for s in skills], "fee": parse_fee(body)}
     version = published.get("latest_version_number")
-    blocks = [("p", [("b", demo.get("agent_name") or "order-support")]
-               + ([f" · prompt v{demo['prompt_version']}"] if demo.get("prompt_version") else [])),
+    # No prompt version here: the sample's history is its own, and your copy starts its own at v1.
+    blocks = [("p", [("b", demo.get("agent_name") or "order-support")]),
               ("quote", [_first_line(demo.get("prompt"))]),
               ("p", [f"Its menu of {len(skills)} skills: " + ", ".join(s.get("name") or "?" for s in skills)])]
     row = fee_row(body)
@@ -891,41 +919,74 @@ def _sample_card():
 
 
 # ── 1 · Connect ─────────────────────────────────────────────────────────────
+_EDITOR_ONLY = "That DecimalAI key can't make changes in its team. Use the tutorial's key: Copy key on Part 3."
+
+
+def _sentence(message):
+    """DecimalAI's own words as a sentence: never an error page, never a key."""
+    text = " ".join(str(message or "").split())
+    if not text or "<" in text and ">" in text:
+        return None
+    text = re.sub(r"dai_sk_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{6,}", "[key]", text)
+    text = text if len(text) <= 400 else text[:399].rstrip() + "…"
+    return text if text[-1] in ".!?…" else text + "."
+
+
 def _decimal_key_problem(error, key):
+    """One sentence for a DecimalAI request that failed. A 4xx says what DecimalAI said; no answer
+    (a timeout, a 5xx) or a busy DecimalAI says to run this cell again in a minute."""
     if error.status is None:
-        return f"Couldn't reach DecimalAI from here ({error.message}). Run this cell again."
+        return f"Couldn't reach DecimalAI from here ({error.message}). Run this cell again in a minute."
     if error.status == 401:
         return key.failed()
     if error.status == 403:
-        return ("That DecimalAI key can't make changes in its workspace. Use the tutorial's key: "
-                "Copy key on Part 3.")
+        return _EDITOR_ONLY
     if error.status == 409 and "choose a workspace" in (error.message or "").lower():
-        return "That DecimalAI key isn't tied to one workspace. Use the tutorial's key: Copy key on Part 3."
-    if error.status == 409 and error.message:
-        return error.message  # DecimalAI's own sentence for this case
+        return "That DecimalAI key isn't tied to one team. Use the tutorial's key: Copy key on Part 3."
+    if error.status == 429:
+        return "DecimalAI is busy right now. Run this cell again in a minute."
+    if error.status < 500:
+        said = _sentence(error.message)  # DecimalAI's own sentence: a plan's agent limit (402), say
+        return said or f"DecimalAI refused this ({error.status})."
     return f"DecimalAI didn't answer as expected ({error.status}). Run this cell again in a minute."
 
 
-def _copy_problem(error, key, name):
+def _journey_agent(key_value):
+    """The agent your tutorial progress follows, by name, or None: DecimalAI hands it back whatever
+    name connect() asks for."""
+    try:
+        journey = _api("GET", "/api/v1/onboarding", key=key_value).get("journey") or {}
+        agent = journey.get("agent") or {}
+        return agent.get("name") if journey.get("path") == "tutorial" and agent.get("name") else None
+    except Exception:
+        return None
+
+
+def _copy_problem(error, key, name, workspace=None):
     code = error.code or ""
     other = name + "-2" if not name.endswith("-2") else name[:-2] + "-3"
     if code == "tutorial_agent_exists":
         return (f"You already have an agent called {name}, and it isn't the tutorial's copy. Run "
-                f'connect("{other}") to make the copy under that name. (Part 1 can reuse yours instead.)')
+                f'connect("{other}") to make the copy under that name.')
     if code == "tutorial_agent_name_unavailable":
         return f'The name {name} is taken in your organization. Run connect("{other}") to use another name.'
     if code == "demo_unavailable" and _STATE.get("sample") and (error.message or "").startswith("The demo agent"):
-        return (f"Your {name} has no saved prompt or skills, so it isn't the tutorial's copy. Run "
-                f'connect("{other}") to make a fresh copy under that name.')
+        # The sample is up, so it's your copy: DecimalAI returns the agent your progress follows
+        # before it reads the name, so another name gets the same answer. Its versions page can
+        # roll it back to one that had them.
+        copy = _journey_agent(key.value) or name
+        versions = _app() + "/agents/" + urllib.parse.quote(copy, safe="") + "/versions" + _with([], workspace)
+        return (f"Your copy, {copy}, has lost its saved prompt or its skills, so DecimalAI can't serve it. On "
+                f"its versions page, roll it back to a version that has them, then run this cell again: {versions}")
     if code == "demo_unavailable":
         return "DecimalAI couldn't make your copy just now. Run this cell again in a minute."
     if code == "tutorial_agent_unavailable":
         return ("Your tutorial's copy of the agent was removed. Choose a new agent on your DecimalAI Home, "
                 "then run this cell again.")
     if code == "tutorial_demo_workspace":
-        return "That key is for DecimalAI's own sample workspace. Sign in on Part 3 to get your own key."
+        return "That key is for DecimalAI's own sample team. Sign in on Part 3 to get your own key."
     if code == "tutorial_workspace_changed":
-        return "Your key's workspace changed while connecting. Run this cell again."
+        return "Your key's team changed while connecting. Run this cell again."
     return _decimal_key_problem(error, key)
 
 
@@ -936,15 +997,11 @@ def _skill_copy_problem(error, key, agent_name):
     return _decimal_key_problem(error, key)
 
 
-def _sdk_uses(key):
-    """A rerun with another DecimalAI key: the SDK, already started with the old one, switches."""
-    sdk = sys.modules.get("decimalai")
-    try:
-        config = sdk._config._config if sdk is not None else None
-        if config is not None and getattr(config, "api_key", None) != key:
-            sdk.init(api_key=key)
-    except Exception:
-        pass
+def _sdk_key(key):
+    """The DecimalAI SDK takes your key from here, not from the environment: agent_config() in the
+    next cell reads it, and a run of 1 · Connect with another key switches it."""
+    import decimalai
+    decimalai.init(api_key=key.value, base_url=_base(), verify=False)  # this cell has just checked it
 
 
 def connect(agent_name="order-support"):
@@ -952,17 +1009,25 @@ def connect(agent_name="order-support"):
     names = globals()
     keys = _gather_keys()
     key = keys["decimal"]
+    said = []
+
+    def waiting():  # once, the first time DecimalAI is slow to answer
+        if not said:
+            said.append(True)
+            print("Still waiting for DecimalAI…")
+
+    workspace = None
     try:
-        workspace = _api("GET", "/api/v1/tutorial/agent", key=key.value).get("workspace_id")
-        agent = _api("POST", "/api/v1/tutorial/agent", key=key.value, payload={
+        workspace = _api("GET", "/api/v1/tutorial/agent", key=key.value, waiting=waiting).get("workspace_id")
+        agent = _api("POST", "/api/v1/tutorial/agent", key=key.value, waiting=waiting, payload={
             "confirmed_workspace_id": workspace, "agent_name": agent_name, "reuse_existing": False})
     except ApiError as error:
-        raise Stop(_copy_problem(error, key, agent_name)) from None
+        raise Stop(_copy_problem(error, key, agent_name, workspace)) from None
     payload = {"skill_name": TUTORIAL_SKILL}
     if agent.get("journey_id"):
         payload["journey_id"] = agent["journey_id"]
     try:
-        copy = _api("POST", "/api/v1/tutorial/skill-copy", key=key.value, payload=payload)
+        copy = _api("POST", "/api/v1/tutorial/skill-copy", key=key.value, payload=payload, waiting=waiting)
     except ApiError as error:
         raise Stop(_skill_copy_problem(error, key, agent.get("agent_name") or agent_name)) from None
     fee = parse_fee(copy.get("body"))
@@ -970,20 +1035,16 @@ def connect(agent_name="order-support"):
         raise Stop(f"Your copy of {TUTORIAL_SKILL} has no restocking fee in its 'Opened and working' row. "
                    "Put one back in the dashboard, then run this cell again.")
     model = _use_model(keys["model"])
-    os.environ["DECIMAL_API_KEY"] = key.value
-    _sdk_uses(key.value)
-    model_key = keys["model"]
-    origins = {"DECIMAL_API_KEY": (key.value, key.source, key.name)}
-    origins["ANTHROPIC_API_KEY" if model_key.kind == "anthropic" else "OPENAI_API_KEY"] = (
-        model_key.value, model_key.source, model_key.name)
-    _STATE.update(key=key.value, workspace=agent.get("workspace_id") or workspace, journey=agent.get("journey_id"),
-                  agent_name=agent.get("agent_name") or agent_name, prompt_version=agent.get("prompt_version"),
-                  skills=[s.get("name") for s in agent.get("skills") or []], records={}, origins=origins,
+    _sdk_key(key)
+    _STATE.update(key=key.value, keys=keys, workspace=agent.get("workspace_id") or workspace,
+                  journey=agent.get("journey_id"), agent_name=agent.get("agent_name") or agent_name,
+                  prompt_version=agent.get("prompt_version"), skills=[s.get("name") for s in agent.get("skills") or []],
+                  records={}, seen={},
                   copy={"name": copy.get("name") or TUTORIAL_SKILL, "skill_id": copy.get("skill_id"),
                         "version": copy.get("version"), "fee": fee},
                   baseline={"version": copy.get("version"), "fee": fee}, versions={}, model_label=model.label)
     names.update(AGENT=_STATE["agent_name"], MODEL=model.model, PROVIDER=model.provider,
-                 COUNT_COST=COSTS[model.provider][1])
+                 COUNT_COST=COSTS[model.provider][1], CONCURRENCY=AT_ONCE[model.provider])
     _save_part("build-it")
     _display(_connect_card(agent, copy, fee, model))
 
@@ -1099,37 +1160,60 @@ def _flush():
         pass
 
 
+#: How far back from the moment show() first sees a run it looks for that run's record. The SDK
+#: stamps a record's start when Runner.run starts, and the cells call show() as soon as it ends.
+RUN_WINDOW = timedelta(minutes=5)
+
+
+def _first_seen(result):
+    """When show() (or review()) first looked at this run."""
+    seen = _STATE.setdefault("seen", {})
+    kept = seen.get(id(result))
+    if not kept or kept[0] is not result:
+        kept = seen[id(result)] = (result, _now())
+        while len(seen) > 200:
+            seen.pop(next(iter(seen)))
+    return kept[1]
+
+
+def _matching_row(question, reply, claimed, since):
+    """The newest run of this question since `since`, the one with this reply if there is one."""
+    try:
+        rows = _api("GET", "/api/v1/traces", key=_key(), params={
+            "agent_name": _STATE.get("agent_name"), "limit": 20, "sort": "-started_at",
+            "started_at_from": since.isoformat(timespec="seconds")}).get("traces") or []
+    except ApiError:
+        return None
+    mine = [row for row in rows if row.get("id") not in claimed and row.get("source_type") in (None, "production")
+            and question[:100] and _norm(row.get("user_input_preview")).startswith(question[:100])]
+    return next((r for r in mine if reply and _norm(r.get("final_output_preview")).startswith(reply[:60])),
+                mine[0] if mine else None)
+
+
 def _record(result, wait=30.0):
-    """What DecimalAI recorded for this run, or None when it isn't there within `wait` seconds."""
+    """What DecimalAI recorded for this run, or None when it isn't there within `wait` seconds. The
+    run list has no skills or versions, so a record is the run's details: until they come it is
+    asked again, and only a complete record is kept."""
     records = _STATE.setdefault("records", {})
     kept = records.get(id(result))
     if kept and kept[0] is result:
         return kept[1]
+    since = _first_seen(result) - RUN_WINDOW
     _flush()
-    trace_id = getattr(getattr(result, "_trace_state", None), "trace_id", None)
-    started = (_STATE.get("starts") or {}).get(trace_id) or _now() - timedelta(minutes=15)
     question, reply = _norm(_question(result)), _norm(_reply(result))
     claimed = {pair[1]["id"] for pair in records.values() if pair[1]}
     deadline = _clock() + wait
     while True:
-        try:
-            rows = _api("GET", "/api/v1/traces", key=_key(), params={
-                "agent_name": _STATE.get("agent_name"), "limit": 20, "sort": "-started_at",
-                "started_at_from": (started - timedelta(seconds=5)).isoformat(timespec="seconds")}).get("traces") or []
-        except ApiError:
-            rows = []
-        mine = [row for row in rows if row.get("id") not in claimed and row.get("source_type") in (None, "production")
-                and question[:100] and _norm(row.get("user_input_preview")).startswith(question[:100])]
-        row = next((r for r in mine if reply and _norm(r.get("final_output_preview")).startswith(reply[:60])),
-                   mine[-1] if mine else None)
+        row = _matching_row(question, reply, claimed, since)
         if row is not None:
             try:
                 detail = _api("GET", "/api/v1/traces/" + urllib.parse.quote(row["id"], safe=""), key=_key())
             except ApiError:
-                detail = row
-            found = _summary(detail)
-            records[id(result)] = (result, found)
-            return found
+                detail = None  # not readable yet: ask again, never make do with the list row
+            if detail and detail.get("id"):
+                found = _summary(detail)
+                records[id(result)] = (result, found)
+                return found
         if _clock() >= deadline:
             return None
         _sleep(1.0)
@@ -1156,17 +1240,11 @@ def _summary(detail):
 
 # ── your copy's versions ────────────────────────────────────────────────────
 def _copy_versions():
-    """Every version of your copy, newest first: a read that doesn't count as a use of the skill."""
+    """Every version of your copy, newest first: a read that doesn't count as a use of the skill.
+    DecimalAI finds the copy by name in your organization, the name skill-copy returned."""
     copy = _STATE["copy"]
-    try:
-        rows = _api("GET", "/api/v1/skills/" + urllib.parse.quote(copy["name"], safe="") + "/versions",
-                    key=_key()).get("versions") or []
-    except ApiError as error:
-        if error.status != 404 or not copy.get("skill_id"):
-            raise
-        skill = _api("GET", "/api/v1/skills/" + urllib.parse.quote(copy["skill_id"], safe=""), key=_key())
-        latest = skill.get("latest_version") or {}
-        rows = [{**latest, "body_markdown": skill.get("body_markdown")}] if latest else []
+    rows = _api("GET", "/api/v1/skills/" + urllib.parse.quote(copy["name"], safe="") + "/versions",
+                key=_key()).get("versions") or []
     known = _STATE.setdefault("versions", {})
     for row in rows:
         number = row.get("version_number")
@@ -1294,8 +1372,12 @@ def _show_pair(result, record, before, earlier):
     if record is not None and not record["offered"]:
         return _display(Card(None, [("p", [("red", _MISSED)])], tone="error"))
     blocks = [("quote", [("b", "Q: "), _question(result)]), ("quote", _reply_parts(_reply(result), None)),
-              ("table", ["Question", "Skills offered", "Opened", ""], [_row(before, earlier), _row(result, record)]),
-              ("p", ["The model reads the menu and opens a skill only when a question needs it."])]
+              ("table", ["Question", "Skills offered", "Opened", ""], [_row(before, earlier), _row(result, record)])]
+    if record is not None and not record["opened"]:
+        blocks.append(("p", ["The model reads the menu and opens a skill only when a question needs it."]))
+    elif record is not None:
+        blocks.append(("p", [f"For this question the model opened {_opened_text(record)}. It reads the menu and "
+                             "decides for itself which skills to open."]))
     return _display(Card(None, blocks, tone="ok"))
 
 
@@ -1462,3 +1544,140 @@ def review(result):
     else:
         print("Not marked. Open the run in your dashboard to see what the model read.")
     _save_part("see-what-it-did")
+
+
+# ── an error in any cell below: one plain red sentence, as a Stop shows ─────
+_RERUN = "then run 1 · Connect again, then this cell"
+_NOT_ANSWERED = "DecimalAI didn't answer just now. Run this cell again."
+_SITES = {"OpenAI": "platform.openai.com", "Anthropic": "console.anthropic.com"}
+
+
+def _chain(error):
+    """The error, what it was raised from (as Python's own traceback follows it), and the errors a
+    group holds."""
+    seen, queue = [], [error]
+    while queue and len(seen) < 12:
+        each = queue.pop(0)
+        if not isinstance(each, BaseException) or any(each is other for other in seen):
+            continue
+        seen.append(each)
+        held = getattr(each, "exceptions", None)
+        queue += list(held) if isinstance(held, (tuple, list)) else []
+        queue.append(each.__cause__ or (None if each.__suppress_context__ else each.__context__))
+    return seen
+
+
+def _host_of(error):
+    try:
+        return error.request.url.host or ""
+    except Exception:  # an error with no request
+        return ""
+
+
+def _decimalai_said(error):
+    """DecimalAI's own message from the answer an SDK error carries: from its JSON, never the page."""
+    try:
+        return _problem(error.response.json())[1]
+    except Exception:  # no answer, or not JSON (an error page from the edge)
+        return None
+
+
+def _decimalai_sentence(error):
+    """An error from the DecimalAI SDK, as one sentence; None for anything else."""
+    top = (type(error).__module__ or "").split(".")[0]
+    name = type(error).__name__
+    if top == "decimalai":
+        if name == "DecimalRateLimitError":
+            return "DecimalAI is busy: wait a moment, then run this cell again."
+        if name == "DecimalQuotaExceededError":
+            return _sentence(str(error))  # the plan's quota, in DecimalAI's words
+    elif top != "httpx" or not _host_of(error) or _host_of(error) not in (
+            urllib.parse.urlsplit(_base()).hostname, urllib.parse.urlsplit(_app()).hostname):
+        return None  # an httpx error only when it is a request to DecimalAI the SDK let through
+    status = getattr(error, "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if not isinstance(status, int):  # no answer at all, or the SDK's own error (said as usual)
+        return _NOT_ANSWERED if top == "httpx" else None
+    if status == 401:
+        key = (_STATE.get("keys") or {}).get("decimal")
+        return key.failed(_RERUN) if key else "DecimalAI didn't take the key. Run 1 · Connect, then this cell."
+    if status == 403:
+        return _EDITOR_ONLY
+    if status == 429:
+        return "DecimalAI is busy: wait a moment, then run this cell again."
+    if status >= 500:  # 520, 522 and 524 included: the edge got no answer in time
+        return _NOT_ANSWERED
+    return _sentence(_decimalai_said(error)) or f"DecimalAI refused this ({status})."
+
+
+def _provider_sentence(error):
+    """An error from the OpenAI or Anthropic SDK, or from LiteLLM (Claude), as one sentence; None
+    for the rest."""
+    top = (type(error).__module__ or "").split(".")[0]
+    if top not in ("openai", "anthropic", "litellm"):
+        return None
+    provider = "OpenAI" if top == "openai" else "Anthropic"  # LiteLLM carries only Claude here
+    names = {kind.__name__ for kind in type(error).__mro__}
+    status = getattr(error, "status_code", None)
+    said = str(getattr(error, "message", None) or error).lower()
+    if (getattr(error, "code", None) == "insufficient_quota" or "insufficient_quota" in said
+            or "exceeded your current quota" in said or "credit balance" in said):
+        return (f"Your {provider} account has no credit yet. Add some at {_SITES[provider]}, "
+                "then run this cell again.")
+    if "AuthenticationError" in names or status == 401:
+        key = (_STATE.get("keys") or {}).get("model")
+        if key is not None and key.provider == provider:
+            return key.failed(_RERUN)
+        return f"Your {provider} key didn't work. Run 1 · Connect again with one that does, then this cell."
+    if "PermissionDeniedError" in names or status == 403:
+        return f"Your {provider} key can't use this model. Use a key from a project that can, {_RERUN}."
+    if names & {"APITimeoutError", "Timeout", "APIConnectionError"}:
+        return f"Couldn't reach {provider} just now. Run this cell again."
+    if (names & {"RateLimitError", "InternalServerError", "ServiceUnavailableError"} or status == 429
+            or isinstance(status, int) and status >= 500):
+        return f"{provider} is busy: wait a moment, then run this cell again."
+    return None
+
+
+def plain_error(error):
+    """The one sentence a cell shows for a known error, or None to show the error as usual. Never a
+    key, never a server's error page."""
+    if hasattr(error, "_render_traceback_"):
+        return None  # a Stop (or anything else) that already says itself
+    for each in _chain(error):
+        sentence = _decimalai_sentence(each) or _provider_sentence(each)
+        if sentence:
+            return sentence
+    return None
+
+
+def _show_plainly(shell, etype, value, tb, tb_offset=None):
+    """What IPython calls for an error in a cell."""
+    try:
+        sentence = plain_error(value)
+    except Exception:  # the handler must never fail itself: IPython would turn it off
+        sentence = None
+    if sentence is None:
+        shell.showtraceback((etype, value, tb), tb_offset=tb_offset)
+    else:
+        shell.showtraceback((Stop, Stop(sentence), tb))
+    return []
+
+
+def _plain_errors_in_cells():
+    """In Jupyter and Colab, a known error in any cell below shows as one red sentence, the way a
+    Stop does, instead of a traceback with the server's whole error page in it. Anything else shows
+    as it always does. Outside IPython this does nothing."""
+    try:
+        from IPython import get_ipython
+    except ImportError:
+        return False
+    shell = get_ipython()
+    if shell is None or not hasattr(shell, "set_custom_exc"):
+        return False
+    if getattr(shell, "custom_exceptions", ()) and not getattr(shell, "_decimalai_plain_errors", False):
+        return False  # another handler is in place: leave it be
+    shell.set_custom_exc((Exception,), _show_plainly)
+    shell._decimalai_plain_errors = True
+    return True

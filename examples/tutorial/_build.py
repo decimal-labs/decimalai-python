@@ -47,9 +47,11 @@ recorded. An end-to-end run makes that file from a notebook it executed:
 
     python examples/tutorial/_build.py --record executed.ipynb [--date 2026-12-04]
 
-which keeps each code cell's text and HTML outputs (a link into the account that ran it keeps its
-text and loses its address; keys, emails and ids are taken out; an error output is refused) and
-rebuilds every notebook.
+which keeps each code cell's stdout, text and HTML outputs (stderr goes; a link into the account
+that ran it keeps its words, says it is a link in your own run and loses its address; keys, emails
+and ids are taken out) and rebuilds every notebook. It refuses, writing nothing, a run with an
+error, a cell that shows nothing, a path on the machine that ran it, a web address other than the
+docs, a library's warning, or a card for a problem (sanitize_outputs).
 
     python examples/tutorial/_build.py
 """
@@ -666,9 +668,11 @@ after = await Runner.run(agent, KETTLE)  # the same agent object
 show(after, before)
 review(after)''',
     "count-it": '''SKILL = "acme-returns-policy"  #@param ["acme-returns-policy", "diagnostic-triage-questions"]
-input(f"Count it? 16 runs on your {PROVIDER} key, about 3 minutes, {COUNT_COST}. Press Enter.")
-served = await decimalai.evaluate_async(agent, CASES, evals=CHECKS)
-without = await decimalai.evaluate_async(agent, CASES, evals=CHECKS, exclude_skills=[SKILL])
+input(f"Count it? 16 runs on your {PROVIDER} key, {COUNT_COST}. Press Enter.")
+# CONCURRENCY, from 1 · Connect: 4 runs at once on OpenAI, one at a time on Claude
+served = await decimalai.evaluate_async(agent, CASES, evals=CHECKS, concurrency=CONCURRENCY)
+without = await decimalai.evaluate_async(agent, CASES, evals=CHECKS, exclude_skills=[SKILL],
+                                         concurrency=CONCURRENCY)
 show(without.compare(served))''',
 }
 
@@ -683,13 +687,14 @@ def order_support_text(recorded):
             "\n"
             "# Your order-support, in your own code\n"
             "\n"
-            f"Parts 3–5 of the [DecimalAI tutorial]({DOCS}/try-it) · about 15 minutes\n"
+            f"Parts 3–5 of the [DecimalAI tutorial]({DOCS}/try-it)\n"
             "\n"
             f"**What you need:** your DecimalAI key (**Copy key** on [Part 3]({DOCS}/run-it-in-your-code)), and an "
             "OpenAI or Anthropic API key with credit. New accounts buy at least $5; this notebook uses a few cents. "
             "That key stays in this session and goes only to OpenAI or Anthropic.\n"
             "\n"
-            "Press **Runtime → Run all**. It stops for your keys, while you change the fee, and before counting."
+            "Press **Runtime → Run all**. It stops for your keys, while you change the fee, to ask whether the "
+            "new answer looks right, and before counting."
             f"{opening}\n"
             "\n"
             "The setup cell is hidden to keep this short. **Show code** reads it.\n"
@@ -730,7 +735,8 @@ def order_support_text(recorded):
             "\n"
             "Eight questions and four checks, run as DecimalAI serves your agent, then with one skill left out. "
             "DecimalAI records them as evaluation runs, kept apart from your agent's everyday runs. The card leads "
-            "with the check that moved most, and links both runs of each question that changed."),
+            "with the check that moved most, and links both runs of each question that changed. On an Anthropic "
+            "key the runs go one at a time, to stay inside a new account's rate limit."),
         "use-it": (
             "## 7 · Use it in your app\n"
             "\n"
@@ -750,39 +756,98 @@ def setup_source(helpers_text):
     return f"#@title {SETUP_TITLE}\n" + helpers_text.rstrip("\n") + "\n\n\nsetup()"
 
 
-# Recorded outputs come from a real run in someone's account. What would point back at it goes:
-# a link into the dashboard keeps its text and loses its address; ids, keys and emails go.
+# Recorded outputs come from a real run, in someone's account, on someone's machine. Before any of
+# it is kept:
+# - what a cell wrote to stderr goes (library warnings, progress bars);
+# - a link into the dashboard keeps its words, says it is a link in your own run, and loses its
+#   address; ids, keys, emails and the clock's time zone go;
+# - a path on that machine, any other web address, a library's warning, or a card for a problem (a
+#   record that didn't show, skills that didn't arrive, a red line) stops the recording: that run is
+#   not the story the notebook should open on.
+IN_YOUR_RUN = " (a link in your own run)"
 _APP_ANCHOR = re.compile(r'<a\s[^>]*href="https?://app\.decimal\.ai[^"]*"[^>]*>(.*?)</a>', re.S)
-_APP_URL = re.compile(r"\s?https?://app\.decimal\.ai[^\s\"'<>]*")
+# A card's plain text writes a link as "label ↗ address". The address stops before the punctuation
+# after it, so "Open your runs ↗ https://…: it appears there" keeps its colon.
+_APP_URL = re.compile(r"[ \t]*(?:↗[ \t]*)?https?://app\.decimal\.ai[^\s\"'<>]*?(?=[.,:;!?)\]]*(?:[\s\"'<>]|$))")
 _UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 _SECRET = re.compile(r"dai_sk_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{8,}")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_CLOCK_ZONE = re.compile(r"\b(\d{1,2}:\d{2}:\d{2}) [A-Z][A-Za-z]{1,4}\b")  # "16:20:31 WITA": where it ran
+_LOCAL_PATH = re.compile(r"/Users/|/home/|/private/|/var/folders/|/tmp/|/usr/(?:local/)?lib/|[A-Za-z]:\\|"
+                         r"site-packages|dist-packages")
+_ADDRESS = re.compile(r"https?://([^/\s\"'<>?#:]+)", re.I)
+_LIBRARY_NOISE = re.compile(r"\b\w*Warning\b|warnings\.warn|^\s*(?:WARNING|ERROR|CRITICAL)\b|LiteLLM\.Info|"
+                            r"Give Feedback / Get Help|Provider List:|skipping trace export|\[non-fatal\]|"
+                            r"Traceback \(most recent call last\)", re.M)
+# What the cards say when something went wrong (the helpers' own words), and the colours of a red
+# line and of a warning card.
+_PROBLEM_CARDS = ("hasn't shown this run's record yet", "didn't arrive in time", "un this cell again",
+                  "Run 1 · Connect", "didn't state the amount", "not recorded yet", "Couldn't", "didn't finish",
+                  "Skipped the question", "couldn't be updated", "#d64545", "#c98a1b")
+
+
+class RecordingRefused(ValueError):
+    """A recorded run that shows a problem, or points back at the machine or account that ran it."""
+
+
+def _relabel(label):
+    return label.replace("↗", "").rstrip() + IN_YOUR_RUN
 
 
 def sanitize_text(text):
-    text = _APP_ANCHOR.sub(r"\1", text)
-    text = _APP_URL.sub("", text)
+    text = _APP_ANCHOR.sub(lambda found: _relabel(found.group(1)), text)
+    text = _APP_URL.sub(IN_YOUR_RUN, text)
     text = _SECRET.sub("[key]", text)
     text = _EMAIL.sub("[email]", text)
+    text = _CLOCK_ZONE.sub(r"\1", text)
     return _UUID.sub("…", text)
 
 
-def sanitize_outputs(outputs):
-    """A cell's recorded outputs, kept to text and HTML, with nothing that points at the account that ran it."""
+def _refusal(text):
+    """Why an output, once sanitized, can't be recorded; None when it can."""
+    found = _LOCAL_PATH.search(text)
+    if found:
+        return f"a path on the machine that ran it ({found.group(0)}…)"
+    for host in _ADDRESS.findall(text):
+        if host.lower() != "docs.decimal.ai" and not host.lower().endswith(".example"):
+            return f"a web address other than the docs ({host})"
+    found = _LIBRARY_NOISE.search(text)
+    if found:
+        return f"a library's warning ({found.group(0).strip()})"
+    for phrase in _PROBLEM_CARDS:
+        if phrase in text:
+            return f"a card for a problem ({phrase.strip()})"
+    return None
+
+
+def sanitize_outputs(outputs, cell=""):
+    """A cell's recorded outputs: stdout, text and HTML only, with nothing that points at the account
+    or machine that ran it. Raises RecordingRefused for a run that shows a problem."""
     clean = []
     for output in outputs:
         kind = output.get("output_type")
         if kind == "error":
-            raise ValueError("a recorded run must not end in an error: run it again until every cell finishes")
+            raise RecordingRefused(f"cell {cell}: a recorded run must not end in an error. Run the notebook "
+                                   "again until every cell finishes")
         if kind == "stream":
-            text = "".join(output.get("text") or [])
-            clean.append({"output_type": "stream", "name": output.get("name", "stdout"),
-                          "text": _s(sanitize_text(text))})
+            if output.get("name") == "stderr":
+                continue
+            kept = {"output_type": "stream", "name": "stdout",
+                    "text": _s(sanitize_text("".join(output.get("text") or [])))}
+            shown = "".join(kept["text"])
         elif kind in ("display_data", "execute_result"):
             data = {mime: _s(sanitize_text("".join(value) if isinstance(value, list) else value))
                     for mime, value in (output.get("data") or {}).items() if mime in ("text/html", "text/plain")}
-            if data:
-                clean.append({"output_type": "display_data", "metadata": {}, "data": data})
+            if not data:
+                continue
+            kept = {"output_type": "display_data", "metadata": {}, "data": data}
+            shown = "\n".join("".join(value) for value in data.values())
+        else:
+            continue
+        why = _refusal(shown)
+        if why:
+            raise RecordingRefused(f"cell {cell}: {why}")
+        clean.append(kept)
     return clean
 
 
@@ -808,16 +873,21 @@ def order_support_notebook(helpers_text, recorded=None):
         cell["id"] = cell_id
         outputs = (recorded or {}).get("outputs", {}).get(cell_id)
         if cell["cell_type"] == "code" and outputs:
-            cell["outputs"] = [recorded_label(recorded["recorded_on"])] + sanitize_outputs(outputs)
+            cell["outputs"] = [recorded_label(recorded["recorded_on"])] + sanitize_outputs(outputs, cell_id)
     return ORDER_SUPPORT, {"cells": cells, "metadata": META, "nbformat": 4, "nbformat_minor": 5}
 
 
 def record(executed_path, day):
-    """The outputs of a notebook an end-to-end run executed, by code cell id, sanitized."""
+    """The outputs of a notebook an end-to-end run executed, by code cell id, sanitized. Refuses a
+    run in which a code cell shows nothing (it didn't run) or shows a problem."""
     with open(executed_path) as f:
         executed = json.load(f)
-    outputs = {cell["id"]: sanitize_outputs(cell.get("outputs") or []) for cell in executed["cells"]
+    outputs = {cell["id"]: sanitize_outputs(cell.get("outputs") or [], cell["id"]) for cell in executed["cells"]
                if cell.get("cell_type") == "code" and cell.get("id") and cell.get("outputs")}
+    outputs = {cell_id: kept for cell_id, kept in outputs.items() if kept}
+    silent = [cell_id for cell_id in ("setup", *ORDER_SUPPORT_CODE) if cell_id not in outputs]
+    if silent:
+        raise RecordingRefused("these cells show nothing, so the run didn't reach them: " + ", ".join(silent))
     return {"recorded_on": day, "outputs": outputs}
 
 
@@ -828,21 +898,52 @@ def _write(path, nb):
     print("wrote", path)
 
 
-if __name__ == "__main__":
-    args = sys.argv[1:]
-    if args[:1] == ["--record"]:
-        day = args[args.index("--date") + 1] if "--date" in args else _date.today().isoformat()
-        with open(os.path.join(HERE, RECORDED), "w") as f:
-            json.dump(record(args[1], day), f, indent=1, ensure_ascii=False)
-            f.write("\n")
-        print("wrote", RECORDED)
-    # Next to this file: tests/test_notebook_examples.py rebuilds in a temp dir and diffs.
-    for key, sdk in SDKS.items():
-        _write(*notebook(key, sdk))
+def _write_whole(path, data):
+    """Written whole or not at all: a file beside it, then a rename."""
+    partial = path + ".partial"
+    with open(partial, "w") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    os.replace(partial, path)
+
+
+def _read_recorded():
+    path = os.path.join(HERE, RECORDED)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except ValueError:
+        raise RecordingRefused(f"{RECORDED} isn't valid JSON: delete it, or record a run again") from None
+
+
+def main(args):
+    """Rebuild every notebook; with --record, first take a run's outputs, once they pass every check."""
     with open(os.path.join(HERE, HELPERS)) as f:
         helpers = f.read()
-    recorded = None
-    if os.path.exists(os.path.join(HERE, RECORDED)):
-        with open(os.path.join(HERE, RECORDED)) as f:
-            recorded = json.load(f)
-    _write(*order_support_notebook(helpers, recorded))
+    recording = args[:1] == ["--record"]
+    if recording and (len(args) < 2 or args[1].startswith("--")):
+        print("usage: python _build.py --record executed.ipynb [--date YYYY-MM-DD]", file=sys.stderr)
+        return 2
+    try:
+        if recording:
+            day = args[args.index("--date") + 1] if "--date" in args else _date.today().isoformat()
+            recorded = record(args[1], day)
+            order_support_notebook(helpers, recorded)  # it builds, before anything is written
+            _write_whole(os.path.join(HERE, RECORDED), recorded)
+            print("wrote", RECORDED)
+        built = [notebook(key, sdk) for key, sdk in SDKS.items()]
+        built.append(order_support_notebook(helpers, _read_recorded()))
+    except RecordingRefused as error:
+        print(("Not recorded, and nothing was written: " if recording else f"Can't build {ORDER_SUPPORT}: ")
+              + f"{error}.", file=sys.stderr)
+        return 1
+    # Next to this file: tests/test_notebook_examples.py rebuilds in a temp dir and diffs.
+    for nb in built:
+        _write(*nb)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
