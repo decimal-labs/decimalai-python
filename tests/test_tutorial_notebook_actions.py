@@ -791,7 +791,7 @@ def test_an_anthropic_key_runs_claude_haiku_on_the_same_agent(h, monkeypatch):
     check = h.web.sent("POST api.anthropic.com/v1/messages")[0]
     assert check.headers["x-api-key"] == CLAUDE_KEY and check.payload["model"] == "claude-haiku-5-5"
     assert made == [CLAUDE_KEY] and (h.MODEL, h.PROVIDER) == ("litellm-model", "Anthropic")
-    assert "Claude Haiku on your Anthropic key · key works · under 1¢ for this notebook" in h.cards[-1].text()
+    assert "Claude Haiku on your Anthropic key · key works · about 2¢ for this notebook" in h.cards[-1].text()
     assert not h.web.sent("POST api.openai.com/v1/responses")
     h.web.on("POST api.anthropic.com/v1/messages", (400, {"type": "error", "error": {
         "type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API."}}))

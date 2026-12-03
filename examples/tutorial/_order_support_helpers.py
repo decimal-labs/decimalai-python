@@ -41,7 +41,8 @@ CLAUDE_PINS = ("openai-agents[litellm]==" + AGENTS_VERSION, "litellm==1.83.0", "
 ANTHROPIC_ROUTE = True  # False: an Anthropic key is refused with one sentence, OpenAI only
 OPENAI_MODEL = "gpt-5.4-mini"
 CLAUDE_MODEL = "claude-haiku-5-5"
-COSTS = {"OpenAI": ("about 5¢", "about 4¢"), "Anthropic": ("under 1¢", "under 1¢")}  # notebook, count
+# Measured on 2026-12-03 (DecimalAI's estimate for each run): the whole notebook, then the count.
+COSTS = {"OpenAI": ("about 5¢", "about 4¢"), "Anthropic": ("about 2¢", "about 1¢")}  # notebook, count
 # How many of the count's runs go at once: evaluate_async's own 4 on OpenAI, one at a time on
 # Claude, where a new account allows about 50 requests a minute and the count makes about 50.
 AT_ONCE = {"OpenAI": 4, "Anthropic": 1}
