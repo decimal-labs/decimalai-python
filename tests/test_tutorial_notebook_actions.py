@@ -867,7 +867,9 @@ def test_a_slow_decimalai_is_asked_again_twice_then_says_it_couldnt_reach_it(h):
     h.web.on(f"GET {API}/api/v1/tutorial/demo", timed_out, (520, {"title": "Error 520"}), (200, {"agent_name": "order-support"}))
     assert h._api("GET", "/api/v1/tutorial/demo") == {"agent_name": "order-support"}
     assert len(h.web.calls) == 3 and h.clock.slept == [2.0, 2.0]
-    assert h.web.calls[0].timeout == 60  # a slow answer is waited for, not cut off at 20 seconds
+    # A try still waiting at 15 s is sent again, not waited out: on 2026-12-03 the slow ones were stuck
+    # on the way to DecimalAI, which had answered everything it got in under 6 s.
+    assert h.web.calls[0].timeout == h.DECIMALAI_TIMEOUT == 15
 
     h.web.calls.clear()
     h.web.on(f"GET {API}/api/v1/tutorial/agent", timed_out)

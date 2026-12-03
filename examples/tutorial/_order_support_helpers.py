@@ -296,6 +296,14 @@ def _problem(body):
 #: What the edge says when DecimalAI didn't answer it in time: worth asking again.
 SLOW_STATUSES = (502, 520, 522, 524)
 
+#: How long one try of a DecimalAI call waits before it is asked again (up to `slow` times).
+#: DecimalAI answers this notebook's calls in under a second. On 2026-12-03 every request that
+#: reached DecimalAI was answered in under 6 s, and in a sample of that week's request logs none
+#: of this notebook's calls took 10 s. The ones that waited 30-60 s were stuck on the way there,
+#: and the same call sent again came back in 0.5 s. So a try still waiting at 15 s is given up
+#: and sent again.
+DECIMALAI_TIMEOUT = 15
+
 
 def _timed_out(error):
     reason = getattr(error, "reason", None)
@@ -373,7 +381,7 @@ def _api(method, path, *, key=None, params=None, payload=None, workspace=None, w
         headers["Authorization"] = "Bearer " + key
     if workspace:
         headers["X-Workspace-Id"] = workspace
-    return _request(method, url, headers=headers, payload=payload, waiting=waiting)
+    return _request(method, url, headers=headers, payload=payload, timeout=DECIMALAI_TIMEOUT, waiting=waiting)
 
 
 def _key():
