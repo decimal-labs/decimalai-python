@@ -1229,7 +1229,7 @@ def _when(value):
 def _summary(detail):
     started, ended = _when(detail.get("started_at")), _when(detail.get("ended_at"))
     prompt = detail.get("prompt") or {}
-    return {"id": detail.get("id"),
+    return {"id": detail.get("id"), "started": started,
             "seconds": (ended - started).total_seconds() if started and ended else None,
             "prompt_version": prompt.get("version"),
             "offered": list(detail.get("skills_offered_in_prompt") or []),
@@ -1279,16 +1279,38 @@ def _opened_copy(record):
     if entry is None:
         return None, None
     for attempt in range(2):
-        for number, known in (_STATE.get("versions") or {}).items():
-            if (entry.get("version_id") and known.get("id") == entry.get("version_id")) or \
-                    (entry.get("hash") and known.get("hash") == entry.get("hash")):
-                return number, known.get("fee")
+        versions = _STATE.get("versions") or {}
+        found = next((n for n, known in versions.items()
+                      if entry.get("version_id") and known.get("id") == entry.get("version_id")), None)
+        text = entry.get("hash") or (versions[found].get("hash") if found is not None else None)
+        same = [n for n, known in versions.items() if text and known.get("hash") == text]
+        if same:
+            # The same text can be saved more than once (10% → 5% → 10% → 5%), and DecimalAI may
+            # name the first version that had it. The run used the newest version with that
+            # text that existed when it started.
+            number = _newest_before(same, versions, record.get("started"))
+            return number, versions[number].get("fee")
+        if found is not None:
+            return found, versions[found].get("fee")
         if attempt == 0:
             try:
                 _copy_versions()
             except Exception:
                 break
     return None, None
+
+
+def _newest_before(numbers, versions, started):
+    """The highest version number among `numbers` made at or before `started`; the highest if unknown."""
+    made_by_then = []
+    for number in numbers:
+        made = _when(versions[number].get("created_at"))
+        try:
+            if started is not None and made is not None and made <= started:
+                made_by_then.append(number)
+        except TypeError:  # one time with a zone, one without
+            pass
+    return max(made_by_then or numbers)
 
 
 def _opened_text(record):

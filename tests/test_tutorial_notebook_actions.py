@@ -1079,6 +1079,38 @@ def test_before_and_after_the_change(h, monkeypatch):
                          "Nothing was redeployed.")
 
 
+def test_the_same_text_saved_twice_is_read_as_the_newest_version_with_that_text(h, monkeypatch):
+    """10% → 5% → 10% → 5%: DecimalAI may name the first version with the text; the run used the newest."""
+    connected(h, monkeypatch)
+    rows = [{"id": f"version-{n}", "version_number": n, "content_hash": digest, "body_markdown": skill_text(fee),
+             "created_at": made} for n, digest, fee, made in (
+                 (2, "hash-10", 10, "2026-12-03T13:50:00+00:00"), (3, "hash-5", 5, "2026-12-03T13:55:00+00:00"),
+                 (4, "hash-10", 10, "2026-12-03T13:58:00+00:00"), (5, "hash-5", 5, "2026-12-03T14:00:30+00:00"),
+                 (6, "hash-10", 10, "2026-12-03T14:30:00+00:00"))]  # v6 came after both runs
+    h.web.on(f"GET {API}/api/v1/skills/acme-returns-policy/versions", (200, {"versions": rows[::-1]}))
+
+    def run_record(trace_id, reply, digest, first_version, started):
+        row = {"id": trace_id, "source_type": "production", "user_input_preview": h.KETTLE,
+               "final_output_preview": reply[:200], "started_at": started}
+        h.web.on(f"GET {API}/api/v1/traces/{trace_id}", (200, {
+            **row, "ended_at": started, "prompt": {"version": 1, "source": "decimalai"},
+            "skills_offered_in_prompt": list(MY_SKILLS), "skills_loaded_by_agent": ["acme-returns-policy"],
+            "skills_delivered_versions": [{"name": "acme-returns-policy", "hash": digest,
+                                           "version_id": f"version-{first_version}"}]}))
+        return row
+
+    listing(h, run_record("trace-after", AFTER, "hash-5", 3, "2026-12-03T14:01:00+00:00"),
+            run_record("trace-before", REPLY, "hash-10", 2, "2026-12-03T13:59:00+00:00"))
+    before, after = run(h.KETTLE, REPLY, trace_id="t-b"), run(h.KETTLE, AFTER, trace_id="t-a")
+    h.show(before)
+    h.show(after, before)
+    card = h.cards[-1]
+    lines = card.text().splitlines()
+    assert lines[2].split()[:4] == ["Before", "skill", "v4", "(10%)"]  # not v2, and not v6 (made later)
+    assert lines[3].split()[:4] == ["After", "skill", "v5", "(5%)"]   # not v3
+    assert card.tone == "ok" and "still used" not in card.text()
+
+
 def test_an_after_run_on_the_old_version_or_with_no_amount_says_so(h, monkeypatch):
     connected(h, monkeypatch)
     listing(h, recorded(h, "trace-3", h.KETTLE, "A fee applies.", version=2), recorded(h, "trace-1", h.KETTLE, REPLY))
