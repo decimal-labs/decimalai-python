@@ -7,6 +7,8 @@ import inspect
 import json
 import os
 import re
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -180,3 +182,90 @@ def test_notebook_can_start_and_skip_with_a_blank_provider_key(sdk, monkeypatch,
     asyncio.run(env["ask"](QUESTION))
     assert "Skipped: no OPENAI_API_KEY" in capsys.readouterr().out
     assert constructors == []
+
+
+ALL_NOTEBOOKS = (*SDKS, "claude_agent_sdk")
+COUNTING = ("openai_agents", "claude_agent_sdk")  # the notebooks that end with Part 5's count
+
+
+def code_cells(sdk):
+    return ["".join(cell["source"]) for cell in notebook(sdk)["cells"] if cell["cell_type"] == "code"]
+
+
+def run_cell(source, env):
+    """Run a code cell in `env` as a notebook does, top-level awaits included."""
+    result = eval(compile(source, "notebook cell", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), env)
+    if inspect.iscoroutine(result):
+        asyncio.run(result)
+
+
+def test_openai_agents_program_pins_the_tutorial_model():
+    """Without model=, the Agents SDK runs its own default model, not the one the tutorial prices."""
+    assert load_program("openai_agents")["agent"].model == "gpt-5.4-mini"
+
+
+@pytest.mark.parametrize("sdk", ALL_NOTEBOOKS)
+def test_keys_cell_reads_the_key_alone_however_it_was_pasted(sdk, monkeypatch):
+    """Part 3's copy button gives the .env line, DECIMAL_API_KEY=dai_sk_..., and a Colab secret
+    holding all of it was sent as the key and refused."""
+    keys = next(source for source in code_cells(sdk) if "def secret" in source)
+    env = {"os": os}
+    body = [node for node in ast.parse(keys).body if isinstance(node, ast.FunctionDef)]
+    exec(compile(ast.Module(body=body, type_ignores=[]), "notebook keys", "exec"), env)
+    for pasted in ("dai_sk_test", "DECIMAL_API_KEY=dai_sk_test", ' DECIMAL_API_KEY = "dai_sk_test"\n',
+                   "'dai_sk_test'", '"DECIMAL_API_KEY=dai_sk_test"'):
+        colab = types.ModuleType("google.colab")
+        colab.userdata = SimpleNamespace(get={"DECIMAL_API_KEY": pasted}.get)
+        monkeypatch.setitem(sys.modules, "google.colab", colab)
+        monkeypatch.delenv("DECIMAL_API_KEY", raising=False)
+        assert env["secret"]("DECIMAL_API_KEY") == ("dai_sk_test", "Colab secret DECIMAL_API_KEY"), pasted
+        monkeypatch.setitem(sys.modules, "google.colab", None)  # the import fails, as outside Colab
+        monkeypatch.setenv("DECIMAL_API_KEY", pasted)
+        assert env["secret"]("DECIMAL_API_KEY") == ("dai_sk_test", "environment variable DECIMAL_API_KEY"), pasted
+    monkeypatch.setenv("DECIMAL_API_KEY", "DECIMAL_API_KEY=")
+    assert env["secret"]("DECIMAL_API_KEY") == (None, None)
+
+
+@pytest.mark.parametrize("sdk", ALL_NOTEBOOKS)
+def test_run_all_stops_for_the_fee_change_before_it_counts(sdk):
+    """Run all reached Part 5's count before the reader had changed the fee to 5%, so the kettle
+    check failed. The count now waits for Enter, and the prompt says what to change."""
+    cells = [source for source in code_cells(sdk) if "evaluate_async" in source]
+    if sdk not in COUNTING:
+        # Nothing is counted, so nothing waits: Run all goes straight through.
+        python = "\n".join(line for source in code_cells(sdk) for line in source.splitlines()
+                           if not line.lstrip().startswith(("!", "%")))
+        called = {node.func.id for node in ast.walk(ast.parse(python))
+                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        assert not cells and "input" not in called
+        return
+    events, prompts = [], []
+
+    async def evaluate_async(target, cases, **kwargs):
+        events.append("counted")
+        return SimpleNamespace(compare=lambda served: "compared")
+
+    def enter(prompt):
+        prompts.append(prompt)
+        events.append("waited")
+        return ""
+
+    def no_input_box(prompt):
+        raise EOFError("EOF when reading a line")
+
+    def run_all(keyed, input):
+        events.clear()
+        env = {"KEYED": keyed, "input": input, "CHECKS": [], "agent": object(), "support": object(),
+               "reply": object(), "decimalai": SimpleNamespace(evaluate_async=evaluate_async)}
+        for source in cells:
+            run_cell(source, env)
+        return list(events)
+
+    assert run_all(True, enter) == ["waited", "counted", "counted", "counted"]
+    checks = next(source for source in code_cells(sdk) if "CASES = [" in source)
+    cases = next(ast.literal_eval(node.value) for node in ast.parse(checks).body
+                 if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "CASES")
+    kettle = next(case["answer"] for case in cases if case["id"] == "kettle-refund")
+    assert "fee to 5%" in prompts[0] and kettle in prompts[0] and prompts[0].rstrip().endswith("press Enter.")
+    assert run_all(True, no_input_box) == ["counted"] * 3  # nothing can answer: it counts, never raises
+    assert run_all(False, enter) == []  # keyless counts nothing, so it doesn't stop

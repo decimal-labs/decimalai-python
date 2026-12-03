@@ -31,8 +31,9 @@ WHERE THE NOTEBOOK DIFFERS FROM main.py, AND WHY.
   raises without OPENAI_API_KEY, and the notebook must say it skipped instead.
 
 KEYS. Colab Secrets first (they never enter the notebook file), then the environment, then a
-hidden prompt where something can answer it. A provider key is required to get a reply;
-DECIMAL_API_KEY is optional. Nothing here prints a key.
+hidden prompt where something can answer it. A secret is read as the key alone: a `NAME=` in front
+(the docs' .env line, pasted whole) and spaces or quotes around it are dropped. A provider key is
+required to get a reply; DECIMAL_API_KEY is optional. Nothing here prints a key.
 
 WHAT IT MUST NEVER DO. Raise. No key, a wrong key, no network, a provider error: each is a printed
 sentence, never a traceback.
@@ -113,6 +114,7 @@ from decimalai.openai_agents import agent_config
 
 agent = Agent(
     name=support.name,
+    model="gpt-5.4-mini",
     instructions=support.instructions,  # the prompt and a menu of skills
     tools=[*TOOLS, *support.tools],     # your tools, then load_skill
 )''',
@@ -359,6 +361,17 @@ print(f"{len(CASES)} cases in cases.jsonl, {len(CHECKS)} checks")'''
 MEASURE_NEEDS_KEY = ('    print("Measuring needs your DECIMAL_API_KEY: evaluate() runs your agent as DecimalAI serves it. "\n'
                      '          "Add the secret, then run the notebook again from the top.")')
 
+# Run all reaches the count before the reader has changed the fee to 5% (Part 3's step 5), and the
+# kettle case expects the refund at 5%, so the count waits for Enter. Where nothing can answer (no
+# input box), it counts without waiting rather than raise.
+MEASURE_WAIT = '''    try:  # Run all stops here until you press Enter
+        input("Before counting, change the fee to 5% if you haven't yet: open "
+              "app.decimal.ai/skills/acme-returns-policy, click Edit, change the fee in the "
+              "'Opened and working' row, click Save. The kettle check expects $46.55. Then press Enter. ")
+    except Exception:  # nothing can answer here (no input box): count now
+        pass'''
+
+
 def measure_served(measure):
     """The cell that measures the agent as DecimalAI serves it."""
     run = f", run={measure['run']}" if measure.get("run") else ""
@@ -367,6 +380,7 @@ def measure_served(measure):
 if not KEYED:
 {MEASURE_NEEDS_KEY}
 else:
+{MEASURE_WAIT}
     served = await decimalai.evaluate_async({measure["agent"]}, "cases.jsonl", evals=CHECKS{run}, concurrency=1)
     print(served)'''
 
@@ -414,17 +428,24 @@ def notebook(key, sdk):
     keys = f'''# ── your keys ───────────────────────────────────────────────────────────
 import getpass, json, os, sys, urllib.error, urllib.request
 
+def clean(name, value):
+    """The key alone: no "NAME=" in front (the docs' .env line, pasted whole), no spaces or quotes."""
+    value = (value or "").strip().strip("'\\"").strip()
+    if value.startswith(name):
+        value = value[len(name):].lstrip(" =").strip("'\\"").strip()
+    return value
+
 def secret(name):
     """A Colab secret, else the environment. Colab raises both for a missing secret and for one
     this notebook hasn't been given access to; either way the answer is "not set"."""
     try:
         from google.colab import userdata  # ImportError anywhere but Colab
-        value = (userdata.get(name) or "").strip()
+        value = clean(name, userdata.get(name))
         if value:
             return value, f"Colab secret {{name}}"
     except Exception:
         pass
-    value = os.environ.get(name, "").strip()
+    value = clean(name, os.environ.get(name))
     return (value, f"environment variable {{name}}") if value else (None, None)
 
 # Only ask where something can answer: Colab and Jupyter route getpass through the kernel.
