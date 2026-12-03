@@ -6,6 +6,20 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Fixed
+
+- A read now rides out Cloudflare failing to reach DecimalAI, instead of failing. That covers
+  `agent_config()`'s prompt read, `verify_auth()` and the other reads sent through the client's
+  retry ladder.
+  - Cloudflare's `520`, `522` and `524` are asked again on the same ladder as `502`/`503`/`504`.
+  - A timeout, or a connection dropped before the reply, is asked again up to twice.
+  - Each try waits at most 15 s instead of the client's 30 s.
+  - The last failure raises the same error as before.
+
+  Writes still get the error at once, because a `520` or `524` can follow a write that was
+  applied. The exception is calls already safe to replay, such as trace ingest, which are asked
+  again on a `520`/`522`/`524`.
+
 ## [0.29.4] — 2026-11-28
 
 ### Changed

@@ -58,6 +58,35 @@ _AUTO_FLUSH_THRESHOLD = 50
 # that are safe to replay opt in with `idempotent=True`.
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
 
+# Cloudflare's own answers when it got nothing usable from the backend in time:
+# 520 (an empty or unreadable reply), 522 (no connection) and 524 (no reply within
+# 100 s). On 2026-12-03 api.decimal.ai gave 520s and 30-60 s waits from outside
+# while Cloud Run's own clock showed every request answered in under 6 s. The
+# requests mostly never reached the backend, and the same read sent again a moment
+# later came back in 0.5 s.
+#
+# Unlike 502/503/504 these are retried only when the request is safe to send twice
+# (`_SAFE_METHODS`, or `idempotent=True`): a 520 or 524 can follow a write the
+# backend did apply, so replaying a POST could double-write.
+_EDGE_RETRYABLE_STATUSES = frozenset({520, 522, 524})
+
+# Reads: sending one again cannot change anything on the server.
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# The longest one try of a read waits for its answer. Cloud Run answers the SDK's
+# reads in well under a second. On the morning above no request took 6 s inside
+# Google, and in a sample of that week's request logs (Cloud Run keeps 5% of the
+# successful ones) none of the reads sent through `_request_with_retry` took 10 s.
+# A read still waiting at 15 s is stuck on the way, and a fresh try beats waiting
+# out the client's whole 30 s. A smaller timeout given to the client, or a
+# `timeout=` given to the call, is kept.
+_SAFE_TRY_TIMEOUT_S = 15.0
+
+# How many times a read that got no answer at all (a timeout, or the connection
+# dropped before the reply) is sent again. With `_SAFE_TRY_TIMEOUT_S` a read that
+# never gets an answer gives up after about 45 s, plus the backoff waits.
+_MAX_NO_ANSWER_RETRIES = 2
+
 # How long `buffer_trace` stops triggering an AUTOMATIC flush after one failed
 # retryably. Without it, a preserved buffer sits exactly AT
 # `_AUTO_FLUSH_THRESHOLD`, so every single trace the caller records afterwards
@@ -411,8 +440,10 @@ def _retry_is_futile(exc: BaseException) -> bool:
 
     For a caller that wraps a client call in an attempt loop of its own. A rate
     limit, a plan quota and any HTTP status but 500 leave `_request_with_retry`
-    either after its own retries (429, 502, 503, 504) or as the server's verdict
-    on the payload (4xx). Calling again re-runs that whole ladder, so each outer
+    either after its own retries (429, 502, 503, 504; and Cloudflare's 520, 522,
+    524 on a request safe to send twice) or as the server's verdict on the
+    payload (4xx). A 520/522/524 on a write is not retried anywhere: it may have
+    been applied. Calling again re-runs that whole ladder, so each outer
     attempt multiplied what a refusing platform received. What is left — a
     transport error, a 500, anything unrecognised — is what the inner ladder does
     not retry, and an outer attempt is still worth something there.
@@ -449,6 +480,13 @@ class DecimalAIClient:
             base_url=self.base_url,
             headers=headers,
             timeout=timeout,
+        )
+        # The cap on one try of a read (see `_SAFE_TRY_TIMEOUT_S`). None keeps the
+        # client's own timeout: an httpx.Timeout object or None was chosen on purpose.
+        self._safe_try_timeout: Optional[float] = (
+            min(float(timeout), _SAFE_TRY_TIMEOUT_S)
+            if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0
+            else None
         )
         self._trace_buffer: List[RunTrace] = []
         # Guards EVERY read and write of `_trace_buffer`, `_flush_cooldown_until`
@@ -521,14 +559,47 @@ class DecimalAIClient:
         single blip destroyed up to a full batch of traces. The DecimalAI
         fleet's own HTTP client had been retrying 5xx for months, which is why
         the internal numbers never showed the loss the SDK was taking.
+
+        Requests that are safe to send twice also ride out Cloudflare failing to
+        reach the backend (`_EDGE_RETRYABLE_STATUSES`):
+        - Cloudflare's 520/522/524 join the retried statuses for reads (GET, HEAD,
+          OPTIONS) and for calls marked ``idempotent=True``. They use the same
+          ladder and budget as 502/503/504. A write gets the error as before.
+        - Reads also get a timeout, or a connection dropped before the reply, sent
+          again up to ``_MAX_NO_ANSWER_RETRIES`` times, and each try waits at most
+          ``_SAFE_TRY_TIMEOUT_S``. The last failure raises the same httpx error as
+          before. Writes still make one attempt at a timeout, because a write that
+          timed out may have been applied.
         """
         last_exc: Optional[httpx.HTTPStatusError] = None
         waited = 0.0
         ladder = _outer_ladder.get()
         max_retries = 0 if ladder is not None else _MAX_RETRIES
+        safe = method.upper() in _SAFE_METHODS
+        replayable = safe or idempotent
+        if safe and "timeout" not in kwargs and self._safe_try_timeout is not None:
+            kwargs["timeout"] = self._safe_try_timeout
+        no_answer_retries = 0
 
         for attempt in range(max_retries + 1):  # 0, 1, 2, 3
-            resp = self._http.request(method, url, **kwargs)
+            try:
+                resp = self._http.request(method, url, **kwargs)
+            except (httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
+                # No answer at all. Only a read is sent again: the write may have landed.
+                if (not safe or attempt >= max_retries
+                        or no_answer_retries >= _MAX_NO_ANSWER_RETRIES):
+                    raise
+                delay = _backoff_delay(attempt)
+                if waited + delay > _MAX_RETRY_WAIT:
+                    raise
+                no_answer_retries += 1
+                logger.warning(
+                    "No answer to %s %s (%s). Retrying in %.1fs (attempt %d/%d)",
+                    method, url, type(exc).__name__, delay, attempt + 1, max_retries,
+                )
+                time.sleep(delay)
+                waited += delay
+                continue
 
             if resp.status_code == 429:
                 # A plan quota is TERMINAL — it does not clear until the billing period rolls
@@ -581,7 +652,7 @@ class DecimalAIClient:
 
             retryable = resp.status_code in _RETRYABLE_STATUSES or (
                 idempotent and resp.status_code == 500
-            )
+            ) or (replayable and resp.status_code in _EDGE_RETRYABLE_STATUSES)
             if retryable:
                 # A load-balancer 503 rarely carries Retry-After, but honour it
                 # when it does — same precedence and same ladder as the 429 path
