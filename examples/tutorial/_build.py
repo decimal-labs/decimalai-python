@@ -38,10 +38,26 @@ required to get a reply; DECIMAL_API_KEY is optional. Nothing here prints a key.
 WHAT IT MUST NEVER DO. Raise. No key, a wrong key, no network, a provider error: each is a printed
 sentence, never a traceback.
 
+ORDER_SUPPORT.IPYNB: PARTS 3-5 IN ONE NOTEBOOK. The docs tutorial's Part 3 links this one notebook
+(OpenAI Agents SDK, on an OpenAI or an Anthropic key); the five above stay for the pages that link
+them. Its hidden first cell is _order_support_helpers.py, copied in whole (one copy: the tests import
+that file), so each visible cell is a few lines a reader can follow. It opens on a recorded run: the
+outputs in _order_support_recorded.json, when that file is here, fill every cell, each labelled as
+recorded. An end-to-end run makes that file from a notebook it executed:
+
+    python examples/tutorial/_build.py --record executed.ipynb [--date 2026-12-04]
+
+which keeps each code cell's text and HTML outputs (a link into the account that ran it keeps its
+text and loses its address; keys, emails and ids are taken out; an error output is refused) and
+rebuilds every notebook.
+
     python examples/tutorial/_build.py
 """
 import json
 import os
+import re
+import sys
+from datetime import date as _date
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = "decimal-labs/decimalai-python"
@@ -410,8 +426,11 @@ def md(text):
     return {"cell_type": "markdown", "metadata": {}, "source": _s(text)}
 
 
-def code(text):
-    return {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": _s(text)}
+def code(text, *, hidden=False):
+    """A code cell. hidden: Colab's form view, which shows the cell's #@title and hides the code
+    until the reader presses Show code."""
+    return {"cell_type": "code", "metadata": {"cellView": "form"} if hidden else {}, "outputs": [],
+            "execution_count": None, "source": _s(text)}
 
 
 META = {
@@ -619,11 +638,211 @@ async def reply(question):
     return path, {"cells": cells, "metadata": META, "nbformat": 4, "nbformat_minor": 5}
 
 
+# ── order_support.ipynb: Parts 3-5 in one notebook ─────────────────────────────
+HELPERS = "_order_support_helpers.py"
+RECORDED = "_order_support_recorded.json"
+ORDER_SUPPORT = "examples/tutorial/order_support.ipynb"
+ORDER_SUPPORT_COLAB = f"https://colab.research.google.com/github/{REPO}/blob/main/{ORDER_SUPPORT}"
+QUICKSTART = "https://docs.decimal.ai/quickstart#in-your-own-code"
+SETUP_TITLE = "Set up · no keys needed"
+
+# The visible cells, as a reader sees them. Each is a few lines; what they call is in the hidden cell.
+ORDER_SUPPORT_CODE = {
+    "connect": "connect()",
+    "your-agent": '''from agents import Agent, Runner
+from decimalai.openai_agents import agent_config
+
+support = agent_config(AGENT)  # your saved prompt and skills, read from DecimalAI on every run
+agent = Agent(name=support.name, model=MODEL,
+              instructions=support.instructions,
+              tools=[*ACME_TOOLS, *support.tools])
+describe(agent, support)''',
+    "ask-it": '''before = await Runner.run(agent, KETTLE)
+show(before)''',
+    "what-it-recorded": '''hello = await Runner.run(agent, "Hi, what can you do?")
+show(hello, before)''',
+    "change-the-fee": '''await wait_for_save("acme-returns-policy")  # open the link in the card, change the fee, Save
+after = await Runner.run(agent, KETTLE)  # the same agent object
+show(after, before)
+review(after)''',
+    "count-it": '''SKILL = "acme-returns-policy"  #@param ["acme-returns-policy", "diagnostic-triage-questions"]
+input(f"Count it? 16 runs on your {PROVIDER} key, about 3 minutes, {COUNT_COST}. Press Enter.")
+served = await decimalai.evaluate_async(agent, CASES, evals=CHECKS)
+without = await decimalai.evaluate_async(agent, CASES, evals=CHECKS, exclude_skills=[SKILL])
+show(without.compare(served))''',
+}
+
+
+def order_support_text(recorded):
+    """The text cells, by id."""
+    opening = (" Until then, every output below is from a recorded run, so you can read each step first."
+               if recorded else "")
+    return {
+        "intro": (
+            f"[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)]({ORDER_SUPPORT_COLAB})\n"
+            "\n"
+            "# Your order-support, in your own code\n"
+            "\n"
+            f"Parts 3–5 of the [DecimalAI tutorial]({DOCS}/try-it) · about 15 minutes\n"
+            "\n"
+            f"**What you need:** your DecimalAI key (**Copy key** on [Part 3]({DOCS}/run-it-in-your-code)), and an "
+            "OpenAI or Anthropic API key with credit. New accounts buy at least $5; this notebook uses a few cents. "
+            "That key stays in this session and goes only to OpenAI or Anthropic.\n"
+            "\n"
+            "Press **Runtime → Run all**. It stops for your keys, while you change the fee, and before counting."
+            f"{opening}\n"
+            "\n"
+            "The setup cell is hidden to keep this short. **Show code** reads it.\n"
+            "\n"
+            "**How it fits**\n"
+            "- Your code runs here, in this notebook.\n"
+            "- DecimalAI hands it the saved prompt and skills on every run, and keeps each run's record.\n"
+            "- OpenAI or Anthropic runs the model, on your key.\n"
+            "- Nothing is hosted."),
+        "connect-text": (
+            "## 1 · Connect\n"
+            "\n"
+            "Finds your copy of order-support, or makes it if you skipped Part 1, and checks your model key. It "
+            "asks for each key unless you saved it as a Colab Secret (the key icon on the left): `DECIMAL_API_KEY`, "
+            "and `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Its card compares your copy with the sample above."),
+        "your-agent-text": (
+            "## 2 · Your agent\n"
+            "\n"
+            "The only DecimalAI code an app needs: `agent_config()` reads your saved prompt and skills, and the "
+            "agent is the OpenAI Agents SDK's own."),
+        "ask-it-text": (
+            "## 3 · Ask it\n"
+            "\n"
+            "The kettle question from Part 1. Look at the amount, and at what DecimalAI recorded: the skills the "
+            "model was offered, and the one it opened. The link opens this run in your dashboard, step by step."),
+        "what-it-recorded-text": (
+            "## 4 · What DecimalAI recorded\n"
+            "\n"
+            "A question that needs no skill. Both runs were offered the same menu; only one opened a skill. That's "
+            "how a record tells a skill that wasn't on the menu from one the model chose not to open."),
+        "change-the-fee-text": (
+            "## 5 · Change the fee in DecimalAI, not in this code\n"
+            "\n"
+            "The card links to your copy of acme-returns-policy. Change the fee to 5% there and click Save. The cell "
+            "sees the new version and asks again with the same agent object."),
+        "count-it-text": (
+            "## 6 · Count it, with and without a skill\n"
+            "\n"
+            "Eight questions and four checks, run as DecimalAI serves your agent, then with one skill left out. "
+            "DecimalAI records them as evaluation runs, kept apart from your agent's everyday runs. The card leads "
+            "with the check that moved most, and links both runs of each question that changed."),
+        "use-it": (
+            "## 7 · Use it in your app\n"
+            "\n"
+            "Step 2's lines are all the DecimalAI code an agent needs. In your app they run wherever it runs. "
+            "DecimalAI serves the prompt and skills and records each run: there's nothing to host.\n"
+            "\n"
+            "- In your app, add `fallback=` with your current instructions, so it still starts if DecimalAI is "
+            "briefly unreachable.\n"
+            "- For a project you keep, make a key under **Settings → API keys**. This tutorial key lasts 30 days.\n"
+            "\n"
+            f"**Now add it to your own agent:** [the Quickstart shows these lines for your framework ↗]({QUICKSTART})"),
+    }
+
+
+def setup_source(helpers_text):
+    """The hidden first cell: its title, the helpers file whole, then the call that runs it."""
+    return f"#@title {SETUP_TITLE}\n" + helpers_text.rstrip("\n") + "\n\n\nsetup()"
+
+
+# Recorded outputs come from a real run in someone's account. What would point back at it goes:
+# a link into the dashboard keeps its text and loses its address; ids, keys and emails go.
+_APP_ANCHOR = re.compile(r'<a\s[^>]*href="https?://app\.decimal\.ai[^"]*"[^>]*>(.*?)</a>', re.S)
+_APP_URL = re.compile(r"\s?https?://app\.decimal\.ai[^\s\"'<>]*")
+_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+_SECRET = re.compile(r"dai_sk_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{8,}")
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def sanitize_text(text):
+    text = _APP_ANCHOR.sub(r"\1", text)
+    text = _APP_URL.sub("", text)
+    text = _SECRET.sub("[key]", text)
+    text = _EMAIL.sub("[email]", text)
+    return _UUID.sub("…", text)
+
+
+def sanitize_outputs(outputs):
+    """A cell's recorded outputs, kept to text and HTML, with nothing that points at the account that ran it."""
+    clean = []
+    for output in outputs:
+        kind = output.get("output_type")
+        if kind == "error":
+            raise ValueError("a recorded run must not end in an error: run it again until every cell finishes")
+        if kind == "stream":
+            text = "".join(output.get("text") or [])
+            clean.append({"output_type": "stream", "name": output.get("name", "stdout"),
+                          "text": _s(sanitize_text(text))})
+        elif kind in ("display_data", "execute_result"):
+            data = {mime: _s(sanitize_text("".join(value) if isinstance(value, list) else value))
+                    for mime, value in (output.get("data") or {}).items() if mime in ("text/html", "text/plain")}
+            if data:
+                clean.append({"output_type": "display_data", "metadata": {}, "data": data})
+    return clean
+
+
+def recorded_label(day):
+    """The first output of every recorded cell, so nobody takes it for their own run."""
+    return {"output_type": "display_data", "metadata": {}, "data": {
+        "text/html": _s(f'<div style="font:12px system-ui,sans-serif;opacity:.7;margin:2px 0 6px">Recorded run · '
+                        f"{day} · press <b>Runtime → Run all</b> to make your own</div>"),
+        "text/plain": _s(f"Recorded run · {day} · press Runtime → Run all to make your own")}}
+
+
+def order_support_notebook(helpers_text, recorded=None):
+    """order_support.ipynb, with each code cell's recorded outputs when there are any."""
+    text = order_support_text(recorded)
+    cells = [md(text["intro"]), code(setup_source(helpers_text), hidden=True)]
+    ids = ["intro", "setup"]
+    for name in ORDER_SUPPORT_CODE:
+        cells += [md(text[name + "-text"]), code(ORDER_SUPPORT_CODE[name])]
+        ids += [name + "-text", name]
+    cells.append(md(text["use-it"]))
+    ids.append("use-it")
+    for cell, cell_id in zip(cells, ids):
+        cell["id"] = cell_id
+        outputs = (recorded or {}).get("outputs", {}).get(cell_id)
+        if cell["cell_type"] == "code" and outputs:
+            cell["outputs"] = [recorded_label(recorded["recorded_on"])] + sanitize_outputs(outputs)
+    return ORDER_SUPPORT, {"cells": cells, "metadata": META, "nbformat": 4, "nbformat_minor": 5}
+
+
+def record(executed_path, day):
+    """The outputs of a notebook an end-to-end run executed, by code cell id, sanitized."""
+    with open(executed_path) as f:
+        executed = json.load(f)
+    outputs = {cell["id"]: sanitize_outputs(cell.get("outputs") or []) for cell in executed["cells"]
+               if cell.get("cell_type") == "code" and cell.get("id") and cell.get("outputs")}
+    return {"recorded_on": day, "outputs": outputs}
+
+
+def _write(path, nb):
+    with open(os.path.join(HERE, os.path.basename(path)), "w") as f:
+        json.dump(nb, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    print("wrote", path)
+
+
 if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args[:1] == ["--record"]:
+        day = args[args.index("--date") + 1] if "--date" in args else _date.today().isoformat()
+        with open(os.path.join(HERE, RECORDED), "w") as f:
+            json.dump(record(args[1], day), f, indent=1, ensure_ascii=False)
+            f.write("\n")
+        print("wrote", RECORDED)
     # Next to this file: tests/test_notebook_examples.py rebuilds in a temp dir and diffs.
     for key, sdk in SDKS.items():
-        path, nb = notebook(key, sdk)
-        with open(os.path.join(HERE, os.path.basename(path)), "w") as f:
-            json.dump(nb, f, indent=1, ensure_ascii=False)
-            f.write("\n")
-        print("wrote", path)
+        _write(*notebook(key, sdk))
+    with open(os.path.join(HERE, HELPERS)) as f:
+        helpers = f.read()
+    recorded = None
+    if os.path.exists(os.path.join(HERE, RECORDED)):
+        with open(os.path.join(HERE, RECORDED)) as f:
+            recorded = json.load(f)
+    _write(*order_support_notebook(helpers, recorded))
