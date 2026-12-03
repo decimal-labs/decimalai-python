@@ -841,7 +841,7 @@ def test_the_claude_model_is_litellms_on_claude_haiku_and_asks_again_after_a_rat
     assert calls[-1] == {"user": "u-1", "num_retries": 0,
                          "retry_policy": {"RateLimitErrorRetries": 6, "TimeoutErrorRetries": 2}}
     assert installs == [h.CLAUDE_PINS]
-    assert {"litellm==1.83.0", "tenacity==9.2.1"} <= set(h.CLAUDE_PINS)
+    assert {"litellm==1.112.1", "tenacity==9.2.1"} <= set(h.CLAUDE_PINS)
     assert all("==" in pin for pin in h.CLAUDE_PINS + h.PINS)  # exact versions only
 
 
@@ -1309,9 +1309,22 @@ def test_the_skill_route_wait_is_the_most_the_sdk_takes():
     assert 'os.environ["DECIMALAI_SKILL_ROUTE_TIMEOUT_S"] = "30"' in HELPERS.read_text()
 
 
+def test_outside_colab_a_restart_names_jupyters_menu_not_colabs(h, monkeypatch):
+    """The Claude adapter installs outside Colab too (nothing else provides it); a restart then
+    names the menu the reader actually has."""
+    monkeypatch.setattr(h, "_in_colab", lambda: False)
+    seen = iter([{"python-dateutil": "4.0.0"}, {"python-dateutil": "2.9.0.post0", "litellm": "1.112.1"}])
+    monkeypatch.setattr(h, "_versions", lambda: next(seen))
+    monkeypatch.setattr(h, "_loaded_modules", lambda name: ["dateutil"] if name == "python-dateutil" else [])
+    monkeypatch.setattr(h, "_pip", lambda pins: (True, ""))
+    with pytest.raises(h.Stop, match=r"older python-dateutil loaded\. Restart the kernel \(in Jupyter: Kernel → Restart\)"):
+        h._install(h.CLAUDE_PINS, "the Anthropic adapter (LiteLLM)")
+
+
 def test_the_install_is_exact_quiet_and_says_when_colab_must_restart(h, monkeypatch, capsys):
-    have = {"decimalai": "0.28.0", "openai-agents": "0.22.0", "openai": "3.31.0", "urllib3": "1.26.20"}
-    after = {**have, "decimalai": "0.29.4", "openai-agents": "0.23.1"}
+    openai_pin = next(pin.split("==")[1] for pin in h.PINS if pin.startswith("openai=="))
+    have = {"decimalai": "0.28.0", "openai-agents": "0.22.0", "openai": openai_pin, "urllib3": "1.26.20"}
+    after = {**have, "decimalai": h.DECIMALAI_VERSION, "openai-agents": h.AGENTS_VERSION}  # the pins, whatever they are
     seen = iter([have, after])
     monkeypatch.setattr(h, "_versions", lambda: next(seen))
     monkeypatch.setattr(h, "_in_colab", lambda: True)

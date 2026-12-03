@@ -31,12 +31,12 @@ from decimal import ROUND_HALF_UP, Decimal
 
 # ── what this notebook runs on ──────────────────────────────────────────────
 DECIMALAI_VERSION = "0.29.4"
-AGENTS_VERSION = "0.23.1"
-PINS = ("decimalai[openai-agents]==" + DECIMALAI_VERSION, "openai-agents==" + AGENTS_VERSION, "openai==3.31.0")
-# Claude runs through the OpenAI Agents SDK's LiteLLM model. LiteLLM 1.83.0 is the release that
-# installs beside openai 3 (the SDK's release check pins the same set). LiteLLM asks again after a
-# rate limit only with tenacity installed, and doesn't install it itself.
-CLAUDE_PINS = ("openai-agents[litellm]==" + AGENTS_VERSION, "litellm==1.83.0", "tokenizers==0.23.3",
+AGENTS_VERSION = "0.26.2"
+PINS = ("decimalai[openai-agents]==" + DECIMALAI_VERSION, "openai-agents==" + AGENTS_VERSION, "openai==3.63.0")
+# Claude runs through the OpenAI Agents SDK's LiteLLM model; these are the newest releases on
+# 2026-12-03, checked together with openai 3. LiteLLM asks again after a rate limit only with
+# tenacity installed, and doesn't install it itself.
+CLAUDE_PINS = ("openai-agents[litellm]==" + AGENTS_VERSION, "litellm==1.112.1", "tokenizers==0.23.3",
                "tenacity==9.2.1")
 ANTHROPIC_ROUTE = True  # False: an Anthropic key is refused with one sentence, OpenAI only
 OPENAI_MODEL = "gpt-5.4-mini"
@@ -860,8 +860,9 @@ def _install(pins, what):
     stale = sorted(name for name, version in have.items() if now.get(name) != version and _loaded_modules(name))
     if stale:
         shown = ", ".join(stale[:3]) + (f" and {len(stale) - 3} more" if len(stale) > 3 else "")
-        raise Stop(f"This session already had an older {shown} loaded. Press Runtime → Restart "
-                   "session, then Runtime → Run all.")
+        how = ("Press Runtime → Restart session, then Runtime → Run all." if _in_colab() else
+               "Restart the kernel (in Jupyter: Kernel → Restart), then run all the cells again.")
+        raise Stop(f"This session already had an older {shown} loaded. {how}")
     return True
 
 
