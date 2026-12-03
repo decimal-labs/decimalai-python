@@ -680,6 +680,29 @@ def test_the_claude_model_is_litellms_on_claude_haiku(h, monkeypatch):
     assert all("==" in pin for pin in h.CLAUDE_PINS + h.PINS)  # exact versions only
 
 
+def test_a_slow_decimalai_is_asked_again_twice_then_says_it_couldnt_reach_it(h):
+    """The edge's 520/524 and a read that times out are both DecimalAI being slow: ask again."""
+    def timed_out(call):
+        raise TimeoutError("The read operation timed out")
+    h.web.on(f"GET {API}/api/v1/tutorial/demo", timed_out, (520, {"title": "Error 520"}), (200, {"agent_name": "order-support"}))
+    assert h._api("GET", "/api/v1/tutorial/demo") == {"agent_name": "order-support"}
+    assert len(h.web.calls) == 3 and h.clock.slept == [2.0, 2.0]
+    assert h.web.calls[0].timeout == 60  # a slow answer is waited for, not cut off at 20 seconds
+
+    h.web.calls.clear()
+    h.web.on(f"GET {API}/api/v1/tutorial/agent", timed_out)
+    with pytest.raises(h.ApiError) as raised:
+        h._api("GET", "/api/v1/tutorial/agent")
+    assert raised.value.status is None and "timed out" in raised.value.message and len(h.web.calls) == 3
+
+
+def test_a_503_is_an_answer_not_slowness_and_is_not_asked_again(h):
+    h.web.on(f"GET {API}/api/v1/tutorial/agent", (503, {"code": "demo_unavailable", "detail": "not set up"}))
+    with pytest.raises(h.ApiError) as raised:
+        h._api("GET", "/api/v1/tutorial/agent")
+    assert raised.value.status == 503 and len(h.web.calls) == 1
+
+
 def test_decimalai_requests_wait_out_a_429(h):
     h.web.on(f"GET {API}/api/v1/tutorial/demo",
              (429, {"detail": "Too many requests", "plan": "free"}, {"Retry-After": "2"}),
@@ -749,12 +772,12 @@ def test_a_reply_with_no_amount_is_shown_as_written(h, monkeypatch):
     assert "  | " + reply in text and "The model didn't state the amount: the reply is shown as written." in text
 
 
-def test_a_record_not_found_in_10_seconds_links_the_runs_page(h, monkeypatch):
+def test_a_record_not_found_in_30_seconds_links_the_runs_page(h, monkeypatch):
     connected(h, monkeypatch)
     listing(h)  # nothing yet
     started = h.clock.t
     h.show(run(h.KETTLE, REPLY))
-    assert 10 <= h.clock.t - started <= 11  # polled for about 10 seconds, then stopped
+    assert 30 <= h.clock.t - started <= 31  # polled for about 30 seconds (DecimalAI can be slow), then stopped
     text = h.cards[-1].text()
     assert ("DecimalAI hasn't shown this run's record yet. Open your runs ↗ "
             f"{APP}/agents/order-support/traces?workspace=ws-1&ref=notebook: it appears there within a minute.") in text
@@ -983,7 +1006,7 @@ def test_setup_installs_quietly_and_shows_the_sample_without_a_key(h, monkeypatc
     monkeypatch.setattr("agents.tracing.add_trace_processor", added.append)
     h.setup()
     assert installs == [h.PINS]
-    assert os.environ["DECIMALAI_SKILL_ROUTE_TIMEOUT_S"] == "15"
+    assert os.environ["DECIMALAI_SKILL_ROUTE_TIMEOUT_S"] == "45"
     assert [tool.name for tool in h.ACME_TOOLS] == ["lookup_order", "flag_for_billing", "lock_account",
                                                    "start_account_deletion"]
     assert h.decimalai.__name__ == "decimalai" and len(added) == 1

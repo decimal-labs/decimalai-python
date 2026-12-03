@@ -17,6 +17,8 @@ import importlib.util
 import json
 import os
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -204,11 +206,28 @@ class ApiError(Exception):
         super().__init__(f"{where} answered {status}: {code or ''} {message or ''}".strip())
 
 
+_TLS = []
+
+
+def _tls():
+    """The machine's certificates, or certifi's where it has none (python.org Python on a Mac)."""
+    if not _TLS:
+        context = ssl.create_default_context()
+        if not context.cert_store_stats().get("x509_ca"):
+            try:
+                import certifi
+                context = ssl.create_default_context(cafile=certifi.where())
+            except Exception:
+                pass
+        _TLS.append(context)
+    return _TLS[0]
+
+
 def _http(method, url, headers, data, timeout):
     """One HTTP request: (status, headers, body bytes). The tests replace this."""
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout, context=_tls()) as response:
             return response.status, dict(response.headers.items()), response.read()
     except urllib.error.HTTPError as error:
         return error.code, dict(error.headers.items()) if error.headers else {}, error.read()
@@ -257,24 +276,46 @@ def _problem(body):
     return code, message
 
 
-def _request(method, url, *, headers=None, payload=None, timeout=20, retries=5):
+#: What the edge says when DecimalAI didn't answer it in time: worth asking again.
+SLOW_STATUSES = (502, 520, 522, 524)
+
+
+def _timed_out(error):
+    reason = getattr(error, "reason", None)
+    return (isinstance(error, (TimeoutError, socket.timeout)) or isinstance(reason, (TimeoutError, socket.timeout))
+            or "timed out" in str(error).lower())
+
+
+def _request(method, url, *, headers=None, payload=None, timeout=60, retries=5, slow=2):
     """A JSON request. A 429 (DecimalAI: a Free key allows 10 requests at once) is sent again
-    after the wait it asks for; any other error is an ApiError."""
+    after the wait it asks for. No answer in time, or the edge saying DecimalAI didn't answer
+    (502/520/522/524), is asked again up to `slow` times: every request here is safe to send
+    twice. Any other error is an ApiError."""
     data = None if payload is None else json.dumps(payload).encode()
     sent = {"User-Agent": USER_AGENT, "Accept": "application/json", **(headers or {})}
     if data is not None:
         sent["Content-Type"] = "application/json"
     where = urllib.parse.urlsplit(url).netloc
-    for attempt in range(retries + 1):
+    attempt = slowed = 0
+    while True:
         try:
             status, answered, raw = _http(method, url, sent, data, timeout)
         except Exception as error:  # no answer at all: DNS, a refused connection, a timeout
+            if _timed_out(error) and slowed < slow:
+                slowed += 1
+                _sleep(2.0)
+                continue
             raise ApiError(None, "unreachable", str(error) or type(error).__name__, where=where) from None
+        if status in SLOW_STATUSES and slowed < slow:
+            slowed += 1
+            _sleep(2.0)
+            continue
         try:
             body = json.loads(raw.decode() or "null") if raw else None
         except ValueError:
             body = None
         if status == 429 and attempt < retries:
+            attempt += 1
             try:
                 wait = float(_header(answered, "Retry-After") or 2)
             except ValueError:
@@ -285,7 +326,6 @@ def _request(method, url, *, headers=None, payload=None, timeout=20, retries=5):
             code, message = _problem(body)
             raise ApiError(status, code, message, body, where)
         return body if isinstance(body, dict) else {}
-    raise ApiError(429, "rate_limited", "still busy after waiting", where=where)  # not reached
 
 
 def _base():
@@ -796,7 +836,7 @@ def setup():
     """Install, define what the cells use, and show the sample agent as DecimalAI serves it."""
     names = globals()
     installed = _install(PINS, "decimalai and the OpenAI Agents SDK")
-    os.environ["DECIMALAI_SKILL_ROUTE_TIMEOUT_S"] = "15"  # the first run waits for the skill list
+    os.environ["DECIMALAI_SKILL_ROUTE_TIMEOUT_S"] = "45"  # the first run waits for the skill list
     try:
         import decimalai
     except ImportError as error:
@@ -1059,7 +1099,7 @@ def _flush():
         pass
 
 
-def _record(result, wait=10.0):
+def _record(result, wait=30.0):
     """What DecimalAI recorded for this run, or None when it isn't there within `wait` seconds."""
     records = _STATE.setdefault("records", {})
     kept = records.get(id(result))
