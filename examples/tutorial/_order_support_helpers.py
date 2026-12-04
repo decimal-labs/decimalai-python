@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 
 # ── what this notebook runs on ──────────────────────────────────────────────
-DECIMALAI_VERSION = "0.29.4"
+DECIMALAI_VERSION = "0.29.5"
 AGENTS_VERSION = "0.26.2"
 PINS = ("decimalai[openai-agents]==" + DECIMALAI_VERSION, "openai-agents==" + AGENTS_VERSION, "openai==3.63.0")
 # Claude runs through the OpenAI Agents SDK's LiteLLM model; these are the newest releases on
