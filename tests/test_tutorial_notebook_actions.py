@@ -425,13 +425,30 @@ def colab_with(monkeypatch, secrets, refused=()):
     monkeypatch.setitem(sys.modules, "google.colab", colab)
 
 
+def the_agent(skills=MY_SKILLS, *, created=False, acme=("copy-1", 2), name="order-support"):
+    """Your copy of the agent as DecimalAI answers it: acme-returns-policy is the (skill id, version) it runs."""
+    return {"created": created, "agent_id": "agent-1", "agent_name": name, "prompt": PROMPT, "prompt_version": 1,
+            "skills": [{"name": skill, "skill_id": acme[0], "version": acme[1]} if skill == "acme-returns-policy"
+                       else {"name": skill, "skill_id": "id-" + skill, "version": 1} for skill in skills],
+            "journey_id": "journey-1", "workspace_id": "ws-1", "runs": {}}
+
+
+def reads_of_the_agent(after_copy):
+    """GET /tutorial/agent: with no journey, no agent (connect's first read); with the journey, `after_copy`."""
+    def answer(call):
+        if call.query.get("journey_id") == "journey-1":
+            return 200, {"agent": after_copy, "workspace_id": "ws-1", "runs": {}}
+        return 200, {"agent": None, "workspace_id": "ws-1", "runs": {}}
+    return answer
+
+
 def the_copy(h, *, fee=10, version=2, created=False, forked=False, skills=MY_SKILLS):
-    """Stand-in answers for a reader whose copy has `skills`, and whose acme-returns-policy is at `fee`."""
-    h.web.on(f"GET {API}/api/v1/tutorial/agent", (200, {"agent": None, "workspace_id": "ws-1", "runs": {}}))
-    h.web.on(f"POST {API}/api/v1/tutorial/agent", (200, {
-        "created": created, "agent_id": "agent-1", "agent_name": "order-support", "prompt": PROMPT,
-        "prompt_version": 1, "skills": [{"name": name, "skill_id": "id-" + name, "version": 1} for name in skills],
-        "journey_id": "journey-1", "workspace_id": "ws-1", "runs": {}}))
+    """Stand-in answers for a reader whose copy has `skills`, and whose acme-returns-policy is at `fee`.
+    `forked`: the copy step made the skill's copy just now, so the agent ran the registry's before it."""
+    runs = the_agent(skills, acme=("copy-1", version))
+    h.web.on(f"GET {API}/api/v1/tutorial/agent", reads_of_the_agent({k: v for k, v in runs.items() if k != "created"}))
+    h.web.on(f"POST {API}/api/v1/tutorial/agent", (200, the_agent(
+        skills, created=created, acme=("registry-1", 1) if forked else ("copy-1", version))))
     h.web.on(f"POST {API}/api/v1/tutorial/skill-copy", (200, {
         "name": "acme-returns-policy", "skill_id": "copy-1", "version": version, "body": skill_text(fee),
         "copied_from": "registry-1" if forked else "copy-1"}))
@@ -665,6 +682,52 @@ def test_connect_says_what_it_made_for_a_reader_who_skipped_part_1(h, monkeypatc
     assert "4 skills, including acme-returns-policy (your copy, skill v1: 15% fee)" in text
     assert "Made your copy of order-support just now: it starts as the sample." in text
     assert "Made your copy of acme-returns-policy just now, so its fee is yours to change." in text
+
+
+def test_connect_stops_when_your_agent_runs_the_public_skill_not_your_copy(h, monkeypatch):
+    """Seen 2026-12-04 in a second workspace: DecimalAI handed back the organization's copy (v14) while
+    that workspace's agent kept the public skill (v1), and connect() called v14 "your copy", so no fee
+    change in the notebook ever changed an answer. It reads the agent after the copy step and says so."""
+    the_copy(h, version=14)
+    h.web.on(f"POST {API}/api/v1/tutorial/agent", (200, the_agent(name="order-support-2", created=True,
+                                                                  acme=("registry-1", 1))))
+    h.web.on(f"GET {API}/api/v1/tutorial/agent", reads_of_the_agent(the_agent(name="order-support-2",
+                                                                              acme=("registry-1", 1))))
+    monkeypatch.setenv("DECIMAL_API_KEY", DAI)
+    monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
+    with pytest.raises(h.Stop) as stop:
+        h.connect("order-support-2")
+    assert str(stop.value) == (
+        "Your order-support-2 runs the public acme-returns-policy (skill v1), not your copy (v14), so a fee you "
+        "change here wouldn't change its answers. Put your copy in its place on order-support-2's page in "
+        "DecimalAI, then run this cell again: " + APP + "/agents/order-support-2?workspace=ws-1&ref=notebook")
+    assert h.web.sent(f"GET {API}/api/v1/tutorial/agent")[-1].query == {"journey_id": "journey-1"}
+    assert not h.web.sent("POST api.openai.com/v1/responses") and "key" not in h._STATE  # nothing after it ran
+
+
+def test_connect_names_the_skill_version_your_agent_runs(h, monkeypatch):
+    """The version in the card is the one DecimalAI serves your agent, read after the copy step."""
+    the_copy(h, version=3)
+    h.web.on(f"GET {API}/api/v1/tutorial/agent", reads_of_the_agent(the_agent(acme=("copy-1", 2))))
+    monkeypatch.setenv("DECIMAL_API_KEY", DAI)
+    monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
+    h.connect()
+    assert "5 skills, including acme-returns-policy (your copy, skill v2: 10% fee)" in h.cards[-1].text()
+    assert h._STATE["copy"]["version"] == h._STATE["baseline"]["version"] == 2
+
+
+def test_decimalais_refusal_of_a_copy_your_agent_wouldnt_run_is_its_own_sentence(h, monkeypatch):
+    said = ("order-support is set to keep the original acme-returns-policy (a pinned version, or your copy has "
+            "another name), so it wouldn't run your copy. Change that on order-support's page in DecimalAI, "
+            "then try again.")
+    the_copy(h)
+    h.web.on(f"POST {API}/api/v1/tutorial/skill-copy", (409, {"detail": {"code": "tutorial_copy_not_served",
+                                                                         "message": said}}))
+    monkeypatch.setenv("DECIMAL_API_KEY", DAI)
+    monkeypatch.setenv("OPENAI_API_KEY", OPENAI_KEY)
+    with pytest.raises(h.Stop) as stop:
+        h.connect()
+    assert str(stop.value) == said
 
 
 VERSIONS_PAGE = f"{APP}/agents/%s/versions?workspace=ws-1&ref=notebook"

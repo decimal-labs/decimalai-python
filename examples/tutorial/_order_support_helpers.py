@@ -1038,12 +1038,16 @@ def connect(agent_name="order-support"):
         payload["journey_id"] = agent["journey_id"]
     try:
         copy = _api("POST", "/api/v1/tutorial/skill-copy", key=key.value, payload=payload, waiting=waiting)
+        agent, served = _as_served(agent, key, waiting)
     except ApiError as error:
         raise Stop(_skill_copy_problem(error, key, agent.get("agent_name") or agent_name)) from None
+    if served and served.get("skill_id") != copy.get("skill_id"):
+        raise Stop(_not_on_your_copy(agent, served, copy, workspace))
     fee = parse_fee(copy.get("body"))
     if fee is None:
         raise Stop(f"Your copy of {TUTORIAL_SKILL} has no restocking fee in its 'Opened and working' row. "
                    "Put one back in the dashboard, then run this cell again.")
+    version = (served or copy).get("version")  # the version your agent runs
     model = _use_model(keys["model"])
     _sdk_key(key)
     _STATE.update(key=key.value, keys=keys, workspace=agent.get("workspace_id") or workspace,
@@ -1051,12 +1055,36 @@ def connect(agent_name="order-support"):
                   prompt_version=agent.get("prompt_version"), skills=[s.get("name") for s in agent.get("skills") or []],
                   records={}, seen={},
                   copy={"name": copy.get("name") or TUTORIAL_SKILL, "skill_id": copy.get("skill_id"),
-                        "version": copy.get("version"), "fee": fee},
-                  baseline={"version": copy.get("version"), "fee": fee}, versions={}, model_label=model.label)
+                        "version": version, "fee": fee},
+                  baseline={"version": version, "fee": fee}, versions={}, model_label=model.label)
     names.update(AGENT=_STATE["agent_name"], MODEL=model.model, PROVIDER=model.provider,
                  COUNT_COST=COSTS[model.provider][1], CONCURRENCY=AT_ONCE[model.provider])
     _save_part("build-it")
     _display(_connect_card(agent, copy, fee, model))
+
+
+def _as_served(agent, key, waiting):
+    """Your agent as DecimalAI serves it after the copy step, and the skill it runs under the
+    tutorial skill's name (None when DecimalAI didn't say). Read again because the copy step can
+    put your copy in the original's place: the agent read before it still shows the original."""
+    journey = agent.get("journey_id")
+    fresh = (_api("GET", "/api/v1/tutorial/agent", key=key.value, params={"journey_id": journey},
+                  waiting=waiting).get("agent") if journey else None)
+    if not fresh:
+        return agent, None
+    agent = {**agent, **fresh}  # keeps "created" from the save
+    return agent, next((s for s in agent.get("skills") or [] if s.get("name") == TUTORIAL_SKILL), None)
+
+
+def _not_on_your_copy(agent, served, copy, workspace):
+    """Your agent runs another skill by the tutorial skill's name (the public one): a fee changed in
+    your copy would never reach its answers, so 1 · Connect stops here (seen 2026-12-04: a second
+    workspace's copy of the agent kept the public skill, and the notebook named the org's copy)."""
+    name = agent.get("agent_name") or "order-support"
+    page = _app() + "/agents/" + urllib.parse.quote(name, safe="") + _with([], agent.get("workspace_id") or workspace)
+    return (f"Your {name} runs the public {TUTORIAL_SKILL} (skill v{served.get('version')}), not your copy "
+            f"(v{copy.get('version')}), so a fee you change here wouldn't change its answers. Put your copy in "
+            f"its place on {name}'s page in DecimalAI, then run this cell again: {page}")
 
 
 def _connect_card(agent, copy, fee, model):
@@ -1064,7 +1092,7 @@ def _connect_card(agent, copy, fee, model):
     skills = _STATE["skills"]
     copy_name = _STATE["copy"]["name"]
     blocks = [("p", [f"{name}, your copy · prompt v{agent.get('prompt_version')}"]),
-              ("p", [f"{len(skills)} skills, including {copy_name} (your copy, skill v{copy.get('version')}: "
+              ("p", [f"{len(skills)} skills, including {copy_name} (your copy, skill v{_STATE['copy']['version']}: "
                      f"{pct(fee)} fee)"])]
     sample = _STATE.get("sample")
     if sample:
