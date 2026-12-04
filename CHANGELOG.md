@@ -6,6 +6,8 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+## [0.29.5] — 2026-12-04
+
 ### Fixed
 
 - A read now rides out Cloudflare failing to reach DecimalAI, instead of failing. That covers
