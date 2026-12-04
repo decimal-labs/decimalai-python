@@ -238,6 +238,38 @@ def test_the_body_is_read_back_out_of_crewais_own_rendering(native_project):
     assert _body_in_skill_context("Skill 'x' is not available.", target.name, target) is None
 
 
+def test_the_body_is_read_back_when_crewai_lists_the_skills_files(native_project):
+    """CrewAI 1.15.48's ``load_skill`` renders the skill with a list of its files after
+    the body. The body alone names the version, so the list is not part of it."""
+    from crewai.skills.loader import (
+        activate_skill, discover_skills, format_skill_context, load_resources)
+
+    from decimalai.crewai import _body_in_skill_context
+
+    (target,) = [s for s in discover_skills(native_project.skills_dir)
+                 if s.name == native_project.target]
+    activated = load_resources(activate_skill(target))
+    text = format_skill_context(activated, label=target.name)
+    assert "\n\n### Available Resources\n- **" in text
+    assert _body_in_skill_context(text, target.name, target) == activated.instructions
+
+
+def test_a_files_heading_inside_the_body_stays_in_the_body():
+    from types import SimpleNamespace
+
+    from decimalai.crewai import _body_in_skill_context
+
+    skill = SimpleNamespace(description="Refunds.")
+    listing = "### Available Resources\n- **references/**: rates.md"
+    for body in (f"{listing}\n\nCheck the rates first.",  # the heading, then more body
+                 "Check the rates first.\n### Available Resources\n- **references/**: rates.md",
+                 f"Check the rates first.\n\n{listing}\n- see rates.md"):  # not the list's shape
+        text = f'<skill name="r">\nRefunds.\n\n{body}\n</skill>'
+        assert _body_in_skill_context(text, "r", skill) == body
+    text = f'<skill name="r">\nRefunds.\n\nCheck the rates first.\n\n{listing}\n</skill>'
+    assert _body_in_skill_context(text, "r", skill) == "Check the rates first."
+
+
 def test_a_native_load_in_a_routed_run_warns_once(monkeypatch, caplog):
     import decimalai.crewai as dc
 

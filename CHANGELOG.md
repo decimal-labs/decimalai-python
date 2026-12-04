@@ -19,6 +19,9 @@ and patch releases are fixes.
   Writes still get the error at once, because a `520` or `524` can follow a write that was
   applied. The exception is calls already safe to replay, such as trace ingest, which are asked
   again on a `520`/`522`/`524`.
+- CrewAI 1.15.48 and newer: a skill that CrewAI's own `load_skill` tool loads is named by its
+  installed version again. CrewAI now lists the skill's files after its instructions, and that
+  list was read as part of the instructions, so the trace named the skill with no version.
 
 ## [0.29.4] — 2026-11-28
 

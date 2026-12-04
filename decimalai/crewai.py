@@ -760,7 +760,8 @@ def _install_skill_loader() -> bool:
 #   each time ``load_skill`` runs (``activate_skill`` -> ``load_skill_
 #   instructions``), returning ``format_skill_context(activated)``. Nothing
 #   keeps the activated copy: the text the tool returned is the only place the
-#   delivered body exists, so that text is what is recorded.
+#   delivered body exists, so that text is what is recorded. Since crewai
+#   1.15.48 that text also lists the skill's files after the body.
 # * ``SkillUsedEvent`` carries the skill's name and folder, not its body, and
 #   the agent's parsed copy of a metadata-level skill has no body. It does carry
 #   one for an always-on (activated) skill, which no tool call delivers.
@@ -788,10 +789,20 @@ def _metadata_of(skill: Any) -> Optional[dict]:
     return dict(metadata) if isinstance(metadata, dict) else None
 
 
+#: The list of a skill's files that ``format_skill_context`` writes after the body
+#: for a skill at RESOURCES level: a heading, then one line per folder that has
+#: files. CrewAI's ``load_skill`` renders at that level since 1.15.48, so the list
+#: is not part of the body the version is named by. Only a list at the very end,
+#: in exactly this shape, is taken off.
+_RESOURCES_LIST = re.compile(
+    r"\n\n### Available Resources(?:\n- \*\*(?:assets|references|scripts)/\*\*: [^\n]*)+\Z")
+
+
 def _body_in_skill_context(text: str, label: str, skill: Any) -> Optional[str]:
     """The body inside ``format_skill_context(activated, label=label)``'s text:
-    ``<skill name="{label}">``, the description, a blank line, the body,
-    ``</skill>``. None when the text is not that shape."""
+    ``<skill name="{label}">``, the description, a blank line, the body, the
+    skill's file list when CrewAI added one (``_RESOURCES_LIST``), ``</skill>``.
+    None when the text is not that shape."""
     head = f'<skill name="{label}">\n'
     tail = "\n</skill>"
     if not (text.startswith(head) and text.endswith(tail)):
@@ -799,7 +810,7 @@ def _body_in_skill_context(text: str, label: str, skill: Any) -> Optional[str]:
     inner = text[len(head):-len(tail)]
     description = getattr(skill, "description", None)
     if isinstance(description, str) and inner.startswith(description + "\n\n"):
-        return inner[len(description) + 2:]
+        return _RESOURCES_LIST.sub("", inner[len(description) + 2:], count=1)
     return None
 
 
