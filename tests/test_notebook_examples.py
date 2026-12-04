@@ -509,8 +509,7 @@ def test_every_notebook_code_cell_parses():
 def test_committed_notebook_matches_builder(builder, tmp_path):
     """Rebuild in a temp dir and diff. Never writes to the working tree.
 
-    A builder's support files go with it: the tutorial's copies _order_support_helpers.py into
-    order_support.ipynb whole, and reads _order_support_recorded.json for its recorded outputs.
+    A builder's support files go with it, including the tutorial's framework cells.
     """
     for support in sorted(builder.parent.glob("_*")):
         if support.suffix in (".py", ".json") and not support.name.startswith("_build"):
