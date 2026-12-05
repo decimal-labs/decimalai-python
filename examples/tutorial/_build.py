@@ -174,6 +174,7 @@ def notebook(filename, framework, *, recorded=False):
     title = framework["title"]
     key = framework["provider_key"]
     reuse = framework["reuse"]
+    key_note = "Use an Anthropic key scoped to a single workspace. " if key == "ANTHROPIC_API_KEY" else ""
     cells = [
         markdown(
             "intro",
@@ -188,6 +189,7 @@ def notebook(filename, framework, *, recorded=False):
             "connect-text",
             "## Connect\n\n"
             f"Paste your [DecimalAI key]({DOCS}/run-it-in-your-code) and `{key}` when prompted. "
+            f"{key_note}"
             "If you renamed your Part 1 copy, set `AGENT_NAME` to match.",
         ),
         code(
@@ -197,23 +199,9 @@ from getpass import getpass
 
 
 def api_key(name):
-    value = os.environ.get(name, "").strip()
-    if value:
-        return value
-
-    try:
-        from google.colab import userdata
-    except ImportError:
-        userdata = None
-    if userdata is not None:
-        try:
-            value = (userdata.get(name) or "").strip()
-        except (userdata.SecretNotFoundError, userdata.NotebookAccessError, userdata.TimeoutException):
-            pass
-
-    value = value or getpass(f"Paste {{name}}: ").strip()
+    value = os.environ.get(name, "").strip() or getpass(f"Paste {{name}}: ").strip()
     if not value:
-        raise ValueError(f"{{name}} is required. Paste it when prompted or set a Colab Secret.")
+        raise ValueError(f"{{name}} is required. Run Connect again and paste it when prompted.")
     return value
 
 

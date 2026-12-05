@@ -61,6 +61,7 @@ def test_colab_keeps_setup_visible_and_links_to_each_lesson(suffix):
     assert ("compare-evals" in cells) == (suffix in EVAL_NOTEBOOKS)
     lesson_text = {cell["id"]: "".join(cell["source"]) for cell in nb["cells"] if cell["cell_type"] == "markdown"}
     assert "Part 3" in lesson_text["intro"]
+    assert ("scoped to a single workspace" in lesson_text["connect-text"]) == (PROVIDERS[suffix] == "ANTHROPIC_API_KEY")
     assert "/see-what-it-did" in lesson_text["part-4"]
     assert "/measure-it" in lesson_text["part-5"]
     if suffix not in EVAL_NOTEBOOKS:
@@ -83,77 +84,62 @@ def stub_module(monkeypatch, module_name, **attrs):
     monkeypatch.setitem(sys.modules, module_name, module)
 
 
-class SecretNotFoundError(Exception):
-    pass
-
-
-class NotebookAccessError(Exception):
-    pass
-
-
-class TimeoutException(Exception):
-    pass
-
-
-def stub_colab_secrets(monkeypatch, get):
-    stub_module(monkeypatch, "google.colab", userdata=SimpleNamespace(
-        get=get,
-        SecretNotFoundError=SecretNotFoundError,
-        NotebookAccessError=NotebookAccessError,
-        TimeoutException=TimeoutException,
-    ))
-
-
 def run_cell(source, env):
     result = eval(compile(source, "tutorial cell", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), env)
     if inspect.iscoroutine(result):
         asyncio.run(result)
 
 
-def test_connect_reuses_runtime_key_and_reads_saved_secret(monkeypatch):
-    monkeypatch.setenv("DECIMAL_API_KEY", "runtime-decimal-key")
+def test_connect_prompts_only_for_the_missing_runtime_key(monkeypatch):
+    monkeypatch.setenv("DECIMAL_API_KEY", " runtime-decimal-key ")
     monkeypatch.setenv("OPENAI_API_KEY", " ")
-    looked_up = []
+    entered = {"Paste OPENAI_API_KEY: ": " prompted-openai-key "}
+    monkeypatch.setattr(getpass, "getpass", entered.pop)
+    run_cell(code_cells("")["connect"], {})
 
-    def get_secret(name):
-        looked_up.append(name)
-        return " saved-openai-key "
+    assert not entered
+    assert os.environ["DECIMAL_API_KEY"] == "runtime-decimal-key"
+    assert os.environ["OPENAI_API_KEY"] == "prompted-openai-key"
 
-    stub_colab_secrets(monkeypatch, get_secret)
+
+def test_connect_reuses_both_runtime_keys_without_prompting(monkeypatch):
+    monkeypatch.setenv("DECIMAL_API_KEY", "runtime-decimal-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "runtime-openai-key")
     monkeypatch.setattr(getpass, "getpass", lambda prompt: pytest.fail(f"Unexpected prompt: {prompt}"))
     run_cell(code_cells("")["connect"], {})
 
-    assert looked_up == ["OPENAI_API_KEY"]
     assert os.environ["DECIMAL_API_KEY"] == "runtime-decimal-key"
-    assert os.environ["OPENAI_API_KEY"] == "saved-openai-key"
+    assert os.environ["OPENAI_API_KEY"] == "runtime-openai-key"
 
 
-@pytest.mark.parametrize("error", [SecretNotFoundError, NotebookAccessError, TimeoutException])
-def test_connect_prompts_when_colab_secrets_are_unavailable(monkeypatch, capsys, error):
-    monkeypatch.delenv("DECIMAL_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-
-    def unavailable(name):
-        raise error(name)
-
-    stub_colab_secrets(monkeypatch, unavailable)
-    entered = {"Paste DECIMAL_API_KEY: ": " test-decimal-key ", "Paste ANTHROPIC_API_KEY: ": " test-anthropic-key "}
+@pytest.mark.parametrize("suffix, provider", PROVIDERS.items())
+def test_connect_prompts_for_both_keys_in_a_fresh_runtime(monkeypatch, capsys, suffix, provider):
+    for name in ("DECIMAL_API_KEY", provider):
+        monkeypatch.setenv(name, "")
+    entered = {"Paste DECIMAL_API_KEY: ": " test-decimal-key ", f"Paste {provider}: ": " test-provider-key "}
     monkeypatch.setattr(getpass, "getpass", entered.pop)
-    run_cell(code_cells("_anthropic")["connect"], {})
+    scope = {}
+    run_cell(code_cells(suffix)["connect"], scope)
 
     assert not entered
     assert os.environ["DECIMAL_API_KEY"] == "test-decimal-key"
-    assert os.environ["ANTHROPIC_API_KEY"] == "test-anthropic-key"
+    assert os.environ[provider] == "test-provider-key"
+    assert scope["AGENT_NAME"] == "order-support"
     assert capsys.readouterr().out == ""
 
 
-def test_connect_rejects_empty_input_without_colab(monkeypatch):
-    monkeypatch.delenv("DECIMAL_API_KEY", raising=False)
-    monkeypatch.setitem(sys.modules, "google.colab", None)
-    monkeypatch.setattr(getpass, "getpass", lambda prompt: "  ")
+@pytest.mark.parametrize("missing", ["DECIMAL_API_KEY", "OPENAI_API_KEY"])
+def test_connect_stops_on_blank_input(monkeypatch, missing):
+    monkeypatch.setenv("DECIMAL_API_KEY", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    inputs = iter([" "] if missing == "DECIMAL_API_KEY" else ["test-decimal-key", " "])
+    monkeypatch.setattr(getpass, "getpass", lambda prompt: next(inputs))
+    scope = {}
 
-    with pytest.raises(ValueError, match="DECIMAL_API_KEY"):
-        run_cell(code_cells("")["connect"], {})
+    with pytest.raises(ValueError, match=rf"^{missing} is required\. Run Connect again"):
+        run_cell(code_cells("")["connect"], scope)
+
+    assert "AGENT_NAME" not in scope
 
 
 def assert_order(data):
@@ -280,8 +266,9 @@ def stub_claude(monkeypatch, next_answer):
 ), ids=("openai-agents", "openai", "anthropic", "langchain", "claude-agent-sdk"))
 def test_colab_opens_the_trace_and_reruns_the_same_agent(suffix, adapter, stub, monkeypatch, capsys):
     provider_key = PROVIDERS[suffix]
-    secrets = {"DECIMAL_API_KEY": "test-decimal-key", provider_key: "test-provider-key"}
-    stub_colab_secrets(monkeypatch, secrets.__getitem__)
+    keys = {"DECIMAL_API_KEY": "test-decimal-key", provider_key: "test-provider-key"}
+    prompts = {f"Paste {name}: ": value for name, value in keys.items()}
+    monkeypatch.setattr(getpass, "getpass", prompts.pop)
     replies = iter((ANSWER, AFTER))
     config = stub(monkeypatch, lambda: next(replies))
     connected = []
@@ -289,7 +276,7 @@ def test_colab_opens_the_trace_and_reruns_the_same_agent(suffix, adapter, stub, 
     displayed = []
 
     def agent_config(name):
-        assert {key: os.environ[key] for key in secrets} == secrets
+        assert {key: os.environ[key] for key in keys} == keys
         connected.append(name)
         return config
 
@@ -299,7 +286,7 @@ def test_colab_opens_the_trace_and_reruns_the_same_agent(suffix, adapter, stub, 
     cells = code_cells(suffix)
     env = {}
     # Restore the environment even if the real notebook cell changes it and fails.
-    for key in secrets:
+    for key in keys:
         monkeypatch.setenv(key, "")
     run_cell(cells["connect"], env)
     env["AGENT_NAME"] = "my order/support"
