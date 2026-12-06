@@ -29,9 +29,18 @@ PROVIDERS = {
 SAVED_PROMPT = "Use the saved order-support prompt and skills."
 SKILL_TOOL = {"type": "function", "name": "load_skill"}
 QUESTION = "I opened my kettle from ORD-1001 and it works, but I don't want it. How much do I get back if I return it?"
-ANSWER = "You'd get back $44.10."
-AFTER = "You'd get back $46.55."
-EVAL_NOTEBOOKS = {"", "_openai_agents", "_claude_agent_sdk"}
+OLD_ORDER = "ORD-1004"  # past Acme's 30-day window; the returns skill doesn't know the window yet
+WRONG = "You'd get back $102.00 after the restocking fee."
+RIGHT = "Sorry, ORD-1004 is past the 30-day return window."
+
+
+def reply_for(fixed):
+    """The agent's reply to a question, before or after the returns skill gets the window."""
+    def reply(question):
+        if OLD_ORDER in question:
+            return RIGHT if fixed["on"] else WRONG
+        return f"Answer: {question[:24]}"
+    return reply
 
 
 def notebook(suffix):
@@ -58,24 +67,39 @@ def test_colab_keeps_setup_visible_and_links_to_each_lesson(suffix):
         compile(source, f"order_support{suffix}", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
     source = "\n".join(program)
     assert not any(action in source for action in ("wait_for_save", "/api/v1/"))
-    assert ("compare-evals" in cells) == (suffix in EVAL_NOTEBOOKS)
+    assert list(cells) == ["setup", "connect", "orders", "agent", "ask", "day", "recheck"]
     lesson_text = {cell["id"]: "".join(cell["source"]) for cell in nb["cells"] if cell["cell_type"] == "markdown"}
-    assert "Part 3" in lesson_text["intro"]
+    assert "Part 3" in lesson_text["intro"] and "/run-it-in-your-code" in lesson_text["intro"]
     assert ("scoped to a single workspace" in lesson_text["connect-text"]) == (PROVIDERS[suffix] == "ANTHROPIC_API_KEY")
-    assert "/see-what-it-did" in lesson_text["part-4"]
-    assert "/measure-it" in lesson_text["part-5"]
-    if suffix not in EVAL_NOTEBOOKS:
-        assert "order_support.ipynb#scrollTo=part-5" in lesson_text["part-5"]
-        assert "order_support_claude_agent_sdk.ipynb#scrollTo=part-5" in lesson_text["part-5"]
+    assert "Follows Acme's returns policy" in lesson_text["day-text"]
+    assert "/see-what-it-did" in lesson_text["part-4"] and "Draft a fix" in lesson_text["part-4"]
+    assert "/quickstart" in lesson_text["next"]
+    assert "part-5" not in lesson_text and "/measure-it" not in json.dumps(nb)
     assert not re.search(r"dai_sk_[A-Za-z0-9_]{12,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}", json.dumps(nb))
 
 
 def test_primary_colab_keeps_the_recorded_example_and_points_to_next_lessons():
     primary = notebook("")
     assert code_cells("") == code_cells("_openai_agents")
-    markdown = "\n".join("".join(cell["source"]) for cell in primary["cells"] if cell["cell_type"] == "markdown")
-    assert "recorded" in markdown.lower() and re.search(r"\$\d+\.\d\d", markdown)
-    assert "/see-what-it-did" in markdown and "/measure-it" in markdown
+    lesson_text = {cell["id"]: "".join(cell["source"]) for cell in primary["cells"] if cell["cell_type"] == "markdown"}
+    for recorded in ("recorded-reply", "recorded-day", "recorded-recheck"):
+        assert "recorded" in lesson_text[recorded].lower() and re.search(r"\$\d+\.\d\d", lesson_text[recorded])
+    assert "/see-what-it-did" in lesson_text["part-4"] and "/quickstart" in lesson_text["next"]
+
+
+def test_the_day_reproduces_the_planted_gap_and_nothing_else():
+    """The tutorial's bug is Acme's 30-day window, which the returns skill doesn't state. Only the
+    stand mixer is past it, so only its four customers can be answered wrong; every other order
+    is inside the window, so the fix can't change their answers."""
+    env = {}
+    run_cell(code_cells("")["orders"], env)
+    ages = {order: int(re.search(r"delivered (\d+) days ago", text).group(1)) for order, text in env["ORDERS"].items()}
+    assert {order for order, days in ages.items() if days > 30} == {OLD_ORDER}
+    day = re.search(r"DAY = (\[.*?\n\])", code_cells("")["day"], re.S).group(1)
+    questions = ast.literal_eval(day)
+    assert len(questions) == len(set(questions)) == 12
+    assert sum(OLD_ORDER in question for question in questions) == 4
+    assert questions[0] == QUESTION
 
 
 def stub_module(monkeypatch, module_name, **attrs):
@@ -146,14 +170,13 @@ def assert_order(data):
     assert "electric kettle" in data.lower() and "$49.00" in data
 
 
-def stub_openai_agents(monkeypatch, next_answer):
+def stub_openai_agents(monkeypatch, reply):
     async def run(agent, question):
-        assert question == QUESTION
         assert agent.instructions == SAVED_PROMPT
         order_tool, skill_tool = agent.tools
         assert skill_tool == SKILL_TOOL
         assert_order(order_tool("ORD-1001"))
-        return SimpleNamespace(final_output=next_answer())
+        return SimpleNamespace(final_output=reply(question))
 
     config = SimpleNamespace(name="order-support", instructions=SAVED_PROMPT, tools=[SKILL_TOOL])
     stub_module(monkeypatch, "agents", Agent=SimpleNamespace,
@@ -161,7 +184,7 @@ def stub_openai_agents(monkeypatch, next_answer):
     return config
 
 
-def stub_openai(monkeypatch, next_answer):
+def stub_openai(monkeypatch, reply):
     skill_call = SimpleNamespace(type="function_call", name="load_skill", call_id="skill",
                                  arguments='{"name":"acme-returns-policy"}')
     order_call = SimpleNamespace(type="function_call", name="lookup_order", call_id="order",
@@ -173,7 +196,6 @@ def stub_openai(monkeypatch, next_answer):
 
     @asynccontextmanager
     async def run(question):
-        assert question == QUESTION
         yield SimpleNamespace(message={"role": "user", "content": question}, system=SAVED_PROMPT,
                               response_tools=[SKILL_TOOL], atool_result=atool_result)
 
@@ -182,32 +204,31 @@ def stub_openai(monkeypatch, next_answer):
         order_tool, skill_tool = tools
         assert order_tool["name"] == "lookup_order" and skill_tool == SKILL_TOOL
         if len(input) == 1:
-            assert input[0] == {"role": "user", "content": QUESTION}
+            assert input[0]["role"] == "user"
             return SimpleNamespace(output=[skill_call, order_call])
         assert input[1:4] == [skill_call, order_call, skill_result]
         assert input[4]["call_id"] == "order"
         assert_order(input[4]["output"])
-        return SimpleNamespace(output=[], output_text=next_answer())
+        return SimpleNamespace(output=[], output_text=reply(input[0]["content"]))
 
     stub_module(monkeypatch, "openai", AsyncOpenAI=lambda: SimpleNamespace(responses=SimpleNamespace(create=create)))
     return SimpleNamespace(run=run)
 
 
-def stub_anthropic(monkeypatch, next_answer):
+def stub_anthropic(monkeypatch, reply):
     @asynccontextmanager
     async def run(question):
-        assert question == QUESTION
         yield SimpleNamespace(message={"role": "user", "content": question},
                               system=[{"type": "text", "text": SAVED_PROMPT}], tools=[SKILL_TOOL])
 
     def tool_runner(model, max_tokens, max_iterations, system, tools, messages):
         order_tool, skill_tool = tools
         assert skill_tool == SKILL_TOOL and system == [{"type": "text", "text": SAVED_PROMPT}]
-        assert messages == [{"role": "user", "content": QUESTION}]
+        message, = messages
 
         async def until_done():
             assert_order(await order_tool("ORD-1001"))
-            return SimpleNamespace(content=[SimpleNamespace(type="text", text=next_answer())])
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text=reply(message["content"]))])
 
         return SimpleNamespace(until_done=until_done)
 
@@ -217,7 +238,7 @@ def stub_anthropic(monkeypatch, next_answer):
     return SimpleNamespace(run=run)
 
 
-def stub_langchain(monkeypatch, next_answer):
+def stub_langchain(monkeypatch, reply):
     middleware = object()
 
     def create_agent(model, tools, **kwargs):
@@ -225,9 +246,9 @@ def stub_langchain(monkeypatch, next_answer):
         lookup_order, = tools
 
         async def ainvoke(state):
-            assert state == {"messages": [{"role": "user", "content": QUESTION}]}
+            message, = state["messages"]
             assert_order(lookup_order("ORD-1001"))
-            return {"messages": [SimpleNamespace(text=next_answer())]}
+            return {"messages": [SimpleNamespace(text=reply(message["content"]))]}
 
         return SimpleNamespace(ainvoke=ainvoke)
 
@@ -235,22 +256,23 @@ def stub_langchain(monkeypatch, next_answer):
     return SimpleNamespace(middleware=middleware)
 
 
-def stub_claude(monkeypatch, next_answer):
+def stub_claude(monkeypatch, reply):
     class ResultMessage(SimpleNamespace):
         pass
 
-    async def query(*, options):
-        assert options.tools == [] and options.setting_sources == [] and options.verbatim_prompts is True
-        assert options.allowed_tools == ["mcp__orders__lookup_order"]
-        lookup_order, = options.mcp_servers["orders"]
-        result = await lookup_order({"order_id": "ORD-1001"})
-        assert_order(result["content"][0]["text"])
-        yield ResultMessage(result=next_answer())
+    def query_for(question):
+        async def query(*, options):
+            assert options.tools == [] and options.setting_sources == [] and options.verbatim_prompts is True
+            assert options.allowed_tools == ["mcp__orders__lookup_order"]
+            lookup_order, = options.mcp_servers["orders"]
+            result = await lookup_order({"order_id": "ORD-1001"})
+            assert_order(result["content"][0]["text"])
+            yield ResultMessage(result=reply(question))
+        return query
 
     @asynccontextmanager
     async def run(question):
-        assert question == QUESTION
-        yield SimpleNamespace(query=query)
+        yield SimpleNamespace(query=query_for(question))
 
     stub_module(monkeypatch, "claude_agent_sdk", ClaudeAgentOptions=SimpleNamespace, ResultMessage=ResultMessage,
                 create_sdk_mcp_server=lambda name, tools: tools, tool=lambda *args: lambda fn: fn)
@@ -264,13 +286,13 @@ def stub_claude(monkeypatch, next_answer):
     ("_langchain", "langchain", stub_langchain),
     ("_claude_agent_sdk", "claude_agent_sdk", stub_claude),
 ), ids=("openai-agents", "openai", "anthropic", "langchain", "claude-agent-sdk"))
-def test_colab_opens_the_trace_and_reruns_the_same_agent(suffix, adapter, stub, monkeypatch, capsys):
+def test_colab_sends_a_day_of_customers_then_the_same_ones_after_the_fix(suffix, adapter, stub, monkeypatch, capsys):
     provider_key = PROVIDERS[suffix]
     keys = {"DECIMAL_API_KEY": "test-decimal-key", provider_key: "test-provider-key"}
     prompts = {f"Paste {name}: ": value for name, value in keys.items()}
     monkeypatch.setattr(getpass, "getpass", prompts.pop)
-    replies = iter((ANSWER, AFTER))
-    config = stub(monkeypatch, lambda: next(replies))
+    fixed = {"on": False}
+    config = stub(monkeypatch, reply_for(fixed))
     connected = []
     flushed = []
     displayed = []
@@ -290,51 +312,24 @@ def test_colab_opens_the_trace_and_reruns_the_same_agent(suffix, adapter, stub, 
         monkeypatch.setenv(key, "")
     run_cell(cells["connect"], env)
     env["AGENT_NAME"] = "my order/support"
-    for name in ("sample-tool", "agent", "ask", "open-traces", "rerun"):
+    for name in ("orders", "agent", "ask", "day", "recheck"):
         run_cell(cells[name], env)
-    assert capsys.readouterr().out.strip() == ANSWER
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == f"Answer: {QUESTION[:24]}"
+    assert len(env["day"]) == 12 and env["day"].count(WRONG) == 4
+    assert out.count(f"    {WRONG}") == 4
     assert flushed == [True]
-    assert displayed == ["[Open your agent’s traces](https://app.decimal.ai/agents/my%20order%2Fsupport/traces)"]
+    skill = "https://app.decimal.ai/skills/acme-returns-policy?from=my%20order%2Fsupport"
+    assert displayed == [f"Sent 12 conversations. DecimalAI checks each reply against Acme's returns policy. "
+                         f"[Open your returns skill]({skill}) and choose **Recurring issues**."]
 
-    run_cell(cells["rerun"].replace("FEE_SAVED = False", "FEE_SAVED = True"), env)
-    assert capsys.readouterr().out.strip() == f"Before\n{ANSWER}\n\nAfter\n{AFTER}"
+    fixed["on"] = True
+    run_cell(cells["recheck"].replace("FIX_ACCEPTED = False", "FIX_ACCEPTED = True"), env)
+    out = capsys.readouterr().out
+    assert out.count(f"Before: {WRONG}") == out.count(f"After:  {RIGHT}") == 4
+    assert "The other 8 conversations ran again too." in out
     assert flushed == [True, True]
+    assert displayed[-1] == f"[Open your returns skill]({skill}): under **Recent runs**, each new reply shows its check."
     assert connected == ["my order/support"]
-    assert list(replies) == []
     assert "no order" in env["lookup_order"]("ORD-9999").lower()
-
-
-@pytest.mark.parametrize("suffix", ["", "_claude_agent_sdk"], ids=["openai-agents", "claude-agent-sdk"])
-def test_colab_runs_the_same_evaluation_with_and_without_the_skill(suffix, monkeypatch, capsys):
-    agent, support = object(), object()
-    served = object()
-    calls = []
-
-    async def ask(question):
-        return AFTER
-
-    async def evaluate(target, cases, **kwargs):
-        calls.append((target, cases, kwargs))
-        if kwargs.get("exclude_skills"):
-            return SimpleNamespace(compare=lambda baseline: "comparison" if baseline is served else "wrong baseline")
-        return served
-
-    monkeypatch.setattr(decimalai, "evaluate_async", evaluate)
-    cells = code_cells(suffix)
-    env = {"agent": agent, "support": support, "ask": ask, "QUESTION": QUESTION}
-    run_cell(cells["eval-cases"], env)
-    run_cell(cells["compare-evals"], env)
-    assert calls == []
-
-    run_cell(cells["compare-evals"].replace("RUN_EVALUATION = False", "RUN_EVALUATION = True"), env)
-    checks = [env["gave_the_answer"], env["opened_the_right_skill"]]
-    cases = env["cases"]
-    assert len(cases) == 4 and cases[0]["input"] == QUESTION
-    assert checks[0](SimpleNamespace(case=cases[0], output=AFTER))
-    assert not checks[0](SimpleNamespace(case=cases[0], output=ANSWER))
-    assert checks[1](SimpleNamespace(skills_loaded=["acme-returns-policy"]))
-    assert not checks[1](SimpleNamespace(skills_loaded=[]))
-    target = support if suffix else agent
-    options = {"evals": checks, "concurrency": 1, **({"run": ask} if suffix else {})}
-    assert calls == [(target, cases, options), (target, cases, {**options, "exclude_skills": ["acme-returns-policy"]})]
-    assert capsys.readouterr().out.strip() == "comparison"

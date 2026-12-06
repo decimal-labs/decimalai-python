@@ -103,8 +103,6 @@ return result["messages"][-1].text''',
         "reuse": "Keep your `ClaudeAgentOptions` and tools. Start the run with `support.run()` and pass your options to `run.query()`.",
         "install": '"decimalai[claude-agent-sdk]>=0.29.5"',
         "provider_key": "ANTHROPIC_API_KEY",
-        "eval_target": "support",
-        "eval_runner": ", run=ask",
         "agent": '''from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, create_sdk_mcp_server, tool
 from decimalai.claude_agent_sdk import agent_config
 
