@@ -6,6 +6,8 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+## [0.29.6] — 2026-12-07
+
 ### Fixed
 
 - CrewAI 1.15.48 and newer: a skill the model loads with CrewAI's `load_skill` tool is recorded
