@@ -333,3 +333,29 @@ def test_colab_sends_a_day_of_customers_then_the_same_ones_after_the_fix(suffix,
     assert displayed[-1] == f"[Open your returns skill]({skill}): under **Recent runs**, each new reply shows its check."
     assert connected == ["my order/support"]
     assert "no order" in env["lookup_order"]("ORD-9999").lower()
+
+
+@pytest.mark.parametrize("suffix", PROVIDERS, ids=lambda suffix: suffix.lstrip("_") or "primary")
+def test_the_day_sends_one_customer_at_a_time(suffix, monkeypatch):
+    """Every request of the day uses the reader's key, which a Free plan holds to 60 a minute in
+    bursts of 10. Three customers at a time went past it (2026-12-07, a local Free-plan reader):
+    skill fetches got 429s, and when the SDK's retries run out the model answers without the
+    returns skill, so the check never grades that reply."""
+    in_flight = []
+    most = 0
+
+    async def ask(question):
+        nonlocal most
+        in_flight.append(question)
+        most = max(most, len(in_flight))
+        await asyncio.sleep(0)  # lets any other customer start
+        in_flight.remove(question)
+        return f"Answer: {question[:24]}"
+
+    stub_module(monkeypatch, "IPython.display", Markdown=lambda text: text, display=lambda text: None)
+    monkeypatch.setattr(decimalai, "flush", lambda: None)
+    env = {"ask": ask, "AGENT_NAME": "order-support"}
+    run_cell(code_cells(suffix)["day"], env)
+
+    assert len(env["day"]) == 12
+    assert most == 1

@@ -86,8 +86,12 @@ DAY = [
 ]
 
 
-async def run_day(questions, at_once=3):
-    """Each customer's message through ask(), a few at a time, as your app would send them."""
+async def run_day(questions, at_once=1):
+    """Each customer's message through ask(), one at a time, as your app would send them.
+
+    More at once can go past a Free plan's request limit: a skill that fails to load leaves
+    that reply unchecked.
+    """
     gate = asyncio.Semaphore(at_once)
 
     async def one(question):
@@ -225,7 +229,7 @@ AGENT_NAME = "order-support"''',
             "day-text",
             "## A day of customers\n\n"
             "Twelve customers write in. This sends each message through `ask()`, the same code your "
-            "app runs, three at a time: about a minute. Your copy came with one check, "
+            "app runs, one at a time: a minute or two. Your copy came with one check, "
             "**Follows Acme's returns policy**, and DecimalAI runs it on every reply.",
         ),
         code("day", DAY),
