@@ -9,8 +9,9 @@ Observes only; the assertions are the parent's.
   CrewAI has no listing step the model calls: its catalog is in the system prompt.
 * :func:`native`: the same two runs, plus what ``test_crewai_native.py`` grades beyond
   the column: the system prompt of every model call, a run whose agent carries an
-  ACTIVATED (always-on) skill, a control agent with no skills of its own, and the
-  ``decimalai.crewai`` log lines.
+  ACTIVATED (always-on) skill, a control agent with no skills of its own, a run where
+  the first agent loads the skill as its raw ``SKILL.md`` (``load_skill``'s ``file``),
+  and the ``decimalai.crewai`` log lines.
 * :func:`live`: the live native check's trials (``tests/native/live.py``): the same
   loader with a real OpenAI model, every tool call read off CrewAI's event bus.
 """
@@ -117,7 +118,8 @@ def _run2_steps():
     return [[tool_call("load_skill", {"skill_name": TARGET}, "c5")], "done"]
 
 
-def _two_runs(s: Session, calls: List[Dict[str, Any]]) -> None:
+def _two_runs(s: Session, calls: List[Dict[str, Any]]) -> Any:
+    """Run 1 and run 2 with one agent; returns that agent."""
     agent = _native_agent()
 
     def run1(run: Run) -> None:
@@ -131,6 +133,7 @@ def _two_runs(s: Session, calls: List[Dict[str, Any]]) -> None:
     s.run(run1)
     s.notes["v2_expected"] = update_to_v2()
     s.run(run2)
+    return agent
 
 
 def column(ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -144,7 +147,7 @@ def native(ctx: Dict[str, Any]) -> Dict[str, Any]:
     s = Session("crewai", distributions=["crewai"], crewai=True)
     s.probe.skills = [dict(ROUTER_SKILL)]
     calls: List[Dict[str, Any]] = []
-    _two_runs(s, calls)
+    agent = _two_runs(s, calls)
 
     def always_on(run: Run) -> None:
         # An activated skill: CrewAI renders its body into every call's prompt and
@@ -161,8 +164,20 @@ def native(ctx: Dict[str, Any]) -> Dict[str, Any]:
     def control(run: Run) -> None:
         _kickoff(_agent("Plain"), ["done"], run, calls)
 
+    def skill_md_read(run: Run) -> None:
+        # CrewAI 1.15.48 gave load_skill an optional `file`: the text of one file of the
+        # skill, as it is on disk. Asked for the skill's own SKILL.md, that is the whole
+        # skill, frontmatter and all; Claude often asks for it that way. (Older CrewAI
+        # ignores the argument and renders the skill as usual.)
+        from tests.native_loaders.stubs.crewai_llm import tool_call
+
+        _kickoff(agent, [[tool_call("load_skill", {"skill_name": TARGET, "file": "SKILL.md"},
+                                    "c6")], "done"], run, calls)
+        run.loaded_target()
+
     s.run(always_on)
     s.run(control)
+    s.run(skill_md_read)
     out = s.result()
     out["calls"] = calls
     out["logs"] = logs.lines

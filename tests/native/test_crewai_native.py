@@ -7,8 +7,9 @@ tools=decimalai.crewai.skill_tools())``, a scripted ``BaseLLM``, and
 ``decimalai.init(crewai=True)`` pointed at a probe. Run 1 loads the target twice,
 reads its resource and runs its script; then the target is updated to version 2 on
 disk; run 2 loads it again with the same agent object. Then an agent whose skill is
-ACTIVATED (always-on: no tool call, only ``SkillUsedEvent``), and a control agent with
-no skills of its own, which shows the router is on at all.
+ACTIVATED (always-on: no tool call, only ``SkillUsedEvent``), a control agent with
+no skills of its own, which shows the router is on at all, and a run where the first
+agent loads the target as its raw SKILL.md (``load_skill(file="SKILL.md")``).
 
 CrewAI is traced through OpenTelemetry, so the carrier of a load is the run's
 OpenTelemetry rail. The ``post_tool_call`` hook runs on the run's thread and CrewAI
@@ -125,6 +126,19 @@ def test_an_always_on_skill_is_recorded_from_skill_used_event(scenario):
     run = _run(scenario, 2)
     assert V2_SENTINEL in run["received"][0]
     assert run["traces"][0]["active_skills"] == [scenario["notes"]["v2_expected"]]
+
+
+def test_a_load_of_the_skills_own_skill_md_is_an_activation(scenario):
+    """CrewAI 1.15.48's ``load_skill`` takes an optional ``file``, and Claude often asks
+    for ``file="SKILL.md"``. CrewAI then hands the model the skill's SKILL.md as it is
+    on disk, frontmatter and all, not its ``<skill>`` rendering: the instructions all
+    the same. The activation names the version on disk, version 2 by this run."""
+    run = _run(scenario, 4)
+    assert V2_SENTINEL in run["received"][0]
+    trace = run["traces"][0]
+    want = scenario["notes"]["v2_expected"]
+    assert trace["active_skills"] == [want]
+    assert want["name"] in trace["skills_loaded_by_agent"]
 
 
 def test_the_router_stays_out_of_agents_with_crewai_skills(scenario):
@@ -268,6 +282,58 @@ def test_a_files_heading_inside_the_body_stays_in_the_body():
         assert _body_in_skill_context(text, "r", skill) == body
     text = f'<skill name="r">\nRefunds.\n\nCheck the rates first.\n\n{listing}\n</skill>'
     assert _body_in_skill_context(text, "r", skill) == "Check the rates first."
+
+
+@pytest.fixture
+def loads_seen(monkeypatch, native_project):
+    """``(observe, loads)``: ``observe(file, result)`` runs the ``post_tool_call``
+    observer on a ``load_skill`` call of the target with ``file`` that CrewAI answered
+    with ``result``; ``loads`` is every load it recorded."""
+    from types import SimpleNamespace
+
+    from crewai.skills.loader import discover_skills
+    from crewai.skills.tool import LoadSkillTool
+
+    import decimalai.crewai as dc
+
+    (target,) = [s for s in discover_skills(native_project.skills_dir)
+                 if s.name == native_project.target]
+    tool = SimpleNamespace(_original_tool=LoadSkillTool(catalog={target.name: target}))
+    loads: List[Any] = []
+    monkeypatch.setattr(dc, "_record_crewai_load", loads.append)
+
+    def observe(file: Any, result: str) -> None:
+        dc._observe_load_skill(SimpleNamespace(
+            tool=tool, tool_input={"skill_name": target.name, "file": file}, tool_result=result))
+
+    return observe, loads
+
+
+@pytest.mark.parametrize("file", ["SKILL.md", "./SKILL.md", "references/../SKILL.md"])
+def test_the_skill_md_crewai_read_is_recorded_as_the_text_the_model_got(
+        loads_seen, native_project, file):
+    observe, loads = loads_seen
+    folder = native_project.skills_dir / native_project.target
+    text = (folder / "SKILL.md").read_text(encoding="utf-8")
+    observe(file, text)
+    (load,) = loads
+    assert (load.name, load.text, load.body) == (native_project.target, text, None)
+    assert load.path == str(folder)
+
+
+@pytest.mark.parametrize("file, result", [
+    # Another file of the skill: the model got that file, not the instructions.
+    (oracle.SCENARIO.resource, oracle.FEES),
+    # CrewAI's refusals: nothing was delivered.
+    ("missing.md", "Skill 'x' has no file 'missing.md'. Load the skill without `file` to "
+                   "see its files."),
+    ("SKILL.md", "File 'SKILL.md' is over the 100000 byte limit for one file."),
+    ("SKILL.md", "File 'SKILL.md' is not UTF-8 text, so it can't be read."),
+])
+def test_a_file_that_is_not_the_skills_instructions_is_no_activation(loads_seen, file, result):
+    observe, loads = loads_seen
+    observe(file, result)
+    assert loads == []
 
 
 def test_a_native_load_in_a_routed_run_warns_once(monkeypatch, caplog):

@@ -761,7 +761,9 @@ def _install_skill_loader() -> bool:
 #   instructions``), returning ``format_skill_context(activated)``. Nothing
 #   keeps the activated copy: the text the tool returned is the only place the
 #   delivered body exists, so that text is what is recorded. Since crewai
-#   1.15.48 that text also lists the skill's files after the body.
+#   1.15.48 that text also lists the skill's files after the body, and
+#   ``load_skill`` takes an optional ``file``: the raw text of one of the skill's
+#   files instead of the rendering. ``file="SKILL.md"`` is the skill itself.
 # * ``SkillUsedEvent`` carries the skill's name and folder, not its body, and
 #   the agent's parsed copy of a metadata-level skill has no body. It does carry
 #   one for an always-on (activated) skill, which no tool call delivers.
@@ -831,6 +833,20 @@ def _record_crewai_load(load: Any) -> None:
         _warn_if_two_catalogs(current_run_key(), activation.name)
 
 
+def _is_own_skill_md(skill: Any, file: Any) -> bool:
+    """Whether ``load_skill``'s ``file`` names the skill's own ``SKILL.md``, resolved
+    the way CrewAI resolves it (inside the skill's folder). Any spelling that reaches
+    that file counts (``./SKILL.md``, a case-insensitive filesystem's ``skill.md``)."""
+    folder = getattr(skill, "path", None)
+    if not isinstance(file, str) or not file or folder is None:
+        return False
+    try:
+        root = Path(folder).resolve()
+        return os.path.samefile((root / file).resolve(), root / "SKILL.md")
+    except (OSError, ValueError):
+        return False
+
+
 def _observe_load_skill(context: Any) -> None:
     from crewai.skills.tool import LoadSkillTool
 
@@ -843,8 +859,20 @@ def _observe_load_skill(context: Any) -> None:
     label = tool_input.get("skill_name") if isinstance(tool_input, dict) else None
     skill = original.catalog.get(label) if isinstance(label, str) else None
     text = getattr(context, "tool_result", None)
-    if skill is None or not isinstance(text, str) or not text.startswith(f'<skill name="{label}">'):
+    if skill is None or not isinstance(text, str):
         return  # an unknown name: the tool answered with a refusal, nothing was delivered
+    if not text.startswith(f'<skill name="{label}">'):
+        # CrewAI 1.15.48's ``file``: the text of one file of the skill, as it is on disk.
+        # The skill's own SKILL.md is its instructions, frontmatter and all, and Claude
+        # often asks for them that way. Another file, or a refusal (which never starts
+        # with a frontmatter line), delivered no instructions.
+        file = tool_input.get("file")
+        if _is_own_skill_md(skill, file) and text.startswith("---"):
+            _record_crewai_load(Load(
+                framework="crewai", name=skill.name, text=text,
+                path=str(getattr(skill, "path", "") or "") or None,
+            ))
+        return
     body = _body_in_skill_context(text, label, skill)
     # When the shape is not the one known here, the whole text goes in: the
     # body hash then names no version, and the activation is the skill alone.

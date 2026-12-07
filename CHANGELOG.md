@@ -6,6 +6,16 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Fixed
+
+- CrewAI 1.15.48 and newer: a skill the model loads with CrewAI's `load_skill` tool is recorded
+  in the trace when the model asks for the skill's `SKILL.md` file
+  (`load_skill(skill_name=..., file="SKILL.md")`). CrewAI 1.15.48 added the `file` argument,
+  and Claude models often use it this way. The model got the skill's instructions, but the
+  trace showed no skill loaded, so the skill's page and Traces under-counted its use. Now the
+  load is credited to the installed version the model read. A load of any other file of the
+  skill is still not counted as loading the skill.
+
 ## [0.29.5] — 2026-12-04
 
 ### Fixed
