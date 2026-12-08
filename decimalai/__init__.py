@@ -47,6 +47,9 @@ _atexit_registered = False
 _sigterm_registered = False
 
 
+_SIGTERM_DRAIN_TIMEOUT_S = 5.0
+
+
 def _register_sigterm_flush() -> None:
     """Flush on SIGTERM as well as at exit.
 
@@ -78,7 +81,9 @@ def _register_sigterm_flush() -> None:
     except (ValueError, AttributeError, OSError):
         return
 
-    def _handler(signum: int, frame: Any) -> Any:
+    _draining = False
+
+    def _drain() -> None:
         # The OpenTelemetry pipelines first: a CrewAI run is still a queue of
         # spans until they are exported, and the default SIGTERM disposition
         # re-raised below skips the provider's own exit hook, so they would
@@ -96,6 +101,22 @@ def _register_sigterm_flush() -> None:
         except Exception:  # noqa: BLE001 — a signal handler must not raise
             pass
         _atexit_flush()
+
+    def _handler(signum: int, frame: Any) -> Any:
+        nonlocal _draining
+        if not _draining:
+            _draining = True
+            # Offload lock-acquiring I/O to a daemon thread with a hard join cap:
+            # acquiring a non-reentrant threading.Lock directly in the signal frame
+            # self-deadlocks forever if SIGTERM interrupted the thread holding it.
+            try:
+                drain_thread = threading.Thread(
+                    target=_drain, name="decimalai-sigterm-flush", daemon=True,
+                )
+                drain_thread.start()
+                drain_thread.join(timeout=_SIGTERM_DRAIN_TIMEOUT_S)
+            except Exception:  # noqa: BLE001 — a signal handler must not raise
+                pass
         if callable(previous) and previous not in (
             signal.SIG_DFL, signal.SIG_IGN,
         ):
@@ -1025,11 +1046,10 @@ def init(
                 resolved_key[:8],
             )
 
-    # Resolve base URL
+    # Resolve base URL (accept both DECIMAL_BASE_URL and DECIMALAI_BASE_URL, matching the CLI)
     resolved_url = (
-        base_url
-        or os.environ.get("DECIMAL_BASE_URL", "")
-        or "https://api.decimal.ai"
+        (base_url.strip() if isinstance(base_url, str) else base_url)
+        or _cfg._base_url_from_env()
     )
 
     # Detect CI manifest-extraction mode from env var.
@@ -1065,29 +1085,49 @@ def init(
     # env var as well as in the argument.
     agent_name = config.agent_name
     previous_config = _cfg._config
-    _cfg._config = config
-    # After the swap, so a router an adapter builds from here on reads the new
-    # config. Only when something the routers were built from changed: an
-    # identical re-init (the bare auto-init at import, then the caller's own
-    # init()) keeps them and their caches.
-    if previous_config is not None and (
-        _router_inputs(previous_config) != _router_inputs(config)
-    ):
-        _drop_adapter_skill_routers()
+    previous_client = _cfg._client
 
     if enabled:
-        _cfg._client = DecimalAIClient(
+        skip_verify_env = os.environ.get("DECIMALAI_SKIP_VERIFY", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        new_client = DecimalAIClient(
             api_key=config.api_key,
             base_url=config.base_url,
         )
+        # Verify before swapping global state so a bad key or unreachable backend
+        # never leaves _cfg._config/_cfg._client half-updated or leaks the httpx pool.
+        if verify and not manifest_only and not skip_verify_env:
+            try:
+                _verify_backend_at_init(
+                    base_url=config.base_url,
+                    api_key=config.api_key,
+                    timeout=verify_timeout,
+                )
+            except BaseException:
+                try:
+                    new_client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+
+        _cfg._config = config
+        if previous_config is not None and (
+            _router_inputs(previous_config) != _router_inputs(config)
+        ):
+            _drop_adapter_skill_routers()
+        _cfg._client = new_client
+        if previous_client is not None and previous_client is not new_client:
+            try:
+                previous_client.close()
+            except Exception:  # noqa: BLE001
+                pass
         if evidence and not manifest_only:
             try:
                 from .evidence import enable
                 enable(config.api_key, config.base_url, evidence_directory)
             except Exception:
                 logger.warning("Evidence collection is pending: local exporter unavailable")
-        # Register the atexit flush handler exactly once. This prevents
-        # silent trace loss when a script ingests <50 traces and exits.
         # A re-init means a different key, workspace or base_url. A prompt cached
         # under the previous one must not be served for the same agent name.
         try:
@@ -1104,31 +1144,15 @@ def init(
         # runtime stops a process. See _register_sigterm_flush.
         _register_sigterm_flush()
 
-        # Init-time health probe. Default-on because the failure mode
-        # it prevents (a whole day of traces silently 401'd because of
-        # a typo in DECIMAL_API_KEY) is dramatically worse than the
-        # 50-200ms one-time cost. Opt-out via verify=False for CI or
-        # cold-start sensitive paths, or via the env var
-        # ``DECIMALAI_SKIP_VERIFY=1`` for unit-test suites that don't
-        # have a real backend (set once in conftest, no per-test churn).
-        skip_verify_env = os.environ.get("DECIMALAI_SKIP_VERIFY", "").strip().lower() in (
-            "1", "true", "yes", "on",
-        )
-        if verify and not manifest_only and not skip_verify_env:
-            _verify_backend_at_init(
+        # Rides the same opt-out as the verify probe: anyone who turned
+        # verify off did so to avoid exactly this kind of startup round-trip.
+        if verify and not manifest_only and not skip_verify_env and agent_name:
+            _warn_on_near_miss_agent_name(
                 base_url=config.base_url,
                 api_key=config.api_key,
+                agent_name=agent_name,
                 timeout=verify_timeout,
             )
-            # Rides the same opt-out as the verify probe: anyone who turned
-            # verify off did so to avoid exactly this kind of startup round-trip.
-            if agent_name:
-                _warn_on_near_miss_agent_name(
-                    base_url=config.base_url,
-                    api_key=config.api_key,
-                    agent_name=agent_name,
-                    timeout=verify_timeout,
-                )
 
         if manifest_only:
             logger.info(
@@ -1141,7 +1165,17 @@ def init(
                 config.base_url,
             )
     else:
+        _cfg._config = config
+        if previous_config is not None and (
+            _router_inputs(previous_config) != _router_inputs(config)
+        ):
+            _drop_adapter_skill_routers()
         _cfg._client = None
+        if previous_client is not None:
+            try:
+                previous_client.close()
+            except Exception:  # noqa: BLE001
+                pass
         logger.info("DecimalAI SDK initialized in disabled mode (no-op)")
 
     # Update module-level client ref
@@ -2317,6 +2351,10 @@ def _auto_init_from_env() -> None:
     auto_trace = os.environ.get("DECIMAL_AUTO_TRACE", "").strip().lower()
     api_key = _api_key_from_env()
 
+    _known_auto_trace = (
+        "anthropic", "autogen", "crewai", "google", "langchain",
+        "llamaindex", "openai", "openai-agents", "otel",
+    )
     if auto_trace == "adk":
         # ADK has no process-wide install since 0.20: say so, or this value would
         # quietly trace nothing.
@@ -2325,6 +2363,19 @@ def _auto_init_from_env() -> None:
             "decimalai.adk.DecimalAIPlugin() to your App(plugins=[...]); an agent gets its "
             "prompt and skills from decimalai.adk.agent_config(name)."
         )
+    elif auto_trace and auto_trace not in _known_auto_trace:
+        hint = ""
+        hyphenated = auto_trace.replace("_", "-")
+        if hyphenated in _known_auto_trace:
+            hint = f" Did you mean {hyphenated!r}?"
+        logger.warning(
+            "DecimalAI auto-init: unrecognized DECIMAL_AUTO_TRACE=%r — no framework "
+            "instrumentation installed.%s Valid values: %s.",
+            auto_trace,
+            hint,
+            ", ".join(_known_auto_trace),
+        )
+        return
     if auto_trace:
         if not api_key:
             logger.warning(

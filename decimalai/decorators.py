@@ -32,7 +32,18 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
-from typing import Any, Callable, Dict, List, Optional, get_type_hints
+import types
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 logger = logging.getLogger("decimalai")
 
@@ -67,15 +78,15 @@ def _python_type_to_json_schema(py_type: Any) -> Dict[str, Any]:
     if py_type is None or py_type is inspect.Parameter.empty:
         return {}
 
-    # Handle Optional[T] (Union[T, None])
-    origin = getattr(py_type, "__origin__", None)
-    args = getattr(py_type, "__args__", None)
+    # Handle Optional[T] (Union[T, None] and PEP 604 T | None)
+    origin = get_origin(py_type)
+    args = get_args(py_type)
 
-    if origin is type(None):
+    if py_type is type(None) or origin is type(None):
         return {"type": "null"}
 
-    # Optional[T] = Union[T, None]
-    if origin is getattr(__builtins__, "Union", None) or str(origin) == "typing.Union":
+    union_type = getattr(types, "UnionType", None)
+    if origin is Union or (union_type is not None and origin is union_type):
         if args and type(None) in args:
             non_none = [a for a in args if a is not type(None)]
             if len(non_none) == 1:

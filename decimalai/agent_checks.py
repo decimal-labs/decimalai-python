@@ -114,7 +114,9 @@ def error_diagnosis(exc: BaseException, *, base_url: str | None = None) -> str:
     request = getattr(exc, "request", None)
     if request is not None:
         origin = urlsplit(str(request.url))
-        backend = urlsplit(base_url or os.environ.get("DECIMAL_BASE_URL", "https://api.decimal.ai"))
+        from ._config import _base_url_from_env
+
+        backend = urlsplit(base_url or _base_url_from_env())
         is_platform = is_platform or (origin.scheme == backend.scheme and origin.netloc == backend.netloc)
     if is_platform:
         if status == 429:
@@ -424,7 +426,9 @@ def run_project_checks(directory: Path, *, resume: bool = False, wait_seconds: f
             raise ValueError("Missing DECIMAL_API_KEY. Fill in .env before running the check.")
         project = json.loads((directory / "project.json").read_text())
         receipt["agent_name"] = project["agent_name"]
-        receipt["base_url"] = os.environ.get("DECIMAL_BASE_URL", project["base_url"])
+        from ._config import _base_url_from_env
+
+        receipt["base_url"] = _base_url_from_env(default=project["base_url"])
         client = DecimalAIClient(api_key=key, base_url=receipt["base_url"])
         check_id = str(uuid4())
         # A retry preserves this client-generated UUID; the backend returns the

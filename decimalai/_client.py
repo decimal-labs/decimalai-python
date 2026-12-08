@@ -2140,8 +2140,9 @@ class DecimalAIClient:
         params: Dict[str, Any] = {}
         if recompute:
             params["recompute"] = True
+        quoted = urllib.parse.quote(str(agent_name), safe="")
         resp = self._http.get(
-            f"/api/v1/agents/{agent_name}/compat-summary", params=params
+            f"/api/v1/agents/{quoted}/compat-summary", params=params
         )
         _raise_for_status(resp)
         return resp.json()
@@ -2185,8 +2186,9 @@ class DecimalAIClient:
             params["manifest_id"] = manifest_id
         if baseline_manifest_id:
             params["baseline_manifest_id"] = baseline_manifest_id
+        quoted = urllib.parse.quote(str(agent_name), safe="")
         resp = self._http.get(
-            f"/api/v1/agents/{agent_name}/impact-report", params=params
+            f"/api/v1/agents/{quoted}/impact-report", params=params
         )
         _raise_for_status(resp)
         return resp.json()

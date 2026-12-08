@@ -67,6 +67,7 @@ def _tristate_env(name: str) -> Optional[bool]:
 # primary, so pasting that snippet and calling `decimalai.init()` raised
 # "No API key provided" with the key sitting right there in the environment.
 _API_KEY_ENV_VARS = ("DECIMAL_API_KEY", "DECIMALAI_API_KEY")
+_BASE_URL_ENV_VARS = ("DECIMAL_BASE_URL", "DECIMALAI_BASE_URL")
 
 #: The agent name ``init()`` falls back to when it is not given one.
 AGENT_NAME_ENV_VAR = "DECIMAL_AGENT_NAME"
@@ -85,6 +86,17 @@ def _api_key_from_env() -> str:
         if value:
             return value
     return ""
+
+
+def _base_url_from_env(default: str = "https://api.decimal.ai") -> str:
+    """First non-empty base URL among accepted env-var spellings, else ``default``."""
+    for name in _BASE_URL_ENV_VARS:
+        value = os.environ.get(name, "")
+        if isinstance(value, str):
+            value = value.strip()
+        if value:
+            return value
+    return default
 
 
 def _agent_name_from_env() -> Optional[str]:
@@ -548,6 +560,7 @@ class BackgroundSender:
         # All numeric fields go behind _state_lock; the lock is taken
         # only at completion + read time, so it's not on the hot path.
         self._state_lock = threading.Lock()
+        self._executor_lock = threading.Lock()
         self._sent_count: int = 0
         self._failed_count: int = 0
         self._consecutive_failures: int = 0
@@ -583,9 +596,10 @@ class BackgroundSender:
     def _ensure_executor(self) -> _SenderThread:
         # A child made by os.fork() inherits this object but not its thread:
         # without the liveness check its sends would queue and never run.
-        if self._executor is None or not self._executor.is_alive():
-            self._executor = _SenderThread("decimal-sender")
-        return self._executor
+        with self._executor_lock:
+            if self._executor is None or not self._executor.is_alive():
+                self._executor = _SenderThread("decimal-sender")
+            return self._executor
 
     # ---- public observability ----
 
@@ -775,6 +789,9 @@ class BackgroundSender:
                     for f in left:
                         f.cancel()  # a no-op on the one already running
                     return len(left)
+                if not future.done():
+                    with self._pending_lock:
+                        self._pending.append(future)
                 if not getattr(future, "_dai_recorded_in_runner", False):
                     self._record_failure(exc)
             except Exception as exc:
@@ -854,6 +871,7 @@ _sender = BackgroundSender()
 # Retry-After the platform sent is added under the next wait. The tuple IS the
 # bound -- there is no wall-clock cap to drift out of test.
 _MANIFEST_RETRY_BACKOFFS_S = (2.0, 4.0, 8.0, 16.0, 32.0)
+_MAX_MANIFEST_RETRY_AFTER_S = 60.0
 
 
 def submit_trace_pending_manifest(
@@ -884,7 +902,8 @@ def _ingest_when_manifest_lands(
         if manifest_id:
             trace.manifest_id = manifest_id
             return client.ingest_trace(trace)
-        retry_after = ladder.retry_after
+        raw_retry_after = float(ladder.retry_after or 0.0)
+        retry_after = min(max(0.0, raw_retry_after), _MAX_MANIFEST_RETRY_AFTER_S)
 
     # Still refused. Do NOT post: the platform's answer to a local id is a
     # certainty, and a certain 400 is only noise on top of a loss that has

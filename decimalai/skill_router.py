@@ -1749,13 +1749,14 @@ class SkillRouter:
             agent_name = default_agent_name()
         self.api_key = api_key
         # Same resolution decimalai.init() uses (explicit → DECIMAL_BASE_URL
-        # → default) so a directly-constructed router doesn't silently split
-        # a non-default deployment onto the public host.
+        # / DECIMALAI_BASE_URL → default) so a directly-constructed router
+        # doesn't silently split a non-default deployment onto the public host.
+        from ._config import _base_url_from_env
+
         self.base_url = (
             base_url
             or init_url
-            or os.environ.get("DECIMAL_BASE_URL", "")
-            or "https://api.decimal.ai"
+            or _base_url_from_env()
         ).rstrip("/")
         self.agent_name = agent_name
         self.strategy = strategy
