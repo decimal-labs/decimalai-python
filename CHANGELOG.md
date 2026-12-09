@@ -6,6 +6,14 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+## [0.29.7] — 2026-12-09
+
+### Fixed
+- Route read (`GET`), `remove_evaluator` (`DELETE`), and read-only `repair_preview` (`POST`, `idempotent=True`) helpers in `DecimalAIClient` through `_request_with_retry()` and percent-encode remaining dynamic `/api/v1/` path segments.
+- Bound SIGTERM drain safely outside lock/HTTP I/O in the signal handler, make `init(verify=True)` atomic while closing replaced HTTP clients, lock `BackgroundSender._ensure_executor()`, re-queue timed-out flush futures, and cap `Retry-After` waits.
+- Support PEP 604 `X | None` union annotations in `@decimalai.tool`, honor `DECIMALAI_BASE_URL` consistently, and warn on unrecognized `DECIMAL_AUTO_TRACE` values.
+- Tutorial notebooks send the day's customers one at a time.
+
 ## [0.29.6] — 2026-12-07
 
 ### Fixed
