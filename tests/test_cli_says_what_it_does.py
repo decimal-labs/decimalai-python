@@ -69,9 +69,9 @@ class TestDatasetFiltersReachTheServer:
 
         client = DecimalAIClient.__new__(DecimalAIClient)
         client._http = MagicMock()
-        client._http.get.return_value = MagicMock(status_code=200, json=lambda: {"datasets": []})
+        client._http.request.return_value = MagicMock(status_code=200, json=lambda: {"datasets": []})
         client.list_datasets(limit=5, agent_name="support")
-        assert client._http.get.call_args.kwargs["params"]["agent_name"] == "support"
+        assert client._http.request.call_args.kwargs["params"]["agent_name"] == "support"
 
     def test_build_sends_the_field_the_server_reads(self):
         client = MagicMock()

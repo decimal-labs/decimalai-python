@@ -35,6 +35,11 @@ from .schema.trace import RunTrace
 
 logger = logging.getLogger("decimalai")
 
+
+def _q(value: Any) -> str:
+    """Percent-encode a single dynamic URL path segment (including slashes)."""
+    return urllib.parse.quote(str(value), safe="")
+
 _MAX_RETRIES = 3
 _DEFAULT_RETRY_DELAY = 1.0  # seconds; the first retry's ceiling, doubled per retry
 _MAX_RETRY_DELAY = 8.0  # cap on any one retry's ceiling, before a Retry-After is added
@@ -577,8 +582,9 @@ class DecimalAIClient:
         max_retries = 0 if ladder is not None else _MAX_RETRIES
         safe = method.upper() in _SAFE_METHODS
         replayable = safe or idempotent
-        if safe and "timeout" not in kwargs and self._safe_try_timeout is not None:
-            kwargs["timeout"] = self._safe_try_timeout
+        safe_try_timeout = getattr(self, "_safe_try_timeout", None)
+        if safe and "timeout" not in kwargs and safe_try_timeout is not None:
+            kwargs["timeout"] = safe_try_timeout
         no_answer_retries = 0
 
         for attempt in range(max_retries + 1):  # 0, 1, 2, 3
@@ -1028,14 +1034,12 @@ class DecimalAIClient:
             params["status"] = status
         if agent_name:
             params["agent_name"] = agent_name
-        resp = self._http.get("/api/v1/traces", params=params)
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", "/api/v1/traces", params=params)
         return cast(TraceListResponse, resp.json())
 
     def get_trace(self, trace_id: str | UUID) -> TraceDetailResponse:
         """Get a single trace with its full span tree."""
-        resp = self._http.get(f"/api/v1/traces/{trace_id}")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", f"/api/v1/traces/{_q(trace_id)}")
         return cast(TraceDetailResponse, resp.json())
 
     # ── Agents ──────────────────────────────────────────────────
@@ -1046,10 +1050,9 @@ class DecimalAIClient:
         offset: int = 0,
     ) -> AgentListResponse:
         """List all agents in the workspace."""
-        resp = self._http.get(
-            "/api/v1/agents", params={"limit": limit, "offset": offset}
+        resp = self._request_with_retry(
+            "GET", "/api/v1/agents", params={"limit": limit, "offset": offset}
         )
-        _raise_for_status(resp)
         return cast(AgentListResponse, resp.json())
 
     def create_agent(
@@ -1256,16 +1259,14 @@ class DecimalAIClient:
         params: Dict[str, Any] = {"limit": limit, "offset": offset}
         if agent_name:
             params["agent_name"] = agent_name
-        resp = self._http.get("/api/v1/manifests", params=params)
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", "/api/v1/manifests", params=params)
         return cast(ManifestListResponse, resp.json())
 
     def get_manifest(
         self, manifest_id: str,
     ) -> Dict[str, Any]:
         """Get a single manifest with full component details."""
-        resp = self._http.get(f"/api/v1/manifests/{manifest_id}")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", f"/api/v1/manifests/{_q(manifest_id)}")
         return resp.json()
 
     def diff_manifest(
@@ -1281,8 +1282,7 @@ class DecimalAIClient:
             ``"verdict": "self_comparison"`` on a self-diff. Read
             ``result["diff"]["changed_surfaces"]``, not ``result[...]`` directly.
         """
-        resp = self._http.get(f"/api/v1/manifests/{manifest_id}/diff")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", f"/api/v1/manifests/{_q(manifest_id)}/diff")
         return cast(ManifestDiffResponse, resp.json())
 
     # ── Regression Check ─────────────────────────────────────────
@@ -1338,8 +1338,7 @@ class DecimalAIClient:
 
     def get_regression_check(self, regression_check_id: str) -> RegressionCheckResponse:
         """Fetch a previously-run regression check by ID."""
-        resp = self._http.get(f"/api/v1/regression-check/{regression_check_id}")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", f"/api/v1/regression-check/{_q(regression_check_id)}")
         return cast(RegressionCheckResponse, resp.json())
 
     def list_regression_checks(
@@ -1352,8 +1351,7 @@ class DecimalAIClient:
         params: Dict[str, Any] = {"limit": limit, "offset": offset}
         if agent_name:
             params["agent_name"] = agent_name
-        resp = self._http.get("/api/v1/regression-check", params=params)
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", "/api/v1/regression-check", params=params)
         return cast(RegressionCheckListResponse, resp.json())
 
     # ── Eval Scores ──────────────────────────────────────────────
@@ -1395,7 +1393,7 @@ class DecimalAIClient:
         if metadata:
             payload["metadata"] = metadata
         resp = self._request_with_retry(
-            "POST", f"/api/v1/traces/{trace_id}/eval-scores", json=payload,
+            "POST", f"/api/v1/traces/{_q(trace_id)}/eval-scores", json=payload,
         )
         logger.debug("Pushed %d eval scores to trace %s", len(scores), str(trace_id)[:8])
         return resp.json()
@@ -1472,8 +1470,7 @@ class DecimalAIClient:
         params: Dict[str, Any] = {}
         if agent_name:
             params["agent_name"] = agent_name
-        resp = self._http.get("/api/v1/evaluators", params=params)
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", "/api/v1/evaluators", params=params)
         return resp.json()
 
     def list_evaluator_templates(self) -> Dict[str, Any]:
@@ -1482,8 +1479,7 @@ class DecimalAIClient:
         Returns:
             ``{"templates": [...], "categories": {...}}``.
         """
-        resp = self._http.get("/api/v1/evaluators/templates")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", "/api/v1/evaluators/templates")
         return resp.json()
 
     def add_evaluator(
@@ -1545,8 +1541,7 @@ class DecimalAIClient:
 
     def remove_evaluator(self, evaluator_id: str) -> Dict[str, Any]:
         """Remove an evaluator by id."""
-        resp = self._http.delete(f"/api/v1/evaluators/{evaluator_id}")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("DELETE", f"/api/v1/evaluators/{_q(evaluator_id)}")
         return resp.json()
 
     def get_eval_scores(self, trace_id: str | UUID) -> Dict[str, Any]:
@@ -1555,8 +1550,7 @@ class DecimalAIClient:
         Returns:
             Dict with quality_scores, compatibility_scores, and aggregates.
         """
-        resp = self._http.get(f"/api/v1/traces/{trace_id}/eval-scores")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", f"/api/v1/traces/{_q(trace_id)}/eval-scores")
         return resp.json()
 
     def get_eval_breakdown(self, trace_id: str | UUID) -> Dict[str, Any]:
@@ -1579,8 +1573,7 @@ class DecimalAIClient:
                 for score in group["scores"]:
                     print(f"  {score['name']}: {score['score']}")
         """
-        resp = self._http.get(f"/api/v1/traces/{trace_id}/eval-breakdown")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", f"/api/v1/traces/{_q(trace_id)}/eval-breakdown")
         return resp.json()
 
     def get_decision(self, trace_id: str | UUID) -> Dict[str, Any]:
@@ -1591,7 +1584,7 @@ class DecimalAIClient:
             compat_avg, and per-score breakdowns.
         """
         resp = self._request_with_retry(
-            "POST", f"/api/v1/traces/{trace_id}/decision",
+            "POST", f"/api/v1/traces/{_q(trace_id)}/decision",
         )
         return resp.json()
 
@@ -1632,8 +1625,7 @@ class DecimalAIClient:
         params: Dict[str, Any] = {}
         if agent_name:
             params["agent_name"] = agent_name
-        resp = self._http.get("/api/v1/traces/eval/stats", params=params)
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", "/api/v1/traces/eval/stats", params=params)
         return resp.json()
 
     def annotate_trace(
@@ -1695,7 +1687,7 @@ class DecimalAIClient:
                 "correctness, error_categories, corrected_output, tags, notes, score."
             )
         resp = self._request_with_retry(
-            "POST", f"/api/v1/traces/{trace_id}/annotations", json=payload,
+            "POST", f"/api/v1/traces/{_q(trace_id)}/annotations", json=payload,
         )
         logger.debug("Annotated trace %s", str(trace_id)[:8])
         return resp.json()
@@ -1712,16 +1704,14 @@ class DecimalAIClient:
         params: Dict[str, Any] = {"limit": limit, "offset": offset}
         if agent_name:
             params["agent_name"] = agent_name
-        resp = self._http.get("/api/v1/datasets", params=params)
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", "/api/v1/datasets", params=params)
         return resp.json()
 
     def get_dataset(
         self, dataset_id: str,
     ) -> Dict[str, Any]:
         """Get a dataset with its version history."""
-        resp = self._http.get(f"/api/v1/datasets/{dataset_id}")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", f"/api/v1/datasets/{_q(dataset_id)}")
         return resp.json()
 
     def resolve_version_id(
@@ -1813,7 +1803,7 @@ class DecimalAIClient:
         if filters:
             payload["filters"] = filters
         resp = self._request_with_retry(
-            "POST", f"/api/v1/datasets/{dataset_id}/build", json=payload,
+            "POST", f"/api/v1/datasets/{_q(dataset_id)}/build", json=payload,
         )
         logger.debug("Built dataset %s", dataset_id[:8])
         return resp.json()
@@ -1839,11 +1829,11 @@ class DecimalAIClient:
             For other formats: parsed JSON response.
         """
         resolved = self.resolve_version_id(dataset_id, version_id)
-        resp = self._http.get(
-            f"/api/v1/datasets/{dataset_id}/versions/{resolved}/export",
+        resp = self._request_with_retry(
+            "GET",
+            f"/api/v1/datasets/{_q(dataset_id)}/versions/{_q(resolved)}/export",
             params={"format": format},
         )
-        _raise_for_status(resp)
 
         content_type = resp.headers.get("content-type", "")
         if "octet-stream" in content_type:
@@ -1949,8 +1939,7 @@ class DecimalAIClient:
         Returns:
             Batch details including status, progress, and task list.
         """
-        resp = self._http.get(f"/api/v1/replay/batches/{batch_id}")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", f"/api/v1/replay/batches/{_q(batch_id)}")
         return resp.json()
 
     def list_replay_batches(self, limit: int = 20, offset: int = 0) -> Dict[str, Any]:
@@ -1959,8 +1948,7 @@ class DecimalAIClient:
         Returns:
             Dict with batches list and total count.
         """
-        resp = self._http.get("/api/v1/replay/batches", params={"limit": limit, "offset": offset})
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", "/api/v1/replay/batches", params={"limit": limit, "offset": offset})
         return resp.json()
 
     def submit_replay_result(
@@ -1992,7 +1980,7 @@ class DecimalAIClient:
             payload["eval_verdict"] = eval_verdict
 
         resp = self._request_with_retry(
-            "POST", f"/api/v1/replay/tasks/{task_id}/submit", json=payload,
+            "POST", f"/api/v1/replay/tasks/{_q(task_id)}/submit", json=payload,
         )
         logger.debug("Submitted replay result for task %s", task_id[:8])
         return resp.json()
@@ -2028,8 +2016,7 @@ class DecimalAIClient:
         if verdict:
             params["verdict"] = verdict
 
-        resp = self._http.get("/api/v1/replay/export", params=params)
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", "/api/v1/replay/export", params=params)
         return resp.json()
 
     def get_replay_task(self, task_id: str) -> Dict[str, Any]:
@@ -2041,8 +2028,7 @@ class DecimalAIClient:
         Returns:
             Task details including task_input and replayability.
         """
-        resp = self._http.get(f"/api/v1/replay/tasks/{task_id}")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", f"/api/v1/replay/tasks/{_q(task_id)}")
         return resp.json()
 
     def link_replay(
@@ -2102,8 +2088,7 @@ class DecimalAIClient:
         if verdict:
             params["verdict"] = verdict
 
-        resp = self._http.get("/api/v1/replay/export/sessions", params=params)
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", "/api/v1/replay/export/sessions", params=params)
         return resp.json()
 
 
@@ -2140,11 +2125,9 @@ class DecimalAIClient:
         params: Dict[str, Any] = {}
         if recompute:
             params["recompute"] = True
-        quoted = urllib.parse.quote(str(agent_name), safe="")
-        resp = self._http.get(
-            f"/api/v1/agents/{quoted}/compat-summary", params=params
+        resp = self._request_with_retry(
+            "GET", f"/api/v1/agents/{_q(agent_name)}/compat-summary", params=params
         )
-        _raise_for_status(resp)
         return resp.json()
 
     def impact_report(
@@ -2186,11 +2169,9 @@ class DecimalAIClient:
             params["manifest_id"] = manifest_id
         if baseline_manifest_id:
             params["baseline_manifest_id"] = baseline_manifest_id
-        quoted = urllib.parse.quote(str(agent_name), safe="")
-        resp = self._http.get(
-            f"/api/v1/agents/{quoted}/impact-report", params=params
+        resp = self._request_with_retry(
+            "GET", f"/api/v1/agents/{_q(agent_name)}/impact-report", params=params
         )
-        _raise_for_status(resp)
         return resp.json()
 
     # ── Repair ────────────────────────────────────────────────────
@@ -2213,8 +2194,9 @@ class DecimalAIClient:
             "new_manifest_id": new_manifest_id,
             "sample_size": sample_size,
         }
-        resp = self._http.post("/api/v1/repair/preview", json=payload)
-        _raise_for_status(resp)
+        resp = self._request_with_retry(
+            "POST", "/api/v1/repair/preview", json=payload, idempotent=True
+        )
         return resp.json()
 
     def repair_apply(
@@ -2251,8 +2233,7 @@ class DecimalAIClient:
 
     def get_repair_batch(self, batch_id: str) -> Dict[str, Any]:
         """Fetch a repair batch's status + per-trace results (GET /repair/{id})."""
-        resp = self._http.get(f"/api/v1/repair/{batch_id}")
-        _raise_for_status(resp)
+        resp = self._request_with_retry("GET", f"/api/v1/repair/{_q(batch_id)}")
         return resp.json()
 
     def get_dataset_examples(
@@ -2279,11 +2260,11 @@ class DecimalAIClient:
             into a list so callers get structured rows without a 404.
         """
         resolved = self.resolve_version_id(dataset_id, version_id)
-        resp = self._http.get(
-            f"/api/v1/datasets/{dataset_id}/versions/{resolved}/export",
+        resp = self._request_with_retry(
+            "GET",
+            f"/api/v1/datasets/{_q(dataset_id)}/versions/{_q(resolved)}/export",
             params={"format": "jsonl"},
         )
-        _raise_for_status(resp)
         examples = [
             json.loads(line) for line in resp.text.splitlines() if line.strip()
         ]

@@ -155,10 +155,63 @@ def test_client_quotes_agent_name_in_compat_and_impact():
     mock_resp = MagicMock(status_code=200)
     mock_resp.json.return_value = {"status": "ok"}
     client._http = MagicMock()
-    client._http.get.return_value = mock_resp
+    client._http.request.return_value = mock_resp
 
     client.compat_check("my agent/v2")
-    assert client._http.get.call_args_list[0].args[0] == "/api/v1/agents/my%20agent%2Fv2/compat-summary"
+    assert client._http.request.call_args_list[0].args == (
+        "GET",
+        "/api/v1/agents/my%20agent%2Fv2/compat-summary",
+    )
 
     client.impact_report("my agent/v2")
-    assert client._http.get.call_args_list[1].args[0] == "/api/v1/agents/my%20agent%2Fv2/impact-report"
+    assert client._http.request.call_args_list[1].args == (
+        "GET",
+        "/api/v1/agents/my%20agent%2Fv2/impact-report",
+    )
+
+
+def test_client_quotes_dynamic_ids_and_retries_reads(monkeypatch):
+    import decimalai._client as client_mod
+
+    monkeypatch.setattr(client_mod, "_backoff_delay", lambda _attempt, _ra=None: 0.0)
+    client = client_mod.DecimalAIClient(api_key="dai_sk_test", base_url="https://api.decimal.ai")
+    ok = MagicMock(status_code=200, headers={}, text="")
+    ok.json.return_value = {"ok": True}
+    transient = MagicMock(status_code=503, headers={})
+    client._http = MagicMock()
+    client._http.request.side_effect = [transient, ok]
+
+    assert client.get_trace("a/b%20c") == {"ok": True}
+    assert client._http.request.call_count == 2
+    assert client._http.request.call_args_list[0].args == ("GET", "/api/v1/traces/a%2Fb%2520c")
+
+    client._http.request.reset_mock(side_effect=True)
+    client._http.request.return_value = ok
+    client.get_manifest("m/1")
+    client.diff_manifest("m/1")
+    client.get_regression_check("rc/1")
+    client.remove_evaluator("ev/1")
+    client.get_dataset("ds/1")
+    monkeypatch.setattr(client, "resolve_version_id", lambda _d, _v: "v/1")
+    client.export_dataset("ds/1", version_id="v/1")
+    client.get_replay_batch("rb/1")
+    client.get_replay_task("rt/1")
+    client.get_repair_batch("rp/1")
+    seen = [c.args for c in client._http.request.call_args_list]
+    assert seen == [
+        ("GET", "/api/v1/manifests/m%2F1"),
+        ("GET", "/api/v1/manifests/m%2F1/diff"),
+        ("GET", "/api/v1/regression-check/rc%2F1"),
+        ("DELETE", "/api/v1/evaluators/ev%2F1"),
+        ("GET", "/api/v1/datasets/ds%2F1"),
+        ("GET", "/api/v1/datasets/ds%2F1/versions/v%2F1/export"),
+        ("GET", "/api/v1/replay/batches/rb%2F1"),
+        ("GET", "/api/v1/replay/tasks/rt%2F1"),
+        ("GET", "/api/v1/repair/rp%2F1"),
+    ]
+
+    # Read-only repair_preview also retries transient 503 with idempotent=True.
+    client._http.request.reset_mock(side_effect=True)
+    client._http.request.side_effect = [MagicMock(status_code=500, headers={}), ok]
+    assert client.repair_preview("m1", "m2") == {"ok": True}
+    assert client._http.request.call_count == 2
