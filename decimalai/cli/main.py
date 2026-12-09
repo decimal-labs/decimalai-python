@@ -2,6 +2,7 @@
 
 import logging
 import os
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Optional, Tuple
@@ -2152,6 +2153,133 @@ def skills_review(skill_name, api_key, base_url):
         sys.exit(1)
 
 
+# ── skills benchmark: waiting for a hosted run ─────────────────────────────
+#
+# The run endpoint answers only when the whole run has finished: about 80 s for ten cases,
+# longer with more cases or --runs. Until 2026-12-09 the command waited the client's usual
+# 30 s, then printed "✗ Benchmark failed: The read operation timed out" for runs that went on
+# to finish on DecimalAI and count against the month's runs, so an author who believed it ran
+# the benchmark again and paid twice, and a CI job failed. Waiting longer can't cover every
+# run: the edge in front of api.decimal.ai ends any request after 100 s (HTTP 524). So the
+# command waits up to _BENCHMARK_REQUEST_WAIT_S for the answer and, when the connection ends
+# first, follows the run on the results endpoint until it finishes.
+_BENCHMARK_REQUEST_WAIT_S = 120.0
+# Answers that mean the connection ended before the run did, not that the run failed: a bad
+# gateway or gateway timeout in front of the backend (502, 504), and Cloudflare's empty reply
+# (520) and no reply within 100 s (524). Not 503 or 522: those requests never reached the
+# backend, so no run started.
+_BENCHMARK_CUT_OFF_STATUSES = frozenset({502, 504, 520, 524})
+_BENCHMARK_POLL_EVERY_S = 10.0
+# After the connection ends: how long the run may take to show up, and then to finish.
+_BENCHMARK_FIND_RUN_S = 90.0
+_BENCHMARK_FINISH_RUN_S = 20 * 60.0
+
+
+def _benchmark_runs(client, name: str) -> Optional[list]:
+    """The skill's newest runs, newest first, or None when they can't be read. A skill the
+    server doesn't know (404) has none."""
+    try:
+        resp = client._http.get(f"/api/v1/skills/{name}/benchmark/results", params={"limit": 10})
+        status = getattr(resp, "status_code", None)
+        if status == 404:
+            return []
+        if status != 200:
+            return None
+        runs = (resp.json() or {}).get("runs")
+    except Exception:
+        return None
+    return [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else None
+
+
+def _benchmark_run_ids(client, name: str) -> Optional[set]:
+    """The ids of the skill's newest runs, or None when they can't be read."""
+    runs = _benchmark_runs(client, name)
+    return None if runs is None else {r["id"] for r in runs if r.get("id")}
+
+
+def _benchmark_run(client, name: str, run_id: str) -> Optional[dict]:
+    """One run in full, or None when it can't be read just now."""
+    try:
+        resp = client._http.get(f"/api/v1/skills/{name}/benchmark/results/{run_id}")
+        if getattr(resp, "status_code", None) != 200:
+            return None
+        run = (resp.json() or {}).get("run")
+    except Exception:
+        return None
+    return run if isinstance(run, dict) else None
+
+
+def _follow_benchmark_run(client, name: str, before: set, *, started_at: float,
+                          sleep=None, clock=None) -> Tuple[str, Optional[dict]]:
+    """Follow the run a benchmark request started, after the request's connection ended.
+
+    The run is the newest one started from the CLI that wasn't there before the request.
+    Returns ("done", run) once it has finished, ("missing", None) when no such run shows up
+    within _BENCHMARK_FIND_RUN_S, and ("running", None) when it hasn't finished within
+    _BENCHMARK_FINISH_RUN_S. `started_at` is when the request was sent, on `clock`, for the
+    minutes the progress line counts.
+    """
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    start = clock()
+    next_note = start + 60.0
+    run_id = None
+    while True:
+        now = clock()
+        if run_id is None:
+            fresh = [r for r in (_benchmark_runs(client, name) or [])
+                     if r.get("id") and r["id"] not in before and r.get("triggered_by") == "cli"]
+            if fresh:
+                run_id = fresh[0]["id"]
+            elif now - start >= _BENCHMARK_FIND_RUN_S:
+                return "missing", None
+        if run_id is not None:
+            run = _benchmark_run(client, name, run_id)
+            if run and run.get("completed_at"):
+                return "done", run
+            if now - start >= _BENCHMARK_FINISH_RUN_S:
+                return "running", None
+        if now >= next_note:
+            click.echo(f"    … still running ({int((now - started_at) // 60)} min so far)")
+            next_note += 60.0
+        sleep(_BENCHMARK_POLL_EVERY_S)
+
+
+def _wait_for_benchmark_run(client, name: str, before: Optional[set], base_url: str,
+                            why: str, started_at: float) -> dict:
+    """After a benchmark request's connection ended before the run did: say so, follow the
+    run to its result and return it. When it can't be followed, or doesn't finish, say where
+    to look and exit 1, without suggesting another run: each one counts against the plan."""
+    page = f"{_dashboard_url(base_url)}/skills/{name}?tab=benchmark"
+    again = ("Check there before you run it again: each run counts against your plan's "
+             "monthly runs.")
+    if before is None:
+        click.echo(
+            f"  ✗ The connection closed before the run finished ({why}), and the skill's runs "
+            f"couldn't be read to follow it. It may still be running: {page}",
+            err=True,
+        )
+        click.echo(f"    {again}", err=True)
+        raise SystemExit(1)
+    click.echo(
+        f"  The connection closed before the run finished ({why}). The run keeps going on "
+        "DecimalAI. Waiting for its result…"
+    )
+    state, run = _follow_benchmark_run(client, name, before, started_at=started_at)
+    if state == "done" and run is not None:
+        return run
+    if state == "missing":
+        click.echo(f"  ✗ Couldn't find the run on DecimalAI. It may have started anyway: {page}", err=True)
+    else:
+        click.echo(
+            f"  ✗ The run hasn't finished after {int(_BENCHMARK_FINISH_RUN_S // 60)} minutes. "
+            f"It may still be going: {page}",
+            err=True,
+        )
+    click.echo(f"    {again}", err=True)
+    raise SystemExit(1)
+
+
 @skills.command("benchmark")
 @click.argument("skill_dir", type=click.Path(exists=True, file_okay=False))
 @click.option(
@@ -2204,6 +2332,9 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
     present next to it, the suite is uploaded first via the sync endpoint
     so the platform has the latest test cases. Then the benchmark runs
     each case twice (with skill / without skill) and prints the deltas.
+    A run takes about a minute and a half for ten cases. If the connection
+    closes before it finishes, the command follows the run on DecimalAI and
+    prints its result when it is done.
 
     ``--runs N`` re-runs the whole suite N times and averages the per-case
     results. More runs don't change what the headline measures; they only
@@ -2316,7 +2447,14 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
 
         # 2. Trigger the benchmark. --runs is a run-level query param on the
         #    hosted endpoint (it does not depend on the synced eval.yaml).
+        import httpx
+
+        # The runs already there, so a run this request starts can be told apart from them
+        # if the connection ends before the run does (`_follow_benchmark_run`).
+        runs_before = _benchmark_run_ids(client, name)
         click.echo(f"  Running benchmark for {name}{f' on {model}' if model else ''}…")
+        cut_off = None
+        sent_at = time.monotonic()
         try:
             run_resp = client._http.post(
                 f"/api/v1/skills/{name}/benchmark/run",
@@ -2325,7 +2463,12 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
                     **({"model": model} if model else {}),
                     **({"runs": runs} if runs is not None else {}),
                 },
+                # The endpoint answers when the whole run has finished, about 80 s for ten
+                # cases: longer than the client's usual 30 s.
+                timeout=httpx.Timeout(_BENCHMARK_REQUEST_WAIT_S, connect=10.0),
             )
+            if run_resp.status_code in _BENCHMARK_CUT_OFF_STATUSES:
+                cut_off = f"HTTP {run_resp.status_code}"
             if run_resp.status_code == 429:
                 detail = {}
                 try:
@@ -2346,13 +2489,19 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
                     err=True,
                 )
                 raise SystemExit(1)
-            run_resp.raise_for_status()
-            run = run_resp.json()
+            if cut_off is None:
+                run_resp.raise_for_status()
+                run = run_resp.json()
         except SystemExit:
             raise
+        except (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError) as e:
+            # The request reached DecimalAI and the run may well be going: not a failure yet.
+            cut_off = str(e) or type(e).__name__
         except Exception as e:
             click.echo(f"  ✗ Benchmark failed: {e}", err=True)
             raise SystemExit(1)
+        if cut_off is not None:
+            run = _wait_for_benchmark_run(client, name, runs_before, base_url, cut_off, sent_at)
 
         # 3. Print results table.
         m = run.get("aggregate_metrics") or {}

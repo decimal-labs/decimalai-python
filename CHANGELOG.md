@@ -6,6 +6,20 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `decimalai skills benchmark` no longer says a run failed when it is still going. The hosted
+  run answers only when it has finished, about 80 s for ten cases, and the command gave up after
+  30 s with "✗ Benchmark failed: The read operation timed out". The run carried on, finished and
+  counted against the month's runs, so anyone who believed the message paid for a second run,
+  and a CI job running the command failed.
+  - The command now waits up to two minutes for the answer.
+  - If the connection closes first (a timeout, or the `524` that ends any request to
+    api.decimal.ai after 100 s), it follows the run on DecimalAI and prints its result when the
+    run finishes, as it would have.
+  - If the run can't be found or hasn't finished after 20 minutes, it says where to look and
+    exits 1, without suggesting another run.
+
 ## [0.29.7] — 2026-12-09
 
 ### Fixed
