@@ -4,7 +4,7 @@ Uses httpx mocking to test client behavior without a real server.
 """
 
 import json
-from unittest.mock import patch, MagicMock
+from unittest.mock import ANY, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -144,11 +144,12 @@ class TestImpactReport:
     def test_impact_report_default_transition(self):
         client = self._make_client()
         fake = MagicMock()
+        fake.status_code = 200
         fake.json.return_value = {"status": "ok", "affected_trace_count": 6}
-        with patch.object(client._http, "get", return_value=fake) as mock_get:
+        with patch.object(client._http, "request", return_value=fake) as mock_req:
             result = client.impact_report("my-agent")
-        mock_get.assert_called_once_with(
-            "/api/v1/agents/my-agent/impact-report", params={}
+        mock_req.assert_called_once_with(
+            "GET", "/api/v1/agents/my-agent/impact-report", params={}, timeout=ANY
         )
         assert result["affected_trace_count"] == 6
         client.close()
@@ -156,16 +157,19 @@ class TestImpactReport:
     def test_impact_report_pinned_manifests(self):
         client = self._make_client()
         fake = MagicMock()
+        fake.status_code = 200
         fake.json.return_value = {"status": "ok"}
-        with patch.object(client._http, "get", return_value=fake) as mock_get:
+        with patch.object(client._http, "request", return_value=fake) as mock_req:
             client.impact_report(
                 "my-agent",
                 manifest_id="m2",
                 baseline_manifest_id="m1",
             )
-        mock_get.assert_called_once_with(
+        mock_req.assert_called_once_with(
+            "GET",
             "/api/v1/agents/my-agent/impact-report",
             params={"manifest_id": "m2", "baseline_manifest_id": "m1"},
+            timeout=ANY,
         )
         client.close()
 
@@ -181,10 +185,12 @@ class TestRepair:
     def test_repair_preview_posts_correct_payload(self):
         client = self._make_client()
         fake = MagicMock()
+        fake.status_code = 200
         fake.json.return_value = {"rules": [], "previews": [], "total_eligible": 3}
-        with patch.object(client._http, "post", return_value=fake) as mock_post:
+        with patch.object(client._http, "request", return_value=fake) as mock_req:
             result = client.repair_preview("m1", "m2", sample_size=7)
-        mock_post.assert_called_once_with(
+        mock_req.assert_called_once_with(
+            "POST",
             "/api/v1/repair/preview",
             json={"old_manifest_id": "m1", "new_manifest_id": "m2", "sample_size": 7},
         )
@@ -222,8 +228,9 @@ class TestRepair:
     def test_get_repair_batch(self):
         client = self._make_client()
         fake = MagicMock()
+        fake.status_code = 200
         fake.json.return_value = {"id": "b1", "status": "completed"}
-        with patch.object(client._http, "get", return_value=fake) as mock_get:
+        with patch.object(client._http, "request", return_value=fake) as mock_req:
             client.get_repair_batch("b1")
-        mock_get.assert_called_once_with("/api/v1/repair/b1")
+        mock_req.assert_called_once_with("GET", "/api/v1/repair/b1", timeout=ANY)
         client.close()
