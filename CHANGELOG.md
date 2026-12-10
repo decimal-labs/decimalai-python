@@ -6,13 +6,16 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+## [0.29.8] — 2026-12-10
+
 ### Fixed
 
 - `decimalai skills push` says plainly when a skill changed nothing. When every case in the
   pushed result passed both with and without the skill, a line under "verdict: pass" reads
   "No gain — every case also passed without the skill, so the model already does this", with
   the extra tokens the skill cost. The verdict only means every case passed with the skill, so a
-  skill the model doesn't need looked like a success. The local runner prints the same line.
+  skill the model doesn't need looked like a success. The local runner (`skillevaluation`)
+  prints the same line from its next release.
 
 - `decimalai skills benchmark` no longer says a run failed when it is still going. The hosted
   run answers only when it has finished, about 80 s for ten cases, and the command gave up after
@@ -25,6 +28,10 @@ and patch releases are fixes.
     run finishes, as it would have.
   - If the run can't be found or hasn't finished after 20 minutes, it says where to look and
     exits 1, without suggesting another run.
+
+- The report link that `skills benchmark` and `skills push` print opens the skill's page at the
+  address DecimalAI gives for it, instead of one built from the skill's name, which isn't always
+  its address. `skills search` now says a skill's page is at `<slug>`, not `<name>`.
 
 ## [0.29.7] — 2026-12-09
 
