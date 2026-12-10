@@ -2556,13 +2556,16 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
                 f"= {sign}{dp:.0f}%"
             )
 
-        # 4. List failed cases for actionable output.
+        # 4. List failed cases for actionable output, each by the name its author gave it in
+        #    eval.yaml (each result carries it as `case_name`). An ID alone told no one which
+        #    case failed, so it is only the fallback for a result with no name.
         fails = [r for r in run.get("results", []) if r.get("outcome") in ("flip_to_fail", "fail_kept", "error")]
         if fails:
             click.echo("")
             click.echo(f"  Failing cases ({len(fails)}):")
             for r in fails[:10]:
-                click.echo(f"    ✗ {r.get('test_case_id', '?')[:12]}  outcome={r['outcome']}")
+                case = skills_pm._plain(r.get("case_name")) or str(r.get("test_case_id") or "?")[:12]
+                click.echo(f"    ✗ {case}  outcome={r['outcome']}")
 
         click.echo("")
         report_ref = run.get("url_slug") or name

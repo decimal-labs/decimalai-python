@@ -6,6 +6,13 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `decimalai skills benchmark` lists each failing case by the name its author gave it in
+  eval.yaml, as in `✗ csv_export  outcome=fail_kept`. It printed the first 12 characters of the
+  case's ID instead (`✗ a35ffc80-9d3`), so a reader couldn't tell which case failed without
+  opening the report. A case with no name still shows its ID.
+
 ## [0.29.8] — 2026-12-10
 
 ### Fixed
