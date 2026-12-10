@@ -2574,6 +2574,29 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
         client.close()
 
 
+def _no_gain_lines(doc) -> list:
+    """The local runner's "No gain" line, for a pushed result in which every case passed both ways.
+
+    "verdict: pass" only means every case passed WITH the skill. At 100% with and 100% without,
+    the skill changed nothing, and the push said nothing about it (2026-12-10: a Semantic
+    Versioning skill, 100% both ways, +92% tokens). Read from the local document, whose pass
+    rates are means over every run.
+    """
+    if not isinstance(doc, dict) or doc.get("error_dominated"):
+        return []
+    rates = doc.get("pass_rate") or {}
+    with_rate, without_rate = rates.get("with_skill"), rates.get("without_skill")
+    if not isinstance(with_rate, (int, float)) or not isinstance(without_rate, (int, float)):
+        return []
+    if with_rate < 1.0 or without_rate < 1.0:
+        return []
+    lines = ["  ⚠ No gain — every case also passed without the skill, so the model already does this."]
+    tokens_pct = (doc.get("tokens") or {}).get("delta_pct")
+    if isinstance(tokens_pct, (int, float)) and tokens_pct > 0:
+        lines.append(f"    Loading the skill only adds tokens ({tokens_pct:+.1f}%).")
+    return lines
+
+
 @skills.command("push")
 @click.argument("results_file", type=click.Path(exists=True, dir_okay=False))
 @click.option(
@@ -2643,6 +2666,8 @@ def skills_push(results_file, skill_name, api_key, base_url):
             f"  ✓ pushed {data.get('imported_cases', 0)}/{data.get('total_cases', 0)} case(s) "
             f"· verdict: {data.get('overall_verdict')} · UNVERIFIED"
         )
+        for line in _no_gain_lines(payload):
+            click.echo(line)
         skipped = data.get("skipped_cases") or []
         if skipped:
             click.echo(

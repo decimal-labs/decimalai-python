@@ -128,6 +128,51 @@ class TestSkillsPush:
         assert "new_case_a" in result.output
         assert "skills sync" in result.output
 
+    # "verdict: pass" only means every case passed WITH the skill. When every case passed
+    # without it too, the skill changed nothing, and the push used to say nothing about that.
+    def _push(self, doc):
+        client = MagicMock()
+        client._http.post.return_value = _mock_response({
+            "run_id": "r1", "overall_verdict": doc.get("verdict"), "verified": False,
+            "total_cases": 11, "imported_cases": 11, "skipped_cases": [],
+        })
+        runner = CliRunner()
+        with runner.isolated_filesystem():
+            _write(doc)
+            with patch("decimalai.cli.main._make_client", return_value=client):
+                result = runner.invoke(cli, [
+                    "skills", "push", "results.json",
+                    "--api-key", "k", "--base-url", "http://localhost:8000",
+                ])
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    def _no_gain_doc(self, **changes):
+        doc = _results_doc("semver-bump")
+        doc.update(verdict="pass", runs=3,
+                   pass_rate={"with_skill": 1.0, "without_skill": 1.0, "delta_pts": 0.0},
+                   tokens={"with_skill_avg": 1046.9, "without_skill_avg": 545.3, "delta_pct": 92.0})
+        doc.update(changes)
+        return doc
+
+    def test_says_no_gain_when_every_case_passed_both_ways(self):
+        out = self._push(self._no_gain_doc())
+        assert "verdict: pass" in out
+        assert "No gain — every case also passed without the skill, so the model already does this." in out
+        assert "Loading the skill only adds tokens (+92.0%)." in out
+        assert out.index("verdict: pass") < out.index("No gain")
+
+    def test_no_gain_names_no_token_cost_when_the_skill_adds_none(self):
+        out = self._push(self._no_gain_doc(tokens=None))
+        assert "No gain" in out
+        assert "only adds tokens" not in out
+
+    def test_no_no_gain_line_when_the_skill_helped_or_the_run_errored(self):
+        assert "No gain" not in self._push(_results_doc())  # 80% with, 40% without
+        assert "No gain" not in self._push(self._no_gain_doc(error_dominated=True, verdict="error"))
+        assert "No gain" not in self._push(self._no_gain_doc(
+            pass_rate={"with_skill": None, "without_skill": None, "delta_pts": None}))
+
     def test_404_points_at_sync_first(self):
         """Pushing before syncing (the natural first-touch mistake) must
         explain the missing step, not dump a traceback."""
