@@ -715,7 +715,7 @@ def skills_search(query, limit, as_json, base_url):
         click.echo("")
     if data.get("has_next"):
         click.echo(f"  There are more: add --limit {min(limit * 2, 100)}, or use more words.")
-    click.echo(f"  See a skill's test results: {registry_url}/<name>")
+    click.echo(f"  See a skill's test results: {registry_url}/<slug>")
 
 
 # ── install ─────────────────────────────────────────────────────────────────

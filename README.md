@@ -454,6 +454,10 @@ decimalai skills update             # move `latest` entries to the newest versio
 decimalai skills status             # installed folders against the lock, and ./skills against the platform
 decimalai skills verify             # what a native skill loader would reject
 decimalai skills remove playwright-cli
+decimalai skills scan ./skills      # local deterministic Tier-1 safety scan (free, offline)
+decimalai skills review my-skill    # server-side LLM Tier-2 intent + Tier-3 content safety review
+decimalai skills benchmark ./my-skill   # hosted verified A/B benchmark suite (metered)
+decimalai skills push results.json  # upload local `skillevaluation run` output (unverified)
 ```
 
 Commit `.decimal/skills.toml` and `.decimal/skills.lock`. A folder you edited by hand is never replaced without `--force`, which backs it up first. Without an API key, `add`, `install` and `update` work anonymously for public skills. Each of these commands exits with a code listed in `decimalai skills --help`, and the same engine is `from decimalai import skillpkg` in Python; `router.status()` and `router.update_skills()` run `skills status` and `skills update` for the project.
@@ -597,6 +601,8 @@ The regression demo seeds a reference agent (v1 → v2 + a trace corpus) into yo
 ```bash
 export DECIMAL_API_KEY="dai_sk_..."   # free key from app.decimal.ai/settings
 decimalai demo regression             # → impact report: what your next change would break
+decimalai demo skills                 # seed the ranked-skills demo workspace
+decimalai compat-check support-agent  # check training-data compatibility across latest manifests
 ```
 
 The impact report it produces looks like this — captured with the SDK's `decimalai regression-check` against the seeded reference agent, trimmed:

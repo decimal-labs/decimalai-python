@@ -2565,9 +2565,10 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
                 click.echo(f"    ✗ {r.get('test_case_id', '?')[:12]}  outcome={r['outcome']}")
 
         click.echo("")
+        report_ref = run.get("url_slug") or name
         click.echo(
             f"  Full report: {_dashboard_url(base_url)}"
-            f"/skills/{name}?tab=benchmark"
+            f"/skills/{report_ref}?tab=benchmark"
         )
     finally:
         client.close()
@@ -2653,9 +2654,10 @@ def skills_push(results_file, skill_name, api_key, base_url):
         click.echo("  Unverified runs never feed rankings. To get a verified result:")
         click.echo("    decimalai skills benchmark <skill-dir>   # metered")
         click.echo("  Publishing does not run one.")
+        view_ref = data.get("url_slug") or name
         click.echo(
             f"  View: {_dashboard_url(base_url)}"
-            f"/skills/{name}?tab=benchmark"
+            f"/skills/{view_ref}?tab=benchmark"
         )
     finally:
         client.close()
