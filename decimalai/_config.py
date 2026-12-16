@@ -490,6 +490,7 @@ class ExportStatus:
     last_success_at: Optional[datetime]
     last_manifest_error: Optional[str] = None
     last_manifest_error_at: Optional[datetime] = None
+    dropped: int = 0
 
 
 # Type alias for the on_export_error callback. Receives (exception,
@@ -554,13 +555,32 @@ class _SenderThread:
         return self._thread.is_alive()
 
 
+#: Default cap on queued/in-flight background export tasks. Bounds memory in
+#: long-running agent processes if the backend is slow or unreachable; excess
+#: items are dropped non-blockingly and counted in ``ExportStatus.dropped``.
+#: Overridable via ``DECIMAL_MAX_EXPORT_QUEUE_SIZE`` or ``BackgroundSender(max_queue_size=...)``.
+DEFAULT_MAX_QUEUE_SIZE = 1000
+
+
+def _default_max_queue_size() -> int:
+    raw = os.environ.get("DECIMAL_MAX_EXPORT_QUEUE_SIZE", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_MAX_QUEUE_SIZE
+
+
 class BackgroundSender:
     """Non-blocking trace sender using a single daemon thread.
 
     Traces are submitted to a worker thread so the calling thread (the
     user's agent) is never blocked on HTTP I/O.
 
-    Tracks send-side observability (sent/failed/streaks/timestamps) so
+    Tracks send-side observability (sent/failed/dropped/streaks/timestamps) so
     callers can introspect via ``decimalai.export_status()`` or react
     via ``decimalai.on_export_error(cb)`` without polling logs. Pre-2026
     the only signal was a per-failure WARNING log + a single
@@ -568,7 +588,12 @@ class BackgroundSender:
     monitor in production.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_queue_size: Optional[int] = None) -> None:
+        self._max_queue_size: int = (
+            max(1, int(max_queue_size))
+            if max_queue_size is not None
+            else _default_max_queue_size()
+        )
         self._executor: Optional[_SenderThread] = None
         self._pending: list[Any] = []  # Futures for flush()
         # submit() runs on arbitrary caller
@@ -587,6 +612,8 @@ class BackgroundSender:
         self._executor_lock = threading.Lock()
         self._sent_count: int = 0
         self._failed_count: int = 0
+        self._dropped_count: int = 0
+        self._drop_warned: bool = False
         self._consecutive_failures: int = 0
         self._last_send_error: Optional[BaseException] = None
         self._last_send_error_at: Optional[datetime] = None
@@ -670,6 +697,7 @@ class BackgroundSender:
                     else None
                 ),
                 last_manifest_error_at=self._last_manifest_error_at,
+                dropped=self._dropped_count,
             )
 
     def record_manifest_error(self, exc: BaseException) -> None:
@@ -693,6 +721,7 @@ class BackgroundSender:
             self._last_success_at = datetime.now(timezone.utc)
             self._consecutive_failures = 0
             self._escalation_fired = False
+            self._drop_warned = False
 
     def _record_failure(self, exc: BaseException, trace_id: Optional[str] = None) -> None:
         with self._state_lock:
@@ -741,40 +770,60 @@ class BackgroundSender:
 
     # ---- submit / flush / shutdown ----
 
-    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> None:
+    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> bool:
         """Submit work to the background thread.
 
         Wraps the user-supplied callable so success/failure both update
         the observability counters even when the caller never calls
         flush() — e.g., long-running daemons that just submit traces
         and rely on the sender thread to drain them.
+
+        Enforces ``self._max_queue_size`` on in-flight work so an unreachable
+        or stalled backend can never grow memory without bound. Returns True
+        when queued and False when dropped due to queue saturation.
         """
-        executor = self._ensure_executor()
-
-        def _runner() -> Any:
-            try:
-                result = fn(*args, **kwargs)
-                self._record_success()
-                return result
-            except Exception as exc:
-                # Try to dig out a trace_id for the callback. The
-                # caller's args may be a Trace object or dict; best-effort.
-                tid = _extract_trace_id(args)
-                self._record_failure(exc, tid)
-                raise
-
-        future = executor.submit(_runner)
-        # Tag so flush() knows _runner has already recorded the outcome
-        # (success counter or failure callback). Futures injected by tests
-        # bypass _runner and need flush() to record on their behalf.
-        try:
-            setattr(future, "_dai_recorded_in_runner", True)
-        except (AttributeError, TypeError):
-            pass
         with self._pending_lock:
-            self._pending.append(future)
-            # Prune completed futures to avoid unbounded growth.
             self._pending = [f for f in self._pending if not f.done()]
+            if len(self._pending) >= self._max_queue_size:
+                with self._state_lock:
+                    self._dropped_count += 1
+                    dropped_total = self._dropped_count
+                    should_warn = (not self._drop_warned) or (dropped_total % 100 == 0)
+                    self._drop_warned = True
+                if should_warn:
+                    logger.warning(
+                        "decimalai: Export queue full (%d pending, cap=%d) — dropping export item "
+                        "(total dropped=%d). Backend may be slow or unreachable.",
+                        len(self._pending),
+                        self._max_queue_size,
+                        dropped_total,
+                    )
+                return False
+
+            executor = self._ensure_executor()
+
+            def _runner() -> Any:
+                try:
+                    result = fn(*args, **kwargs)
+                    self._record_success()
+                    return result
+                except Exception as exc:
+                    # Try to dig out a trace_id for the callback. The
+                    # caller's args may be a Trace object or dict; best-effort.
+                    tid = _extract_trace_id(args)
+                    self._record_failure(exc, tid)
+                    raise
+
+            future = executor.submit(_runner)
+            # Tag so flush() knows _runner has already recorded the outcome
+            # (success counter or failure callback). Futures injected by tests
+            # bypass _runner and need flush() to record on their behalf.
+            try:
+                setattr(future, "_dai_recorded_in_runner", True)
+            except (AttributeError, TypeError):
+                pass
+            self._pending.append(future)
+            return True
 
     def flush(self, timeout: float = 5.0, *, give_up_on_stall: bool = False) -> int:
         """Wait for all pending work to complete.
