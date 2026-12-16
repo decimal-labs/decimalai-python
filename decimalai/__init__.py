@@ -853,6 +853,7 @@ def init(
     evidence: bool = False,
     evidence_directory: Optional[str] = None,
     skills: bool = _SKILLS_FROM_ENV,
+    send_text: Optional[bool] = None,
 ) -> None:
     """Initialize the DecimalAI SDK.
 
@@ -988,6 +989,20 @@ def init(
             or ``skill_authority="harness"``. No adapter writes skills to disk
             either way: registry skills get there through
             ``decimalai skills add``.
+        send_text: ``False`` for an app whose prompts carry private text, such
+            as documents a user uploaded. Nothing a person or a model wrote
+            leaves the process: traces keep their timings, token counts,
+            models, tool names, scores, prompt versions and skill versions,
+            and lose every message, completion, preview, tool input and
+            output and error message; a manifest keeps each prompt's hash and
+            not its text; and runs are ranked without their message, so each
+            gets the agent's whole skill list (or the skills it names with
+            ``run(skills=[...])``). What stays in the process is unchanged
+            (``on_trace`` observers, local evaluators). Calls that exist to
+            send text (``SkillRouter.smart_route(query)``, dataset uploads,
+            trace imports) still do. Unset, it falls back to the
+            ``DECIMALAI_SEND_TEXT`` env var (``0``/``false``/``no``/``off`` is
+            ``False``), then to ``True``.
 
     Re-initializing with a different key, base URL, ``inject_skill_body`` or
     ``load_skill_tool`` drops every adapter's cached ``SkillRouter``, so the
@@ -1076,6 +1091,8 @@ def init(
         _config_kwargs["inject_skill_body"] = inject_skill_body
     if load_skill_tool is not None:
         _config_kwargs["load_skill_tool"] = load_skill_tool
+    if send_text is not None:
+        _config_kwargs["send_text"] = bool(send_text)
     if agent_name:
         _config_kwargs["agent_name"] = agent_name
     config = DecimalConfig(**_config_kwargs)

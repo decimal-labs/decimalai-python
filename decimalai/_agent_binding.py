@@ -443,6 +443,13 @@ class AgentBinding:
             return ("the load_skill tool is switched off (DECIMALAI_LOAD_SKILL_TOOL=0 or "
                     "init(load_skill_tool=False)) and so is inject_skill_body, so nothing "
                     "could give the model a skill's text.")
+        if not tool and not self._keyless:
+            from ._config import _sends_text
+
+            if not _sends_text():
+                return ("the load_skill tool is switched off and send_text=False keeps the message "
+                        "from being ranked, so nothing could pick a skill's text for a run. Name "
+                        "each run's skills with run(skills=[...]), or turn load_skill back on.")
         return None
 
     def _record(self, **fields: Any) -> bool:

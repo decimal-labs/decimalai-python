@@ -216,6 +216,29 @@ def _warn_if_strict_manifest_missing(payload_has_manifest: bool) -> None:
     )
 
 
+def _outgoing_trace(payload: Any) -> Any:
+    """A trace payload as it is sent: without its text under ``init(send_text=False)``."""
+    from ._config import _sends_text
+
+    if _sends_text():
+        return payload
+    from ._text_free import trace_without_text
+
+    return trace_without_text(payload)
+
+
+def _outgoing_manifest(payload: Any) -> Any:
+    """A manifest payload as it is sent: prompts keep their hash, not their text, under
+    ``init(send_text=False)``."""
+    from ._config import _sends_text
+
+    if _sends_text():
+        return payload
+    from ._text_free import manifest_without_text
+
+    return manifest_without_text(payload)
+
+
 def _scrub_surrogates(value: Any) -> Any:
     """Make a serialized payload safe to UTF-8 encode for upload.
 
@@ -731,8 +754,8 @@ class DecimalAIClient:
         if not self._should_send_traces("ingest_trace"):
             skipped: IngestionSkipped = {"status": "skipped", "reason": "manifest_only_mode"}
             return skipped
-        payload = _with_skill_identity(
-            _scrub_surrogates(trace.model_dump(mode="json")), _skill_index())
+        payload = _outgoing_trace(_with_skill_identity(
+            _scrub_surrogates(trace.model_dump(mode="json")), _skill_index()))
         try:
             from .evidence import observe_trace
             observe_trace(self, trace)
@@ -760,7 +783,7 @@ class DecimalAIClient:
             return skipped
         index = _skill_index()
         payload = [
-            _with_skill_identity(_scrub_surrogates(t.model_dump(mode="json")), index)
+            _outgoing_trace(_with_skill_identity(_scrub_surrogates(t.model_dump(mode="json")), index))
             for t in traces
         ]
         try:
@@ -793,7 +816,7 @@ class DecimalAIClient:
         # Raw payloads come from custom pipelines / non-Python sources, exactly
         # where lone UTF-16 surrogates are most likely — scrub them or httpx's
         # JSON encoder raises UnicodeEncodeError before the request is built.
-        payload = _scrub_surrogates(payload)
+        payload = _outgoing_trace(_scrub_surrogates(payload))
         _warn_if_strict_manifest_missing(bool(payload.get("manifest_id")))
         resp = self._request_with_retry(
             "POST", "/api/v1/traces", json=payload, idempotent=True
@@ -815,7 +838,7 @@ class DecimalAIClient:
                 "skipped_count": len(payloads),
             }
             return skipped
-        payloads = [_scrub_surrogates(p) for p in payloads]
+        payloads = [_outgoing_trace(_scrub_surrogates(p)) for p in payloads]
         _warn_if_strict_manifest_missing(
             all(p.get("manifest_id") for p in payloads) if payloads else True
         )
@@ -1223,7 +1246,7 @@ class DecimalAIClient:
         Returns:
             Registration response with manifest_id and compatibility info.
         """
-        payload = _scrub_surrogates(manifest.model_dump(mode="json"))
+        payload = _outgoing_manifest(_scrub_surrogates(manifest.model_dump(mode="json")))
 
         # `_request_with_retry`, not a bare `_http.post` — the same fix as the
         # agent-prompt read above, for the same reason.

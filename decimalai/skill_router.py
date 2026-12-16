@@ -38,6 +38,18 @@ from . import _evaluation
 
 logger = logging.getLogger("decimalai.skill_router")
 
+_told_once: set = set()
+_told_once_lock = Lock()
+
+
+def _once_per_process(key: str) -> bool:
+    """True the first time ``key`` is asked for in this process: a warning said once."""
+    with _told_once_lock:
+        if key in _told_once:
+            return False
+        _told_once.add(key)
+        return True
+
 
 # Skill Rater discovery telemetry. The Router knows which names
 # it offered on each `build_prompt_fragment` call. Adapters read this
@@ -3211,6 +3223,19 @@ class SkillRouter:
         """
         effective_agent = agent_name or self.agent_name
         effective_inject = self.inject_body if inject_body is None else inject_body
+        if query:
+            from ._config import _sends_text
+
+            if not _sends_text():
+                # init(send_text=False): the message is not sent for ranking. The run gets
+                # the agent's whole list, which load_skill serves; pasted text needs a
+                # ranking, so a run that only pastes gets none (name its skills instead).
+                if effective_inject and _once_per_process("send_text_no_ranking"):
+                    logger.warning(
+                        "DecimalAI: send_text=False, so skills are not ranked on the message and "
+                        "no skill text is pasted into the prompt. Give the model the load_skill "
+                        "tool, or name each run's skills (agent_config(...).run(skills=[...])).")
+                query = None
         cache_key = (
             query or "",
             effective_agent or "",

@@ -253,6 +253,18 @@ class DecimalConfig:
         default_factory=lambda: os.environ.get("DECIMALAI_LOAD_SKILL_TOOL", "1").strip().lower()
         not in ("0", "false", "no", "off")
     )
+    # Whether text written by a person or a model may leave the process. False (set via
+    # init(send_text=False) or DECIMALAI_SEND_TEXT=0) for an app whose prompts carry
+    # private documents: traces keep their shape, timings, token counts, models, prompt
+    # versions and skill versions, and lose every message, completion, preview, tool
+    # input and output and error message (`decimalai._text_free`); manifests keep each
+    # prompt's hash and lose its text; and runs are ranked without their message (the
+    # agent's whole skill list). Explicit calls that exist to send text
+    # (`SkillRouter.smart_route(query)`, dataset uploads, trace imports) are unchanged.
+    send_text: bool = field(
+        default_factory=lambda: os.environ.get("DECIMALAI_SEND_TEXT", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    )
     # Which channel is authoritative for delivering skills to the model:
     #   "harness" — a native skill-loading runtime (Claude Code/Cursor) loads
     #               skills from disk; the adapters read the project's SKILL.md
@@ -431,6 +443,18 @@ def _is_manifest_only() -> bool:
     DECIMALAI_MODE=manifest_only env var (handled in init()).
     """
     return _config is not None and _config.manifest_only
+
+
+def _sends_text() -> bool:
+    """False when ``init(send_text=False)`` (or ``DECIMALAI_SEND_TEXT=0``) is in force.
+
+    Read at the moment something is sent, so a re-init applies to the next send. With no
+    ``init()`` the environment variable decides: a process that set it never sends text,
+    whichever path initialized the SDK.
+    """
+    if _config is not None:
+        return bool(_config.send_text)
+    return os.environ.get("DECIMALAI_SEND_TEXT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 # ── Export observability ──────────────────────────────────────
