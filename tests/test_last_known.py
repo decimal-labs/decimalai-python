@@ -5,7 +5,8 @@ A reader that runs as a fresh process for every job (a Cloud Run job, a cron) ha
 its agent in memory, so an outage at the moment it starts left it on its ``fallback=`` text
 with no skills, and a lost key stopped it outright in a connected project. With a copy the
 app keeps, it runs on what DecimalAI served last, and goes back to DecimalAI once it answers.
-A rejected key and a deleted agent still stop it: those are answers, not outages.
+A rejected key and a deleted agent are answers, not outages, so neither runs on the copy: a
+rejected key still stops it, and a deleted agent is created again and runs on its ``fallback=``.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import decimalai._agent as agent_mod
 import decimalai._agent_binding as binding
 import decimalai._config as cfg
 from decimalai import _keyless as keyless
+from decimalai._client import AgentNotFoundError
 from decimalai._config import DecimalConfig, DecimalConfigError
 from decimalai._last_known import check
 from decimalai.skill_router import LOAD_SKILL_PROMPT_HINT, SkillRouter
@@ -150,6 +152,25 @@ def test_a_rejected_key_still_stops_the_agent(world):
     world.client.get_agent_prompt.side_effect = Rejected("HTTP 401")
     with pytest.raises(Rejected):
         decimalai.agent_config("support", last_known=snapshot)
+
+
+def test_an_agent_decimalai_no_longer_has_is_created_again_and_runs_on_its_fallback(world):
+    snapshot = saved(world)
+    deleted = {"support"}
+
+    def read(name, version=None):
+        if name in deleted:
+            raise AgentNotFoundError(
+                httpx.Response(404, json={"detail": "Agent not found"},
+                               request=httpx.Request("GET", f"{BASE}/api/v1/agents/{name}/prompt")),
+                agent_name=name)
+        return {"agent_name": name, "system_prompt": None, "version_number": None, "content_hash": None}
+
+    world.client.get_agent_prompt.side_effect = read
+    world.client.create_agent.side_effect = lambda name, **fields: deleted.discard(name)
+    support = decimalai.agent_config("support", fallback="Be careful.", last_known=snapshot)
+    world.client.create_agent.assert_called_once_with("support")
+    assert (support.prompt, support.prompt_source) == ("Be careful.", "fallback (none saved)")
 
 
 def test_a_lost_key_in_a_connected_project_runs_on_the_copy_and_sends_nothing(world, monkeypatch):

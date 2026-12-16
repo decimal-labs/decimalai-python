@@ -39,9 +39,11 @@ reach DecimalAI ran on its `fallback=` text with no skills.
   DecimalAI is unreachable as it starts, or when no API key is set (instead of raising
   `DecimalConfigError` in a connected project). With a key it goes back to DecimalAI once a
   background read succeeds, about once a minute. `prompt_source` says
-  `"decimalai (last known)"` meanwhile. A key DecimalAI rejects still stops the agent, as does
-  an agent DecimalAI says no longer exists. A run that names its skills takes any skill
-  DecimalAI can't serve at that moment from the copy too. `decimalai.agent_config` and
+  `"decimalai (last known)"` meanwhile. A key DecimalAI rejects still stops the agent. An agent
+  DecimalAI says no longer exists doesn't use the copy either: it is created again without a
+  prompt, and runs on the `fallback=` text if one was given (`prompt_source`
+  `"fallback (none saved)"`). A run that names its skills takes any skill DecimalAI can't serve
+  at that moment from the copy too. `decimalai.agent_config` and
   `decimalai.anthropic.agent_config` take it.
 
 ### Fixed

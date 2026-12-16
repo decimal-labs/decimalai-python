@@ -1006,8 +1006,9 @@ def agent_config(
             copy: its prompt, skill list and skill text, with ``prompt_source``
             ``"decimalai (last known)"``, and with a key goes back to DecimalAI once
             a background read succeeds. A skill a run names that DecimalAI can't
-            serve at that moment comes from it too. A key DecimalAI rejects and an
-            agent it no longer has still raise.
+            serve at that moment comes from it too. A key DecimalAI rejects still
+            raises. An agent DecimalAI no longer has doesn't use this copy either:
+            it is created again without a prompt and runs on ``fallback``.
 
     Raises:
         DecimalConfigError: no key is set in a project ``.decimal/link.toml``
