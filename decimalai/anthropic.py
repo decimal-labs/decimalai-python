@@ -730,8 +730,9 @@ class AnthropicAgentConfig(AgentBinding):
     _VALUES_HINT = "Pass them as support.run(..., variables=...), as attributes or dict keys."
 
     def __init__(self, prompt: Any, *, fallback: Optional[str], on_unavailable: str,
-                 cache_control: Optional[Dict[str, Any]], on_trace: Any) -> None:
-        super().__init__(prompt, fallback=fallback, on_unavailable=on_unavailable)
+                 cache_control: Optional[Dict[str, Any]], on_trace: Any,
+                 last_known: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(prompt, fallback=fallback, on_unavailable=on_unavailable, last_known=last_known)
         self._cache_control = copy.deepcopy(cache_control) if cache_control else None
         self._on_trace = on_trace
         self._open_runs: Dict[str, Run] = {}
@@ -749,6 +750,19 @@ class AnthropicAgentConfig(AgentBinding):
         with self._lock:
             text = getattr(self._prompt, "system_prompt", None)
         return text if text is not None else self._fallback
+
+    def snapshot(self) -> Dict[str, Any]:
+        """The agent as DecimalAI serves it now, for ``agent_config(..., last_known=...)``.
+
+        JSON-ready: the prompt, the skill list and every listed skill's full text at the
+        versions pinned on the agent, read from DecimalAI now. Keep it where your app keeps
+        things; see :meth:`decimalai.AgentConfig.snapshot`.
+
+        Raises:
+            RuntimeError: no key is set, DecimalAI is switched off, or DecimalAI could
+                not serve some part.
+        """
+        return self._take_snapshot()
 
     def run(self, message: Optional[str] = None, *, variables: Any = None,
             skills: Optional[List[str]] = None) -> Run:
@@ -949,6 +963,7 @@ def agent_config(
     on_unavailable: str = "continue",
     cache_control: Optional[Dict[str, Any]] = _UNSET,
     on_trace: Any = None,
+    last_known: Optional[Dict[str, Any]] = None,
 ) -> AnthropicAgentConfig:
     """Pull an agent's prompt and skills from DecimalAI, for the Anthropic Messages API.
 
@@ -997,13 +1012,17 @@ def agent_config(
             "1h"}`` when a later breakpoint of yours lives an hour (an earlier
             breakpoint may not have the shorter life); ``None`` for none.
         on_trace: Called with each run's finished trace before it is sent.
+        last_known: What :meth:`AnthropicAgentConfig.snapshot` returned, kept by your
+            app: the config runs on it when it can't read the agent from DecimalAI,
+            as :func:`decimalai.agent_config` describes.
 
     Raises:
         ImportError: the Anthropic SDK is not installed.
         DecimalConfigError: no API key is set in a project ``.decimal/link.toml``
-            connects to a workspace.
+            connects to a workspace, and there is no ``last_known``.
         ValueError: ``on_unavailable`` is neither ``"continue"`` nor ``"fail"``,
-            or ``cache_control`` is not a dict or None.
+            ``cache_control`` is not a dict or None, or ``last_known`` is not a
+            snapshot of this agent.
     """
     if on_unavailable not in ("continue", "fail"):
         raise ValueError("on_unavailable must be 'continue' or 'fail'")
@@ -1014,11 +1033,16 @@ def agent_config(
     _require_anthropic()
     from ._agent import _open_prompt
 
-    prompt = _open_prompt(agent_name, fallback)
+    snapshot = None
+    if last_known is not None:
+        from ._last_known import check
+
+        snapshot = check(last_known, agent_name)
+    prompt = _open_prompt(agent_name, fallback, snapshot)
     if not prompt.keyless:  # keyless runs are traced nowhere
         _turn_on_tracing()
     return AnthropicAgentConfig(prompt, fallback=fallback, on_unavailable=on_unavailable,
-                                cache_control=cache_control, on_trace=on_trace)
+                                cache_control=cache_control, on_trace=on_trace, last_known=snapshot)
 
 
 def load_agent(*args: Any, **kwargs: Any) -> NoReturn:

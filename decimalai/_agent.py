@@ -113,6 +113,9 @@ class SavedPrompt:
     #: True when no API key is set and ``init()`` was never called: the agent runs
     #: keyless (`decimalai._keyless`) on its fallback, and DecimalAI was not asked.
     keyless: bool = False
+    #: True when this is the app's own copy of the last version DecimalAI served
+    #: (``agent_config(..., last_known=...)``), used because DecimalAI could not be read.
+    from_last_known: bool = False
 
     def __repr__(self) -> str:
         """Never dumps the prompt body — a prompt is up to 100,000 characters.
@@ -268,6 +271,7 @@ def read_prompt(
     version: Optional[int] = None,
     fallback: Optional[str] = None,
     cache_ttl_seconds: float = _DEFAULT_PROMPT_CACHE_TTL_S,
+    last_known: Optional[Dict[str, Any]] = None,
 ) -> SavedPrompt:
     """Read an agent's saved prompt from DecimalAI: one HTTP request.
 
@@ -283,6 +287,11 @@ def read_prompt(
         cache_ttl_seconds: Serve a previously-fetched prompt without re-asking.
             Default 0. Regardless of it, the last good value IS served when the
             platform is unreachable: stale beats down.
+        last_known: The app's own copy of the agent (``support.snapshot()``, checked
+            by ``decimalai._last_known.check``). Its prompt is served when DecimalAI is
+            unreachable and this process has no copy of its own, ahead of
+            ``fallback``; and in place of ``fallback`` when no key is set or DecimalAI
+            is switched off. The result then carries ``from_last_known=True``.
 
     With no API key set and ``decimalai.init()`` never called, DecimalAI is not
     asked: the result is the fallback (or no prompt), with ``keyless=True``.
@@ -304,6 +313,10 @@ def read_prompt(
     if _disabled_by_init():
         # The kill switch: DecimalAI is not asked, and the agent runs on its
         # fallback text (or says it cannot run without one).
+        if last_known is not None:
+            from ._last_known import prompt_of
+
+            return prompt_of(last_known, keyless=False)
         if fallback is None:
             raise RuntimeError(
                 f"DecimalAI is switched off (decimalai.init(enabled=False)), so the prompt of "
@@ -313,6 +326,10 @@ def read_prompt(
     if _keyless():
         # No key anywhere: there is no workspace to read from. The fallback is the
         # prompt, and no fallback means the instructions are the skill list alone.
+        if last_known is not None:
+            from ._last_known import prompt_of
+
+            return prompt_of(last_known, keyless=True)
         return SavedPrompt(agent_name=str(agent_name), system_prompt=fallback,
                            is_fallback=True, keyless=True)
 
@@ -348,6 +365,15 @@ def read_prompt(
                 agent_name, exc, age,
             )
             return replace(cached, is_fallback=True, stale_age_seconds=age)
+        if last_known is not None:
+            from ._last_known import prompt_of
+
+            logger.warning(
+                "decimalai: platform unreachable reading the prompt of %r (%s) and nothing "
+                "cached — running on the last known version (taken %s).",
+                agent_name, exc, last_known.get("taken_at"),
+            )
+            return prompt_of(last_known, keyless=False)
         if fallback is not None:
             logger.warning(
                 "decimalai: platform unreachable reading the prompt of %r (%s) and nothing "
@@ -437,33 +463,46 @@ def _ensure_initialized() -> None:
         decimalai.init()
 
 
-def _open_prompt(agent_name: str, fallback: Optional[str]) -> SavedPrompt:
+def _open_prompt(agent_name: str, fallback: Optional[str],
+                 last_known: Optional[Dict[str, Any]] = None) -> SavedPrompt:
     """What every ``agent_config()`` starts with: the prompt it runs on, keyed or keyless.
 
     Keyless (no key, no ``init()``): refuses in a project ``.decimal/link.toml``
     says is connected, else says once that the agent runs keyless. With a key: an
     agent the workspace does not have is created rather than refused, and the
     project is connected for it on its first keyed run (`decimalai._keyless.connect`).
+
+    ``last_known`` (checked): with no key, the agent runs on that copy instead, in a
+    connected project too, since what the guard there prevents is an agent quietly
+    running without its prompt and skills. With a key, it stands in for DecimalAI
+    when DecimalAI can't be reached (`read_prompt`).
     """
     from . import _keyless as keyless
     from ._client import AgentNotFoundError
     from ._config import _disabled_by_init, _keyless
 
+    # Only with a copy: a read without one is the call it always was.
+    copy_kwargs: Dict[str, Any] = {"last_known": last_known} if last_known is not None else {}
     if _keyless():
-        prompt = read_prompt(agent_name, fallback=fallback)
+        prompt = read_prompt(agent_name, fallback=fallback, **copy_kwargs)
+        if last_known is not None:
+            logger.warning(
+                "decimalai: no API key is set, so agent %r runs on its last known version from "
+                "DecimalAI (taken %s). Nothing is sent.", prompt.agent_name, last_known.get("taken_at"))
+            return prompt
         keyless.check_link(prompt.agent_name)
         keyless.announce(prompt.agent_name)
         return prompt
     _ensure_initialized()
     created = False
     try:
-        prompt = read_prompt(agent_name, fallback=fallback)
+        prompt = read_prompt(agent_name, fallback=fallback, **copy_kwargs)
     except AgentNotFoundError:
         # An agent exists once it is used (traces or manifests make one on the
         # platform), so a name the workspace has not seen is a new agent, not a typo
         # to refuse. Created without a prompt: the code's own prompt is not saved.
         created = keyless.create_agent(str(agent_name))
-        prompt = read_prompt(agent_name, fallback=fallback)
+        prompt = read_prompt(agent_name, fallback=fallback, **copy_kwargs)
     if not _disabled_by_init() and not prompt.is_fallback:
         keyless.connect(prompt.agent_name, router=_get_skill_router, created=created)
     return prompt
@@ -673,14 +712,36 @@ class AgentConfig(AgentBinding):
 
     _VALUES_HINT = "Pass them as support.run(..., variables=...), as attributes or dict keys."
 
-    def __init__(self, prompt: Any, *, fallback: Optional[str], on_unavailable: str) -> None:
-        super().__init__(prompt, fallback=fallback, on_unavailable=on_unavailable)
+    def __init__(self, prompt: Any, *, fallback: Optional[str], on_unavailable: str,
+                 last_known: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(prompt, fallback=fallback, on_unavailable=on_unavailable, last_known=last_known)
 
     def __repr__(self) -> str:
         return (
             f"AgentConfig(name={self.name!r}, prompt_version={self.prompt_version!r}, "
             f"skills={self.skill_names!r})"
         )
+
+    def snapshot(self) -> Dict[str, Any]:
+        """The agent as DecimalAI serves it now, for ``agent_config(..., last_known=...)``.
+
+        ::
+
+            support = decimalai.agent_config("reader", last_known=load_saved())
+            if support.prompt_source == "decimalai":
+                save(support.snapshot())      # JSON-ready: your database, a file
+
+        Reads the prompt, the skill list and the full text of every listed skill (and of
+        every skill a run of this config named) from DecimalAI, at the versions pinned
+        on the agent: a prompt read, a list read and one read per skill. Store it where
+        your app keeps things; a config given it back runs on it whenever it can't read
+        the agent from DecimalAI.
+
+        Raises:
+            RuntimeError: no key is set, DecimalAI is switched off, or DecimalAI could
+                not serve some part. A copy is only taken from DecimalAI itself, whole.
+        """
+        return self._take_snapshot()
 
     def __getattr__(self, name: str) -> Any:
         # Reached only when normal lookup fails: a name that moved onto a run says where.
@@ -897,6 +958,7 @@ def agent_config(
     *,
     fallback: Optional[str] = None,
     on_unavailable: str = "continue",
+    last_known: Optional[Dict[str, Any]] = None,
 ) -> AgentConfig:
     """An agent's prompt and skills from DecimalAI, for code that calls a model itself.
 
@@ -938,16 +1000,30 @@ def agent_config(
         on_unavailable: ``"continue"`` (default) composes runs without skills
             when DecimalAI never returned them, and the record says so;
             ``"fail"`` raises from `AgentConfig.run()` instead.
+        last_known: What :meth:`AgentConfig.snapshot` returned, kept by your app.
+            When the config can't read the agent from DecimalAI (unreachable as it
+            starts, or no key set, in a connected project too), it runs on this
+            copy: its prompt, skill list and skill text, with ``prompt_source``
+            ``"decimalai (last known)"``, and with a key goes back to DecimalAI once
+            a background read succeeds. A skill a run names that DecimalAI can't
+            serve at that moment comes from it too. A key DecimalAI rejects and an
+            agent it no longer has still raise.
 
     Raises:
         DecimalConfigError: no key is set in a project ``.decimal/link.toml``
-            connects to a workspace.
-        ValueError: ``on_unavailable`` is neither ``"continue"`` nor ``"fail"``.
+            connects to a workspace, and there is no ``last_known``.
+        ValueError: ``on_unavailable`` is neither ``"continue"`` nor ``"fail"``, or
+            ``last_known`` is not a snapshot of this agent.
     """
     if on_unavailable not in ("continue", "fail"):
         raise ValueError("on_unavailable must be 'continue' or 'fail'")
-    prompt = _open_prompt(agent_name, fallback)
-    return AgentConfig(prompt, fallback=fallback, on_unavailable=on_unavailable)
+    snapshot = None
+    if last_known is not None:
+        from ._last_known import check
+
+        snapshot = check(last_known, agent_name)
+    prompt = _open_prompt(agent_name, fallback, snapshot)
+    return AgentConfig(prompt, fallback=fallback, on_unavailable=on_unavailable, last_known=snapshot)
 
 
 def load_agent(*args: Any, **kwargs: Any) -> NoReturn:

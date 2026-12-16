@@ -377,10 +377,21 @@ class AgentBinding:
     #: text (True), or somewhere the framework module puts it itself (LangChain: a tagged message).
     _ALWAYS_IN_SYSTEM = True
 
-    def __init__(self, prompt: Any, *, fallback: Optional[str], on_unavailable: str) -> None:
+    def __init__(self, prompt: Any, *, fallback: Optional[str], on_unavailable: str,
+                 last_known: Optional[Dict[str, Any]] = None) -> None:
         self.name: str = prompt.agent_name
         self._fallback = fallback
         self._on_unavailable = on_unavailable
+        #: The app's own copy of the agent (``agent_config(..., last_known=...)``, checked), and
+        #: the router that serves its skills while the config runs on it (`_offline`).
+        self._last_known = last_known
+        self._snapshot_router: Any = None
+        if last_known is not None:
+            from ._last_known import SnapshotSkillRouter
+
+            self._snapshot_router = SnapshotSkillRouter(last_known)
+        #: Skills runs of this config named in code, for `_take_snapshot`.
+        self._named_used: List[str] = []
         self._lock = threading.Lock()
         self._prompt = prompt
         self._prompt_read_at = time.monotonic()
@@ -505,8 +516,19 @@ class AgentBinding:
         return None
 
     # ── keyed or keyless ────────────────────────────────────
+    @property
+    def _offline(self) -> bool:
+        """Whether the config runs on the app's copy (``last_known=``): DecimalAI could not be read.
+
+        A plain read of ``_prompt``, not under ``_lock``: it is asked from code that may hold it.
+        """
+        prompt = self._prompt
+        return self._snapshot_router is not None and bool(getattr(prompt, "from_last_known", False))
+
     def _skill_router(self) -> Any:
-        """The router this binding routes and serves through: the framework's, or keyless."""
+        """The router this binding routes and serves through: the framework's, keyless, or the copy's."""
+        if self._offline:
+            return self._snapshot_router
         if self._keyless:
             from ._keyless import keyless_router
 
@@ -514,8 +536,8 @@ class AgentBinding:
         return self._router()
 
     def _serve(self, name: str) -> str:
-        """One load: the framework's `_serve_load`, or the keyless router's (nothing recorded)."""
-        if self._keyless:
+        """One load: the framework's `_serve_load`, or the keyless or copy's router (nothing recorded)."""
+        if self._offline or self._keyless:
             return self._skill_router().load_skill(name, scope=self._run_key(), agent_name=self.name)
         return self._serve_load(name)
 
@@ -540,6 +562,8 @@ class AgentBinding:
 
         ``"decimalai"`` (read from DecimalAI), ``"decimalai (cached copy)"`` (DecimalAI
         was unreachable at the last read, so the copy read before it),
+        ``"decimalai (last known)"`` (DecimalAI could not be read, so the app's own copy
+        from ``agent_config(..., last_known=...)``),
         ``"fallback (unreachable)"`` (DecimalAI unreachable and nothing cached: the
         ``fallback=`` text), ``"fallback (none saved)"`` (the agent has no saved
         prompt: the ``fallback=`` text), or ``"fallback (no key)"`` (no API key is
@@ -553,6 +577,8 @@ class AgentBinding:
 
     @staticmethod
     def _source_of(prompt: Any) -> str:
+        if getattr(prompt, "from_last_known", False):
+            return "decimalai (last known)"
         if getattr(prompt, "keyless", False):
             return "fallback (no key)"
         if getattr(prompt, "system_prompt", None) is None:
@@ -787,6 +813,8 @@ class AgentBinding:
             sections, records, problems = fetch(list(names), agent_name=self.name)
         else:
             sections, records, problems = [], [], {name: "DecimalAI is not available" for name in names}
+        if problems and self._snapshot_router is not None and router is not self._snapshot_router:
+            sections, records, problems = self._named_from_copy(names, sections, records, problems)
         missing = [name for name, why in problems.items() if why == "not found"]
         if missing:
             where = ("the project's .decimal/skills.toml lists none by that name" if self._keyless
@@ -796,11 +824,44 @@ class AgentBinding:
                 f"{', '.join(repr(name) for name in missing)}")
         return sections, records, problems
 
+    def _named_from_copy(self, names: List[str], sections: List[Tuple[str, str]],
+                         records: List[Dict[str, Any]], problems: Dict[str, str],
+                         ) -> Tuple[List[Tuple[str, str]], List[Dict[str, Any]], Dict[str, str]]:
+        """Named skills DecimalAI could not serve just now, from the app's copy, in the order named.
+
+        Not one DecimalAI says it has none by ("not found"): that is an answer, and a
+        skill deleted since the copy was taken stops the run as any unknown name does.
+        """
+        from ._last_known import section
+
+        served = {name: (text, record) for (name, text), record in zip(sections, records)}
+        out_sections: List[Tuple[str, str]] = []
+        out_records: List[Dict[str, Any]] = []
+        left: Dict[str, str] = {}
+        for name in names:
+            if name in served:
+                out_sections.append((name, served[name][0]))
+                out_records.append(served[name][1])
+                continue
+            why = problems.get(name)
+            copied = self._snapshot_router.skill(name) if why and why != "not found" else None
+            if copied is None:
+                if why:
+                    left[name] = why
+                continue
+            self._log.warning("DecimalAI could not serve skill %r (%s); using the last known copy "
+                              "(taken %s).", name, why, self._last_known.get("taken_at"))
+            out_sections.append((name, section(name, copied["body"])))
+            out_records.append(dict(copied))
+        return out_sections, out_records, left
+
     def _finish_named(self, run_key: Optional[str], plan: Dict[str, Any],
                       fetched: Tuple[List[Tuple[str, str]], List[Dict[str, Any]], Dict[str, str]]) -> Dict[str, Any]:
         """The state of a run whose skills were named in code: their text, no tool, no routing."""
         sections, records, problems = fetched
         names = [name for name, _section in sections]
+        with self._lock:
+            self._named_used.extend(name for name in names if name not in self._named_used)
         versions = [
             {key: record[key] for key in ("name", "hash", "skill_id", "version_id") if key in record}
             for record in records if record.get("hash")
@@ -823,6 +884,92 @@ class AgentBinding:
                 while len(self._runs) > _MAX_CONFIG_RUNS:
                     self._runs.popitem(last=False)
         return state
+
+    # ── the app's own copy ──────────────────────────────────
+    def _take_snapshot(self) -> Dict[str, Any]:
+        """The agent as DecimalAI serves it now, as JSON-ready data: ``snapshot()``.
+
+        The prompt (read afresh), the skill list a run without a message is shown, the
+        always-include skills, and the full text of each of those and of every skill a run
+        of this config named, at the versions pinned on the agent.
+
+        Raises:
+            RuntimeError: no key is set, DecimalAI is switched off, or DecimalAI did not
+                answer for the prompt, the list or a skill's text. A copy is only ever
+                taken from DecimalAI itself, and whole.
+        """
+        from datetime import datetime, timezone
+
+        from ._agent import read_prompt as _read_prompt
+        from ._config import _disabled_by_init
+        from ._last_known import SNAPSHOT_FORMAT, SNAPSHOT_VERSION
+        from .skill_router import (
+            consume_last_always_include,
+            consume_last_delivered_names,
+            consume_last_delivered_versions,
+            consume_last_evaluation,
+            consume_last_experiment,
+            consume_last_menu_truncated,
+            consume_last_offered_names,
+            consume_last_run_prompt,
+        )
+
+        if self._keyless:
+            raise RuntimeError(f"a snapshot of {self.name!r} is read from DecimalAI, and no API key is set")
+        if _disabled_by_init():
+            raise RuntimeError(f"a snapshot of {self.name!r} is read from DecimalAI, which is switched "
+                               "off (init(enabled=False))")
+        prompt = _read_prompt(self.name)
+        router = self._router()
+        if getattr(prompt, "is_fallback", False) or router is None:
+            raise RuntimeError(f"DecimalAI could not be reached, so no snapshot of {self.name!r} was taken")
+        rails = (consume_last_offered_names, consume_last_menu_truncated, consume_last_delivered_names,
+                 consume_last_delivered_versions, consume_last_always_include, consume_last_experiment,
+                 consume_last_run_prompt, consume_last_evaluation)
+        for drain in rails:  # nothing an earlier call left in this context
+            drain()
+        prefix, _tail, routing_id = router.build_prompt_parts(
+            None, agent_name=self.name, inject_body=False, bypass_cache=True)
+        offered = _clean_names(consume_last_offered_names())
+        cut = bool(consume_last_menu_truncated())
+        always = _clean_names([row.get("name") for row in consume_last_always_include()])
+        for drain in rails:
+            drain()
+        if not prefix and not routing_id:
+            raise RuntimeError(f"DecimalAI did not return the skills of {self.name!r}, so no snapshot "
+                               "was taken")
+        with self._lock:
+            used = [name for name in self._named_used if name not in offered and name not in always]
+        wanted = list(dict.fromkeys([*offered, *always, *used]))
+        _sections, records, problems = (
+            router.named_skill_texts(wanted, agent_name=self.name) if wanted else ([], [], {}))
+        # A skill a run once named that DecimalAI no longer has is left out; any other gap
+        # would make a copy that runs differently from the agent.
+        unserved = {name: why for name, why in problems.items() if not (why == "not found" and name in used)}
+        if unserved:
+            raise RuntimeError(
+                f"DecimalAI did not serve {', '.join(f'{n} ({w})' for n, w in unserved.items())}, so no "
+                f"snapshot of {self.name!r} was taken")
+        text = getattr(prompt, "system_prompt", None)
+        resolved_from = getattr(prompt, "resolved_from", None)
+        return {
+            "format": SNAPSHOT_FORMAT,
+            "version": SNAPSHOT_VERSION,
+            "agent": prompt.agent_name,
+            "names": [prompt.agent_name, *([resolved_from] if resolved_from else [])],
+            "taken_at": datetime.now(timezone.utc).isoformat(),
+            "prompt": None if text is None else {
+                "text": text,
+                "version": getattr(prompt, "version_number", None),
+                "content_hash": getattr(prompt, "content_hash", None),
+                "label": getattr(prompt, "label", None),
+            },
+            "menu": prefix or "",
+            "menu_skills": offered,
+            "menu_cut": cut,
+            "always": always,
+            "skills": [dict(record) for record in records],
+        }
 
     def _compose(self, context: Any, agent: Any, run_key: Optional[str], state: Dict[str, Any]) -> str:
         """The run's instructions: the prompt, filled, then its menu. Records the run."""
@@ -1154,7 +1301,8 @@ class AgentBinding:
         from ._client import AgentNotFoundError
 
         try:
-            fresh = _load_prompt(self.name, fallback=self._fallback)
+            copy_kwargs = {"last_known": self._last_known} if self._last_known is not None else {}
+            fresh = _load_prompt(self.name, fallback=self._fallback, **copy_kwargs)
             with self._lock:
                 self._prompt = fresh
         except AgentNotFoundError:

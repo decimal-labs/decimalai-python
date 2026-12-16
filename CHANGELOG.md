@@ -6,6 +6,42 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Added
+
+For an agent that reads private text, such as a filing reader or a contract reviewer, whose
+"message" is the document itself. Until now such an app had to write its own API client:
+every run was ranked on its message, which sent the document to DecimalAI, the model spent a
+turn choosing a skill, traces carried every prompt and answer, and a process that couldn't
+reach DecimalAI ran on its `fallback=` text with no skills.
+
+- `support.run(message, skills=["read-10-k"])` picks a run's skills in code, on
+  `decimalai.agent_config` and `decimalai.anthropic.agent_config`. The named skills' full
+  text, at the version pinned on the agent, follows the prompt in the run's instructions. The
+  run is not ranked, so its message is sent nowhere, and it gets no `load_skill` tool
+  (`run.tool_spec` is `None`; `run.tools` is empty). Its record counts the skills as delivered,
+  with their versions. A name DecimalAI has no skill by raises `ValueError` before any model
+  call; a skill it can't serve right now leaves the run without it, and the record says so
+  (`on_unavailable="fail"` raises instead). `[]` is a run with no skills.
+- `decimalai.init(send_text=False)`, or `DECIMALAI_SEND_TEXT=0`: nothing a person or a model
+  wrote leaves the process. Traces keep their timings, token counts, models, tool names, scores,
+  prompt versions and skill versions, and lose every message, completion, preview, tool input
+  and output and error message; a manifest keeps each prompt's hash and not its text; and runs
+  are ranked without their message, so each gets the agent's whole skill list. Traces in the
+  process (`on_trace` observers, local evaluators) keep their text. Calls that exist to send
+  text, such as `SkillRouter.smart_route(query)`, dataset uploads and trace imports, still do.
+- `saved = support.snapshot()` and `agent_config(name, last_known=saved)`: keep the last
+  version DecimalAI served, and run on it when DecimalAI can't be read. `snapshot()` reads the
+  agent's prompt, skill list and every listed skill's text from DecimalAI now and returns them
+  as JSON-ready data for the app to store (its own database, say, so backups carry it). A
+  config given `last_known=` runs on that copy (prompt, skill list and skill text) when
+  DecimalAI is unreachable as it starts, or when no API key is set (instead of raising
+  `DecimalConfigError` in a connected project). With a key it goes back to DecimalAI once a
+  background read succeeds, about once a minute. `prompt_source` says
+  `"decimalai (last known)"` meanwhile. A key DecimalAI rejects still stops the agent, as does
+  an agent DecimalAI says no longer exists. A run that names its skills takes any skill
+  DecimalAI can't serve at that moment from the copy too. `decimalai.agent_config` and
+  `decimalai.anthropic.agent_config` take it.
+
 ### Fixed
 
 - `decimalai skills benchmark` lists each failing case by the name its author gave it in
