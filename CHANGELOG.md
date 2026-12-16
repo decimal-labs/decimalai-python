@@ -48,6 +48,18 @@ reach DecimalAI ran on its `fallback=` text with no skills.
   eval.yaml, as in `✗ csv_export  outcome=fail_kept`. It printed the first 12 characters of the
   case's ID instead (`✗ a35ffc80-9d3`), so a reader couldn't tell which case failed without
   opening the report. A case with no name still shows its ID.
+- **Claude Agent SDK: skills keep their version in traces on newer Claude Code.** Claude Code
+  fills a skill's placeholders (`$0`, `$1`, ..., `$ARGUMENTS`) before the model reads it, and
+  DecimalAI redoes that fill on the installed version to check which version was loaded. The
+  Claude Code bundled with claude-agent-sdk 0.2.195 (the change came in one of 0.2.192 to
+  0.2.195) fills differently. It fills only `$0` to `$9`, and leaves a price as written:
+  `$12`, `$1.50`, `$1,000`, `US$1`. It also splits the arguments on spaces instead of reading
+  them as a shell command, so `customer's order is late` is now four words, not one. A skill
+  whose text has a price or a numbered placeholder was then reported by name but without its
+  version. DecimalAI now tries the old and the new rules, and still names a version only when
+  the result is the delivered text byte for byte, never a guess. Checked against both: the
+  earlier recording from claude-agent-sdk 0.2.166, and a new one from 0.2.195 of 374 argument
+  strings and 24 skill texts.
 
 ## [0.29.8] — 2026-12-10
 

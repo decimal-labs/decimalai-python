@@ -228,11 +228,17 @@ def _row(i: int, name: str, body: str, arguments: str = "") -> _Row:
                 body=body, arguments=arguments)
 
 
-#: ``$12`` is a price, but the 13th word of a long args fills it.
+#: ``$12`` is a price, but Claude Code up to 2.1.299 fills it with the 13th word of a long
+#: args. Claude Code 2.1.348 fills only ``$0`` to ``$9``, so there the price stays.
 LATE_FEES = ("# Late fees\n\nA late fee is $12, waived once a year. Refunds over $100 need a "
              "manager.\nThe customer wrote: \"$ARGUMENTS\". The fee table is in "
              "${CLAUDE_SKILL_DIR}/references.\n")
 LATE_ARGS = "Write a reply to a customer who paid on time but was charged a late fee"
+#: Read the two ways: Claude Code up to 2.1.299 makes the args one word (a quote with no
+#: partner runs to the end) and fills ``$1`` nowhere; 2.1.348 splits it into five, leaves the
+#: ``$1.50`` price alone and fills ``$1.``.
+SHIPPING = "# Shipping\n\nShipping is $1.50 a box for $0. Note: $1.\n"
+SHIPPING_ARGS = "Jane's order of 3 boxes"
 CITY_GUIDE = ("# City guide\n\nRecommend three sights in $city for session ${CLAUDE_SESSION_ID}"
               " of ${CLAUDE_PROJECT_DIR}.\n")
 REFUND_TOTAL = "# Refund total\n\nAdd \\$5 to every refund. Asked for: [$ARGUMENTS].\n"
@@ -244,9 +250,11 @@ ROWS = (
     _row(3, "acme/plain", PLAIN),
     _row(4, "acme/full-placeholders", RECORDED["full_args"]["body"],
          RECORDED["full_args"]["frontmatter"].strip()),
+    _row(5, "acme/shipping", SHIPPING),
 )
 LOADS = [("acme-late-fees", LATE_ARGS), ("acme-city-guide", "Lisbon"),
-         ("acme-refund-total", None), ("acme-plain", "!urgent refund")]
+         ("acme-refund-total", None), ("acme-plain", "!urgent refund"),
+         ("acme-shipping", SHIPPING_ARGS)]
 
 
 @pytest.fixture
@@ -285,13 +293,16 @@ def test_bodies_the_cli_rewrote_are_activations_of_the_installed_versions(
     (trace,) = run["traces"]
     received = "\n".join(run["received"])
     skill_dir = placeholder_project.skills_dir / "acme-late-fees"
-    # The CLI rewrote each body, so none of them is a locked body byte for byte...
-    assert "A late fee is charged, waived once a year. Refunds over $100" in received
+    # The CLI rewrote each body, so none of them is a locked body byte for byte (the "$12"
+    # price as the installed CLI reads it: the 13th word, or left alone)...
+    assert any(f"A late fee is {fee}, waived once a year. Refunds over $100" in received
+               for fee in ("charged", "$12"))
     assert f'The customer wrote: "{LATE_ARGS}". The fee table is in {skill_dir}/' in received
     assert "Recommend three sights in Lisbon for session " in received
     assert f" of {placeholder_project.root}." in received
     assert "Add $5 to every refund. Asked for: []." in received
     assert "ARGUMENTS: \\!urgent refund" in received
+    assert "Shipping is $1.50 a box for Jane's" in received
     # ...and each activation still names the installed version exactly.
     by_name = sorted(trace["active_skills"], key=lambda e: e["name"])
     want = sorted((placeholder_project.expected(n) for n, _ in LOADS), key=lambda e: e["name"])

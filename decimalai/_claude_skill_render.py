@@ -4,14 +4,17 @@ The Claude Agent SDK hook (:mod:`decimalai.claude_agent_sdk`) sees the body the 
 the model and names its version by hashing it against the lock. That fails whenever the CLI
 rewrote the body first, and it rewrites it on every load: it fills the skill's argument
 placeholders (``$0``, ``$1``, ..., ``$ARGUMENTS``) with the ``Skill`` call's ``args``, and its
-path and session variables with their values. A body that quotes a $12 fee, loaded with a
-13-word ``args``, reaches the model with ``$12`` replaced by the 13th word, and its hash is no
-version's.
+path and session variables with their values. A body that says a box costs $1, loaded with a
+two-word ``args``, reaches the model with ``$1`` replaced by the second word, and its hash is
+no version's.
 
 :func:`renderings` redoes that rewrite on a stored body, so the hook can check that the
-delivered body is exactly what the locked version becomes. What it reproduces, measured
-against the bundled CLI (claude-agent-sdk 0.2.166, Claude Code 2.1.299) with the local
-Messages stub and one claude-haiku-4-5 run:
+delivered body is exactly what the locked version becomes. Claude Code changed how it reads
+``args`` between claude-agent-sdk 0.2.191 and 0.2.195, and either may be installed, so the
+renderings of both are candidates (:data:`SHELL` before, :data:`SPLIT` after). What it
+reproduces, measured against the bundled CLIs of claude-agent-sdk 0.2.166 (Claude Code
+2.1.299) and 0.2.195 (Claude Code 2.1.348) with the local Messages stub, and one
+claude-haiku-4-5 run on the first:
 
 * **The arguments, on every load.** A call without ``args`` is filled with the empty string,
   so ``$ARGUMENTS`` disappears and ``\\$1`` loses its backslash then too. In this order:
@@ -22,6 +25,9 @@ Messages stub and one claude-haiku-4-5 run:
   ``$ARGUMENTS`` becomes the whole ``args``. A body none of that changed gets
   ``"\\n\\nARGUMENTS: <args>"`` appended when ``args`` is not empty. In every filled-in value
   a ``!`` that starts a word gets a backslash, so an argument cannot start a shell command.
+  The newer CLI fills ``$N`` only for one digit, ``$0`` to ``$9``, and leaves one that reads
+  as a price as written: followed by a point and a digit (``$1.50``) or by a comma and three
+  digits (``$1,000``), or after one or two capital letters that start a word (``US$1``).
 * **Then the variables:** ``${CLAUDE_PLUGIN_ROOT}``, ``${CLAUDE_PROJECT_DIR}`` (the working
   directory, symlinks resolved), ``${CLAUDE_SKILL_DIR}`` (the folder the delivery's header
   names) and ``${CLAUDE_SESSION_ID}``.
@@ -29,13 +35,15 @@ Messages stub and one claude-haiku-4-5 run:
 Not reproduced, so a body that uses one is never matched: ``${CLAUDE_PLUGIN_DATA}``,
 ``${CLAUDE_EFFORT}`` and inline shell (``!`cmd```), whose output only the CLI saw.
 
-The words come from the CLI's own bash parser: it reads ``args`` as a command line, and the
-words of its first command are the arguments. :func:`words` follows that parser as far as it
-was measured (``tests/fixtures/claude_skill_args_2_1_299.json``); on an ``args`` it reads
-differently the result is only a wrong candidate. That costs coverage, never correctness: the
-hook names a version only when a rendering is the delivered body byte for byte, so a split
-this module gets wrong leaves the activation without a version, and never gives it a wrong
-one.
+The older CLI takes the words from its own bash parser: it reads ``args`` as a command line,
+and the words of its first command are the arguments. :func:`words` follows that parser as far
+as it was measured (``tests/fixtures/claude_skill_args_2_1_299.json``). The newer one trims
+``args`` and splits it on spaces, tabs and line breaks, with quotes grouping words
+(:func:`split_words`, ``tests/fixtures/claude_skill_args_2_1_348.json``). On an ``args`` a CLI
+reads differently the result is only a wrong candidate. That costs coverage, never
+correctness: the hook names a version only when a rendering is the delivered body byte for
+byte, so a split this module gets wrong leaves the activation without a version, and never
+gives it a wrong one.
 """
 
 from __future__ import annotations
@@ -57,8 +65,19 @@ _REPLACED = "�"
 
 _BANG = re.compile("(?:^|(?<=[" + re.escape(_JS_SPACE_CHARS) + "]))!")
 
-#: An ``args`` longer than this, in UTF-16 code units, is not parsed, only split.
+#: How a CLI reads ``args``. ``SHELL``: Claude Code up to claude-agent-sdk 0.2.191 (measured
+#: on 0.2.166, Claude Code 2.1.299), whose words come from its bash parser and whose ``$N`` is
+#: any number. ``SPLIT``: Claude Code by claude-agent-sdk 0.2.195 (Claude Code 2.1.348), whose
+#: words are ``args`` split on blanks and whose ``$N`` is one digit and never a price.
+SHELL, SPLIT = "shell", "split"
+
+#: An ``args`` longer than this, in UTF-16 code units, is not parsed, only split (``SHELL``).
 _MAX_PARSED = 10_000
+
+#: ``$N`` to the older CLI, and to the newer one: one digit, not followed by a point and a
+#: digit (``$1.50``) or by a comma and three digits (``$1,000``).
+_ANY_NUMBER = re.compile(r"\$([0-9]+)(?!" + _WORD_CHAR + ")")
+_ONE_DIGIT = re.compile(r"\$([0-9])(?!" + _WORD_CHAR + r"|\.[0-9]|,[0-9]{3}(?![0-9]))")
 
 #: The variables only the CLI knows the value of.
 _OPAQUE = re.compile(r"\$\{(?:CLAUDE_PLUGIN_DATA|CLAUDE_EFFORT)\}")
@@ -95,8 +114,19 @@ def argument_names(frontmatter: Optional[Mapping[str, Any]]) -> List[str]:
             and not re.fullmatch("[0-9]+", n)]
 
 
-def fill(body: str, args: str, words: Sequence[str], names: Sequence[str] = ()) -> str:
-    """``body`` with its argument placeholders filled from ``args`` split into ``words``."""
+def _after_capitals(text: str, at: int) -> bool:
+    """Whether the ``$`` at ``text[at]`` follows one or two capital letters that start a word,
+    as in ``US$1`` or ``A$1``: a currency to the newer CLI, not a placeholder."""
+    start = at
+    while start > 0 and at - start < 3 and "A" <= text[start - 1] <= "Z":
+        start -= 1
+    return 1 <= at - start <= 2 and (start == 0 or not re.match(_WORD_CHAR, text[start - 1]))
+
+
+def fill(body: str, args: str, words: Sequence[str], names: Sequence[str] = (), *,
+         cli: str = SHELL) -> str:
+    """``body`` with its argument placeholders filled from ``args`` split into ``words``, by
+    the rules of ``cli`` (:data:`SHELL` or :data:`SPLIT`)."""
     text = _clean(body)
     filled = False
 
@@ -126,13 +156,13 @@ def fill(body: str, args: str, words: Sequence[str], names: Sequence[str] = ()) 
     def positional(m: "re.Match[str]") -> str:
         nonlocal filled
         w = word(int(m.group(1)))
-        if w is None:
+        if w is None or (cli == SPLIT and _after_capitals(m.string, m.start())):
             return m.group(0)
         filled = True
         return value(w)
 
     text = re.sub(r"\$ARGUMENTS\[([0-9]+)\]", by_index, text)
-    text = re.sub(r"\$([0-9]+)(?!" + _WORD_CHAR + ")", positional, text)
+    text = (_ONE_DIGIT if cli == SPLIT else _ANY_NUMBER).sub(positional, text)
     if "$ARGUMENTS" in text:
         text = text.replace("$ARGUMENTS", value(args))
         filled = True
@@ -144,10 +174,10 @@ def fill(body: str, args: str, words: Sequence[str], names: Sequence[str] = ()) 
 def render(body: str, args: str, words: Sequence[str], *, names: Sequence[str] = (),
            skill_dir: Optional[str] = None, plugin_root: Optional[str] = None,
            project_dir: Optional[str] = None,
-           session_id: Optional[str] = None) -> Optional[str]:
+           session_id: Optional[str] = None, cli: str = SHELL) -> Optional[str]:
     """What the CLI hands the model for ``body`` (the header aside), or None when the body
     uses something only the CLI knows (see the module docstring)."""
-    text = fill(body, args, words, names)
+    text = fill(body, args, words, names, cli=cli)
     for var, val in (("${CLAUDE_PLUGIN_ROOT}", plugin_root),
                      ("${CLAUDE_PROJECT_DIR}", project_dir)):
         if var in text:
@@ -170,20 +200,34 @@ def renderings(body: str, args: str, *, names: Sequence[str] = (),
                skill_dir: Optional[str] = None, plugin_root: Optional[str] = None,
                project_dirs: Iterable[Optional[str]] = (None,),
                session_id: Optional[str] = None) -> Iterator[str]:
-    """Every rendering of ``body`` the CLI may have delivered for ``args``: one per way of
-    splitting ``args`` (:func:`candidate_words`) and per candidate project directory."""
+    """Every rendering of ``body`` a CLI may have delivered for ``args``: one per way of
+    reading ``args`` (:func:`readings`) and per candidate project directory."""
     seen = set()
-    for ws in candidate_words(args):
+    project_dirs = list(project_dirs)
+    for cli, ws in readings(args):
         for project_dir in project_dirs:
             out = render(body, args, ws, names=names, skill_dir=skill_dir,
                          plugin_root=plugin_root, project_dir=project_dir,
-                         session_id=session_id)
+                         session_id=session_id, cli=cli)
             if out is not None and out not in seen:
                 seen.add(out)
                 yield out
 
 
 # ── the words ────────────────────────────────────────────────────────────────
+
+
+def readings(args: str) -> List[Tuple[str, List[str]]]:
+    """Each way a CLI may have read ``args``, as ``(cli, words)``: the older CLI's
+    :func:`candidate_words`, then the newer one's :func:`split_words` and, when that is a
+    different list, a plain split on whitespace."""
+    out = [(SHELL, ws) for ws in candidate_words(args)]
+    split = split_words(args)
+    out.append((SPLIT, split))
+    plain = _split(args)
+    if plain != split:
+        out.append((SPLIT, plain))
+    return out
 
 
 def candidate_words(args: str) -> List[List[str]]:
@@ -196,9 +240,74 @@ def candidate_words(args: str) -> List[List[str]]:
     return out
 
 
+#: What the newer CLI splits ``args`` on, once it is trimmed.
+_SPLIT_BLANK = " \t\n\r"
+
+
+def split_words(args: str) -> List[str]:
+    """The words the newer CLI (:data:`SPLIT`) fills ``$0``, ``$1``, ... with: ``args``
+    trimmed, then split on spaces, tabs and line breaks.
+
+    A closed pair of quotes, anywhere in a word, adds its text without the quotes; inside
+    double quotes a backslash keeps the next character from closing them, and both stay. A
+    quote with no partner is a plain character, except at the start of a word: that word is
+    then the rest of ``args`` as written. Outside quotes a backslash before a line break is
+    dropped with it, and one before a letter, digit or ``_`` or at the very end stays; before
+    anything else it is dropped and the next character kept, so ``\\ `` is a space in a word.
+    """
+    text = args.strip(_JS_SPACE_CHARS)
+    out: List[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] in _SPLIT_BLANK:
+            i += 1
+            continue
+        word: List[str] = []
+        started = False
+        while i < n and text[i] not in _SPLIT_BLANK:
+            c = text[i]
+            if c in "'\"":
+                end = _closing_quote(text, i)
+                if end is None and not started:
+                    out.append(text[i:])
+                    return out
+                if end is not None:
+                    word.append(text[i + 1:end])
+                    started = True
+                    i = end + 1
+                    continue
+            elif c == "\\" and i + 1 < n:
+                following = text[i + 1]
+                if following == "\n":
+                    i += 2
+                    continue
+                if not re.match(_WORD_CHAR, following):
+                    word.append(following)
+                    started = True
+                    i += 2
+                    continue
+            word.append(c)
+            started = True
+            i += 1
+        if started:
+            out.append("".join(word))
+    return out
+
+
+def _closing_quote(text: str, i: int) -> Optional[int]:
+    """Where the quote at ``text[i]`` closes, or None when nothing closes it."""
+    quote, j = text[i], i + 1
+    while j < len(text):
+        if text[j] == quote:
+            return j
+        j += 2 if quote == '"' and text[j] == "\\" else 1
+    return None
+
+
 def words(args: str) -> List[str]:
-    """The words the CLI fills ``$0``, ``$1``, ... with: its parser's words of the first
-    command in ``args``, or, when that finds none, ``args`` split on whitespace."""
+    """The words the older CLI (:data:`SHELL`) fills ``$0``, ``$1``, ... with: its parser's
+    words of the first command in ``args``, or, when that finds none, ``args`` split on
+    whitespace."""
     if not args or not args.strip(_JS_SPACE_CHARS):
         return []
     parsed = _first_command(args) if len(args.encode("utf-16-le")) // 2 <= _MAX_PARSED else []
