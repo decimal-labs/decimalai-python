@@ -3695,6 +3695,59 @@ class SkillRouter:
                 versions.append(witness)
         return texts, versions
 
+    def named_skill_texts(
+        self, names: List[str], *, agent_name: Optional[str] = None,
+    ) -> Tuple[List[Tuple[str, str]], List[Dict[str, Any]], Dict[str, str]]:
+        """The whole text of skills a run names in code (``run(skills=[...])``).
+
+        Returns ``(sections, records, problems)``. ``sections`` holds ``(name, section)``
+        for each skill whose complete text came back, in the order named; a section is a
+        ``## Skill: <name>`` heading and the text, as ``load_skill`` serves it.
+        ``records`` holds one dict per section: ``name``, ``body``, ``hash`` and the
+        served ``skill_id``/``version_id``/``version`` when the platform sent them.
+        ``problems`` maps each name that did not come back to why: ``"not found"`` when
+        DecimalAI has no skill by that name for this organization, otherwise the reason it
+        could not serve the text.
+
+        With ``agent_name``, a skill on that agent comes at the version pinned there. No
+        size budget applies: the caller chose these skills, and each arrives whole or not
+        at all. Nothing about the run's message is sent.
+        """
+        sections: List[Tuple[str, str]] = []
+        records: List[Dict[str, Any]] = []
+        problems: Dict[str, str] = {}
+        effective_agent = agent_name or self.agent_name
+        for name in names:
+            # Never inherit an earlier fetch's hash or failure on this thread.
+            _body_hash_tls.value = None
+            _body_hash_tls.partial = None
+            _body_hash_tls.identity = None
+            _body_hash_tls.unavailable = None
+            try:
+                record = self.get_skill_body_record(name, agent_name=effective_agent)
+            except Exception as exc:  # noqa: BLE001 - one skill's failure is reported, never raised
+                logger.warning("DecimalAI: skill %r could not be fetched: %s", name, exc)
+                problems[name] = f"could not be fetched ({type(exc).__name__})"
+                continue
+            if not record:
+                problems[name] = getattr(_body_hash_tls, "unavailable", None) or "not found"
+                continue
+            body = record.get("body")
+            if _body_is_known_partial(body, record) or not (isinstance(body, str) and body.strip()):
+                problems[name] = "its text came back partial or empty"
+                continue
+            body = body.strip()
+            sections.append((name, f"## Skill: {name}\n\n{body}"))
+            served: Dict[str, Any] = {"name": name, "body": body}
+            content_hash = record.get("content_hash")
+            if isinstance(content_hash, str) and content_hash:
+                served["hash"] = content_hash
+            served.update(_served_version_identity(record))
+            if isinstance(record.get("version"), int):
+                served["version"] = record["version"]
+            records.append(served)
+        return sections, records, problems
+
     def sync_skills(
         self,
         skills: List[Dict[str, Any]],

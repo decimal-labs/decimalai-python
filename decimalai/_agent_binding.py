@@ -293,6 +293,27 @@ def _clean_names(names: Any) -> List[str]:
     return [n for n in names if isinstance(n, str) and n.strip()]
 
 
+def named_skill_list(skills: Any) -> Optional[List[str]]:
+    """``run(skills=...)`` checked: None (route as usual), or the names in order, once each.
+
+    An empty list is a run with no skills at all.
+
+    Raises:
+        ValueError: ``skills`` is a bare string, not a list, or holds a blank or non-string name.
+    """
+    if skills is None:
+        return None
+    if isinstance(skills, str) or not isinstance(skills, (list, tuple)):
+        raise ValueError("skills= takes a list of skill names, e.g. skills=['read-10-k']")
+    names: List[str] = []
+    for name in skills:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"skills= takes skill names; {name!r} is not one")
+        if name.strip() not in names:
+            names.append(name.strip())
+    return names
+
+
 def attach_prompt_records(spans: List[Any], records: Any) -> None:
     """Put each `agent_config()` prompt record on its agent's span, as attributes.
 
@@ -400,6 +421,13 @@ class AgentBinding:
     def _message(self, context: Any, agent: Any) -> Optional[str]:
         """The run's latest user message, which routing ranks the skills on. Override."""
         raise NotImplementedError
+
+    def _named_skills(self, context: Any) -> Optional[List[str]]:
+        """The skills this run named in code (``run(skills=[...])``), or None: route as usual.
+
+        A framework whose runs can name their skills overrides it; by default none can.
+        """
+        return None
 
     def _values(self, context: Any) -> Any:
         """Where this run's variables' values come from. Override."""
@@ -557,6 +585,11 @@ class AgentBinding:
         # An evaluation run (decimalai._evaluation) composes afresh: its setup is its own, so it
         # neither continues a conversation nor leaves one for the next run to keep.
         trial = active(self.name)
+        named = self._named_skills(context)
+        if named is not None and trial is not None:
+            raise ValueError(
+                "a run that names its skills (skills=) can't also be an evaluation run "
+                "(prompt_version= or exclude_skills=)")
         record = None
         if trial is not None:
             # Marked first, so a run that cannot be set up still goes out as an evaluation run.
@@ -575,6 +608,11 @@ class AgentBinding:
         # The kill switch: a later init(enabled=False) stops routing and skills
         # for agents built before it. The prompt read earlier still runs.
         switched_off = _disabled_by_init()
+        if named is not None and not switched_off:
+            # Skills picked in code: their text goes into the instructions, with no
+            # load_skill tool and no ranking, so the run's message is sent nowhere.
+            return None, {"key": key, "named": named, "query": None, "tool": False, "inject": True,
+                          "route_now": True, "unavailable": None, "evaluation": None}
         blocked = None if switched_off else self._skills_blocked(agent, tool=tool, inject=inject)
         if trial is not None and (self._keyless or switched_off or blocked):
             why = ("no API key is set: prompt versions and the agent's skills live on DecimalAI"
@@ -678,6 +716,9 @@ class AgentBinding:
         state, plan = self._begin_run(context, agent, run_key)
         if state is not None:
             return state
+        if plan.get("named") is not None:
+            fetched = await _in_thread(self._fetch_named, plan["named"])
+            return self._finish_named(run_key, plan, fetched)
         routed_result = None
         if plan["route_now"]:
             # The first run, or an agent whose menu depends on the message: this
@@ -696,6 +737,8 @@ class AgentBinding:
         state, plan = self._begin_run(context, agent, run_key)
         if state is not None:
             return state
+        if plan.get("named") is not None:
+            return self._finish_named(run_key, plan, self._fetch_named(plan["named"]))
         routed_result = None
         if plan["route_now"]:
             try:
@@ -720,6 +763,59 @@ class AgentBinding:
         raise EvaluationNotApplied(
             f"DecimalAI could not set up this evaluation run of {self.name!r} "
             f"({plan['evaluation'].override.label}): {reason}") from exc
+
+    # ── skills named in code ────────────────────────────────
+    def _fetch_named(self, names: List[str]) -> Tuple[List[Tuple[str, str]], List[Dict[str, Any]], Dict[str, str]]:
+        """``(sections, records, problems)`` for a run's named skills (see `SkillRouter.named_skill_texts`).
+
+        Raises:
+            ValueError: a name DecimalAI (keyless: the project) has no skill by. A run that
+                names a skill nobody has would otherwise read like one that ran with it.
+        """
+        if not names:
+            return [], [], {}
+        router = self._skill_router()
+        fetch = getattr(router, "named_skill_texts", None) if router is not None else None
+        if callable(fetch):
+            sections, records, problems = fetch(list(names), agent_name=self.name)
+        else:
+            sections, records, problems = [], [], {name: "DecimalAI is not available" for name in names}
+        missing = [name for name, why in problems.items() if why == "not found"]
+        if missing:
+            where = ("the project's .decimal/skills.toml lists none by that name" if self._keyless
+                     else "DecimalAI has none by that name for this agent's organization")
+            raise ValueError(
+                f"agent {self.name!r} was given skills={list(names)!r}, but {where}: "
+                f"{', '.join(repr(name) for name in missing)}")
+        return sections, records, problems
+
+    def _finish_named(self, run_key: Optional[str], plan: Dict[str, Any],
+                      fetched: Tuple[List[Tuple[str, str]], List[Dict[str, Any]], Dict[str, str]]) -> Dict[str, Any]:
+        """The state of a run whose skills were named in code: their text, no tool, no routing."""
+        sections, records, problems = fetched
+        names = [name for name, _section in sections]
+        versions = [
+            {key: record[key] for key in ("name", "hash", "skill_id", "version_id") if key in record}
+            for record in records if record.get("hash")
+        ]
+        unavailable = ("DecimalAI did not serve " + "; ".join(f"{name} ({why})" for name, why in problems.items())
+                       if problems else None)
+        state: Dict[str, Any] = {
+            "query": None, "route_now": True, "routing_id": None,
+            "prefix": "\n\n".join(section for _name, section in sections),
+            "names": names, "unavailable": unavailable, "text": None,
+            "tool": False, "tool_names": [], "cut": False, "pasted": True,
+            "run_prompt": None, "experiment": False, "evaluation": None, "run_always": None,
+            "loaded": set(), "delivered": list(names), "delivered_versions": versions,
+            # Only the skills named: not the agent's always-include ones either.
+            "always_on": False, "named": True,
+        }
+        if run_key is not None:
+            with self._lock:
+                self._runs[plan["key"]] = state
+                while len(self._runs) > _MAX_CONFIG_RUNS:
+                    self._runs.popitem(last=False)
+        return state
 
     def _compose(self, context: Any, agent: Any, run_key: Optional[str], state: Dict[str, Any]) -> str:
         """The run's instructions: the prompt, filled, then its menu. Records the run."""

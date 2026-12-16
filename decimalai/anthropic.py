@@ -208,6 +208,10 @@ class Conversation:
         """
         return Run(self._config, self, message)
 
+    def _run(self, message: Optional[str], skills: Optional[List[str]]) -> "Run":
+        """`run`, for a one-message conversation whose skills were named in code."""
+        return Run(self._config, self, message, skills=skills)
+
     @property
     def state(self) -> Optional[Dict[str, Any]]:
         """What the conversation keeps, as JSON-ready data; None before its first run.
@@ -255,10 +259,11 @@ class Run:
     """
 
     def __init__(self, config: "AnthropicAgentConfig", conversation: Conversation,
-                 message: Optional[str]) -> None:
+                 message: Optional[str], skills: Optional[List[str]] = None) -> None:
         self._config = config
         self._conversation = conversation
         self._message = message
+        self._skills = skills
         self.key = f"run_{uuid4().hex}"
         self._lock = threading.Lock()
         self._mode: Optional[str] = None
@@ -432,7 +437,7 @@ class Run:
     # ── preparing ───────────────────────────────────────────
     def _context(self) -> Dict[str, Any]:
         return {"message": self._message, "values": self._conversation._values,
-                "conversation": self._conversation}
+                "conversation": self._conversation, "skills": self._skills}
 
     def _prepare_sync(self) -> None:
         config, ctx = self._config, self._context()
@@ -745,7 +750,8 @@ class AnthropicAgentConfig(AgentBinding):
             text = getattr(self._prompt, "system_prompt", None)
         return text if text is not None else self._fallback
 
-    def run(self, message: Optional[str], *, variables: Any = None) -> Run:
+    def run(self, message: Optional[str] = None, *, variables: Any = None,
+            skills: Optional[List[str]] = None) -> Run:
         """One user message with no earlier turns, from the question to the final answer.
 
         ``support.run()`` calls no model: use it as a context manager, and inside it
@@ -758,12 +764,25 @@ class AnthropicAgentConfig(AgentBinding):
             variables: Values for the prompt's ``{{variables}}``, as attributes or
                 dict keys (``{{customer.name}}`` reads ``variables.customer.name`` or
                 ``variables["customer"]["name"]``).
+            skills: Pick this run's skills in code instead: their full text, at the
+                version pinned on the agent, follows the prompt in ``run.system``. The
+                run is not routed, so ``message`` is sent nowhere, and it gets no
+                ``load_skill`` tool (``run.tools`` is empty). ``[]`` is a run with no
+                skills. A skill DecimalAI can't serve now leaves the run without it,
+                and the record says so (``on_unavailable="fail"``: raises).
 
         Raises (when the run opens):
             MissingPromptVariable: the prompt needs a value ``variables`` lacks.
             RuntimeError: ``on_unavailable="fail"`` and DecimalAI never returned
                 this agent's skills.
+            ValueError: ``skills`` names a skill DecimalAI has none by. A ``skills``
+                that is not a list of names raises from ``support.run()`` itself.
         """
+        from ._agent_binding import named_skill_list
+
+        named = named_skill_list(skills)
+        if named is not None:
+            return Conversation(self, variables)._run(message, named)
         return Conversation(self, variables).run(message)
 
     def conversation(self, *, variables: Any = None, state: Optional[Dict[str, Any]] = None) -> Conversation:
@@ -867,6 +886,10 @@ class AnthropicAgentConfig(AgentBinding):
     def _message(self, context: Any, agent: Any) -> Optional[str]:
         message = context.get("message")
         return message.strip() or None if isinstance(message, str) else None
+
+    def _named_skills(self, context: Any) -> Optional[List[str]]:
+        named = context.get("skills") if isinstance(context, dict) else None
+        return list(named) if named is not None else None
 
     def _values(self, context: Any) -> Any:
         return context.get("values")

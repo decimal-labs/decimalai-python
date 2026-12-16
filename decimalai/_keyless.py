@@ -395,6 +395,29 @@ class KeylessSkillRouter:
                 self._loads.setdefault(scope, set()).add(name)
         return f"## Skill: {name}\n\n{body}"
 
+    def named_skill_texts(self, names: Sequence[str], *, agent_name: Optional[str] = None,
+                          ) -> Tuple[List[Tuple[str, str]], List[Dict[str, Any]], Dict[str, str]]:
+        """``run(skills=[...])`` keyless: each named skill the project lists, read from disk.
+
+        As `SkillRouter.named_skill_texts`; a name the project does not list is
+        ``"not found"``, and nothing is recorded or sent.
+        """
+        local = project_skills(self._project())
+        sections: List[Tuple[str, str]] = []
+        records: List[Dict[str, Any]] = []
+        problems: Dict[str, str] = {}
+        for name in names:
+            offer = local.get(name)
+            body = _body(offer) if offer is not None else None
+            if offer is None:
+                problems[name] = "not found"
+            elif body is None:
+                problems[name] = f"no instructions on disk ({offer.path})"
+            else:
+                sections.append((name, f"## Skill: {name}\n\n{body}"))
+                records.append({"name": name, "body": body})
+        return sections, records, problems
+
 
 _router: Optional[KeylessSkillRouter] = None
 _router_lock = threading.Lock()

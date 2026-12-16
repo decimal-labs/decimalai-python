@@ -187,6 +187,19 @@ def test_a_run_lists_the_projects_skills_reads_them_from_disk_and_asks_nothing(w
     assert "order-tracking" not in manifest(world), "nothing is added on the agent's behalf"
 
 
+def test_a_keyless_run_that_names_its_skills_reads_them_from_disk_and_asks_nothing(world):
+    add("acme/refund-policy@2")
+    own(world)
+    quiet = Quiet(world)
+    support = decimalai.agent_config("order-support", fallback=FALLBACK)
+    run = support.run(MESSAGE, skills=["refund-tone"])
+    assert run.system.startswith(FALLBACK + "\n\n## Skill: refund-tone\n\n# Refund tone")
+    assert "acme/refund-policy" not in run.system and run.tool_spec is None
+    with pytest.raises(ValueError, match="acme/order-tracking"):
+        support.run(MESSAGE, skills=["acme/order-tracking"])
+    quiet.check()
+
+
 def test_a_folder_the_project_does_not_list_is_left_out_and_named_once(world, capsys):
     write_own(world, "run-tests", "---\nname: run-tests\ndescription: Run this repo's tests.\n---\n\n"
                                   "# Run tests\n\nRun make test from the root.\n")

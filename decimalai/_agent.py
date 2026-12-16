@@ -576,13 +576,15 @@ class Run:
     """
 
     def __init__(self, config: "AgentConfig", key: str, system: str,
-                 tool_names: List[str], shown: List[str], trace_id: Optional[str] = None) -> None:
+                 tool_names: List[str], shown: List[str], trace_id: Optional[str] = None,
+                 named: bool = False) -> None:
         self._config = config
         self._key = key
         self._system = system
         self._tool_names = tool_names
         self._shown = shown
         self._trace_id = trace_id
+        self._named = named
 
     def __repr__(self) -> str:
         return f"Run(agent={self._config.name!r}, skills={self._shown!r})"
@@ -591,7 +593,9 @@ class Run:
     def system(self) -> str:
         """The system text: the prompt with its ``{{variables}}`` filled, then the skill list.
 
-        The skill list ends with one sentence naming the ``load_skill`` tool.
+        The skill list ends with one sentence naming the ``load_skill`` tool. In a run
+        that named its skills (``support.run(skills=[...])``), the named skills' full
+        text follows the prompt instead, and nothing names a tool.
         """
         return self._system
 
@@ -603,16 +607,21 @@ class Run:
         return self._trace_id
 
     @property
-    def tool_spec(self) -> Dict[str, Any]:
+    def tool_spec(self) -> Optional[Dict[str, Any]]:
         """The ``load_skill`` tool as ``{name, description, parameters}`` (JSON Schema).
 
         Translate it to your provider's tool type. Its ``name`` argument is an enum
         of the skills on this run's list when the agent's whole list fits. When the
         list was cut to fit it takes any name: the platform serves a skill of the
         agent's that the cap left off.
+
+        None for a run that named its skills (``support.run(skills=[...])``): their
+        text is already in :attr:`system`, and the model is given no tool to pick others.
         """
         from .skill_router import LOAD_SKILL_TOOL_DESCRIPTION, LOAD_SKILL_TOOL_NAME
 
+        if self._named:
+            return None
         return {
             "name": LOAD_SKILL_TOOL_NAME,
             "description": LOAD_SKILL_TOOL_DESCRIPTION,
@@ -625,6 +634,9 @@ class Run:
         Always returns text the model can act on: a skill already loaded in this
         run, an unknown name or an outage come back as a sentence.
         """
+        if self._named:
+            return ("load_skill: this run's skills were chosen for it and are already in its "
+                    "instructions. Follow those; no other skill can be loaded.")
         token = _RUN.set(self._key)
         try:
             return self._config._load_sync(str(name or "").strip())
@@ -685,7 +697,8 @@ class AgentConfig(AgentBinding):
         return text if text is not None else self._fallback
 
     def run(self, message: Optional[str] = None, *, variables: Any = None,
-            prompt_version: Optional[int] = None, exclude_skills: Optional[List[str]] = None) -> Run:
+            prompt_version: Optional[int] = None, exclude_skills: Optional[List[str]] = None,
+            skills: Optional[List[str]] = None) -> Run:
         """Start a run for one user message: route it and compose its system text.
 
         Args:
@@ -699,16 +712,32 @@ class AgentConfig(AgentBinding):
                 agent's numbers, and :attr:`Run.trace_id` names its trace.
             exclude_skills: Leave these skills off the run's list; its
                 ``load_skill`` refuses them too. Also an evaluation run.
+            skills: Pick this run's skills in code instead: their full text, at the
+                version pinned on the agent, follows the prompt in :attr:`Run.system`.
+                The run is not routed, so ``message`` is sent nowhere, and it gets no
+                ``load_skill`` tool (:attr:`Run.tool_spec` is None). ``[]`` is a run
+                with no skills. A skill DecimalAI can't serve now leaves the run
+                without it, and the record says so (``on_unavailable="fail"``: raises).
 
         Raises:
             MissingPromptVariable: the prompt needs a value ``variables`` lacks.
             RuntimeError: ``on_unavailable="fail"`` and DecimalAI never returned
                 this agent's skills.
-            ValueError: ``prompt_version`` is not a version number, or a skill name is empty.
+            ValueError: ``prompt_version`` is not a version number, a skill name is
+                empty, ``skills`` names a skill DecimalAI has none by, or ``skills`` is
+                given with ``prompt_version`` or ``exclude_skills``.
             decimalai.EvaluationNotApplied: DecimalAI could not give the run that
                 setup (an unknown version or skill, no API key, an older backend, an
                 outage); the run is not started on the served setup instead.
         """
+        from ._agent_binding import named_skill_list
+
+        named = named_skill_list(skills)
+        if named is not None:
+            if prompt_version is not None or exclude_skills:
+                raise ValueError("skills= picks a run's skills in code; it can't be combined with "
+                                 "prompt_version= or exclude_skills=")
+            return self._start(message, variables, None, named=named)
         if prompt_version is None and not exclude_skills:
             return self._start(message, variables, None)
         from . import _evaluation
@@ -751,15 +780,16 @@ class AgentConfig(AgentBinding):
         return Conversation(self, variables, state)
 
     def _start(self, message: Optional[str], variables: Any, chat: Optional["Conversation"],
-               trial: Any = None) -> Run:
+               trial: Any = None, named: Optional[List[str]] = None) -> Run:
         """One run: routed, composed (or the conversation's, reused), and its tool names."""
         key = f"run_{uuid4().hex}"
-        context = {"message": message, "values": variables, "conversation": chat}
+        context = {"message": message, "values": variables, "conversation": chat, "skills": named}
         state = self._prepare_run_sync(context, None, key)
         if state["text"] is None:
             state["text"] = self._compose(context, None, key, state)
         return Run(self, key, state["text"], list(state.get("tool_names") or []), list(state["names"]),
-                   trace_id=trial.trace_id if trial is not None else None)
+                   trace_id=trial.trace_id if trial is not None else None,
+                   named=bool(state.get("named")))
 
     # ── the seams AgentBinding asks for ─────────────────────
     def _router(self) -> Any:
@@ -771,6 +801,10 @@ class AgentConfig(AgentBinding):
     def _message(self, context: Any, agent: Any) -> Optional[str]:
         message = context.get("message")
         return message.strip() or None if isinstance(message, str) else None
+
+    def _named_skills(self, context: Any) -> Optional[List[str]]:
+        named = context.get("skills")
+        return list(named) if named is not None else None
 
     def _values(self, context: Any) -> Any:
         return context.get("values")
