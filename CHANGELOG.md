@@ -6,6 +6,8 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-17
+
 ### Added
 
 For an agent that reads private text, such as a filing reader or a contract reviewer, whose
