@@ -128,7 +128,19 @@ else
   # exit 0 was the only thing this script read. Since 2026-09-05 the gate writes a
   # verdict of pass / pass-with-skips / inconclusive / fail; only a clean `pass`
   # releases. ALLOW_GATE_SKIPS=1 is the deliberate, visible override.
-  REPORT="$(ls -1dt "$GATE_DIR"/release_gate/reports/*/release-report.json "$GATE_DIR"/release_gate/reports/*/gate/release-report.json 2>/dev/null | head -1)"
+  #
+  # The newest release-report.json, in either layout: release-gate-cleanroom (run above)
+  # writes reports/canary-<time>/gate/, a plain `make release-gate` writes reports/<time>/.
+  # A loop, not `ls -1dt … | head -1`: under `set -euo pipefail` that pipeline ended this
+  # script with no message whenever one pattern matched no file, or the list filled the
+  # pipe before `head` closed it (0.30.0, 2026-12-17: the gate passed, then a silent
+  # exit 1). A pattern that matches nothing stays literal text, and `-f` skips it.
+  REPORT=""
+  for candidate in "$GATE_DIR"/release_gate/reports/*/release-report.json \
+                   "$GATE_DIR"/release_gate/reports/*/gate/release-report.json; do
+    [[ -f "$candidate" ]] || continue
+    if [[ -z "$REPORT" || "$candidate" -nt "$REPORT" ]]; then REPORT="$candidate"; fi
+  done
   if [[ -z "$REPORT" ]]; then
     echo "ERROR: the gate wrote no release-report.json under $GATE_DIR/release_gate/reports." >&2
     exit 1
