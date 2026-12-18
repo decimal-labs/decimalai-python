@@ -78,28 +78,37 @@ gates:
   require_all_prompts_served: true
 
 # A warm spare, gate-checked on the same cron so it is known-good on the day it
-# is needed rather than discovered broken at that moment. Verified live 2026-09-05:
-# +88.46 pts, 26 cases, judged, every prompt served, outputs intact.
+# is needed rather than discovered broken at that moment.
+# RE-PINNED 2026-12-18: the previous spare, `sickn33-hig-patterns`, left the registry
+# (404 since mid-December). This one verified live 2026-12-18: +88 pts, 25 cases,
+# judged, every prompt served, at least one case flipped to pass, MIT licence,
+# safety checks passed.
 # Pinned by identity for the same reason the demo skill is: falling through to a
 # slug that still resolves but is now something else is worse than falling over.
-fallback_slug: sickn33-hig-patterns
-fallback_author_display_name: sickn33
+fallback_slug: bybren-llc-rls-patterns
+fallback_author_display_name: bybren-llc
 fallback_source_type: github_import
 
 # HONESTY BUDGET — figures the notebook is allowed to quote about the registry
 # ITSELF (cell 0.6). Recomputed by the cron, because a number about how much
 # evidence we withhold is exactly the number that must not go stale.
 registry_disclosure:
-  measured_public_skills: 51566
-  graded_cases: 1157431
-  cases_withheld_pct: 12.6
-  platform_cases_withheld_pct: 56.6
-  github_import_cases_withheld_pct: 0.7
-  as_of: "2026-09-04"
+  # Refreshed 2026-12-18 (`--disclosure --sample 400`, seed 20261218): the two counts and the
+  # platform arm are exact (the platform's 329 measured skills were all read); the overall and
+  # github-import shares are estimates from 400 sampled imports, ±0.7 and ±0.8 pts.
+  measured_public_skills: 43159
+  graded_cases: 972478
+  cases_withheld_pct: 0.3
+  platform_cases_withheld_pct: 43.7
+  github_import_cases_withheld_pct: 0.0
+  as_of: "2026-12-18"
 
   # How far these may drift before the cron calls it. The two counts are
-  # recomputed EXACTLY from the listing and only ever grow, so their tolerance is
-  # a percentage of themselves.
+  # recomputed EXACTLY from the listing, so their tolerance is a percentage of
+  # themselves. They do NOT only grow: when an imported skill's GitHub source
+  # changes, its new version starts untested and leaves the measured listing
+  # until it is re-tested (Nov–Dec 2026: roughly 1,500–3,500 skills a week, with
+  # almost no re-testing since mid-November), so expect them to fall between refreshes.
   #
   # The three withheld percentages are ESTIMATED from a per-source sample: the
   # only place a withheld prompt is visible is the ~50KB per-skill /benchmark

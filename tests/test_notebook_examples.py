@@ -584,7 +584,12 @@ def test_notebook_quotes_no_manifest_figures_outside_the_fallback():
         for key, value in disclosure.items()
         if isinstance(value, (int, float)) and not isinstance(value, bool)
     }
-    leaked = [f"registry_disclosure.{k} ({v})" for k, v in figures.items() if str(v) in outside]
+    # Whole numbers only: a plain substring test read the "0.0" inside `100.0 * passed / total`
+    # as a leaked `github_import_cases_withheld_pct: 0.0` (2026-12-18).
+    def quoted(value) -> bool:
+        return re.search(rf"(?<![\d.]){re.escape(str(value))}(?![\d])", outside) is not None
+
+    leaked = [f"registry_disclosure.{k} ({v})" for k, v in figures.items() if quoted(v)]
     assert not leaked, (
         "the notebook prints a figure it should be fetching: "
         + ", ".join(leaked)
