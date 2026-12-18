@@ -6,6 +6,15 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `decimalai skills add` with a name no registry skill matches now points to
+  `decimalai skills search <words>`. Its hint used to name only `decimalai skills list`, which
+  needs an API key, so someone trying DecimalAI without an account was sent to a dead end.
+- A run with no API key that loads a skill through Microsoft Agent Framework's or Strands' own
+  loader no longer warns that "the activation is dropped". Without a key nothing is traced, so
+  there was nothing to fix, and the warning's advice needed a key.
+
 ## [0.30.0] — 2026-12-17
 
 ### Added

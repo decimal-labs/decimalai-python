@@ -495,6 +495,16 @@ def record(load: Load, *, loads: Optional[NativeLoads] = None,
         logger.debug("native load: could not record %s", activation.name, exc_info=True)
         return activation
     framework = load.framework or "a native loader"
+    from . import _config
+
+    if _config._keyless():
+        # No key and no init(): nothing in this process is ever traced, so there is no
+        # trace to have missed, and the warning's fix (instrumentation) needs a key.
+        # Said on every keyless Microsoft Agent Framework or Strands run, it read as an
+        # error to people trying DecimalAI before making an account (audit 2026-12-18).
+        logger.debug("native load: keyless, %s's load of %s is not recorded",
+                     framework, activation.name)
+        return activation
     with _warned_lock:
         first = framework not in _warned_no_carrier
         _warned_no_carrier.add(framework)

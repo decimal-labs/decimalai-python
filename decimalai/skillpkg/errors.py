@@ -398,8 +398,9 @@ class SkillNotFoundError(UnavailableError):
 
     code = "not_found"
     fix = (
-        "check the spelling, or pass the skill's url_slug or id; `decimalai skills list` "
-        "shows your organization's skills"
+        "check the spelling, or pass the skill's url_slug or id; `decimalai skills search <words>` "
+        "finds registry skills, and with an API key `decimalai skills list` shows your "
+        "organization's skills"
     )
 
 

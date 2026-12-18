@@ -408,6 +408,19 @@ class TestRecord:
         warnings = [r for r in caplog.records if "no trace is open" in r.getMessage()]
         assert len(warnings) == 1 and "strands" in warnings[0].getMessage()
 
+    def test_keyless_says_nothing(self, caplog, monkeypatch):
+        # No key and no init(): there is no trace to miss, and the warning's advice needs
+        # a key, so a no-account Strands or Microsoft Agent Framework run stays quiet.
+        monkeypatch.setattr(cfg, "_config", None)
+        monkeypatch.setattr(cfg, "_client", None)
+        for name in cfg._API_KEY_ENV_VARS:
+            monkeypatch.delenv(name, raising=False)
+        caplog.set_level(logging.WARNING, logger="decimalai.native")
+        got = record(Load(framework="strands", name="acme-refund-policy",
+                          text=_skill_md(BODY_V1)), index=_index())
+        assert got.version_id == V1
+        assert not [r for r in caplog.records if "no trace is open" in r.getMessage()]
+
     def test_a_resolver_failure_never_reaches_the_agent(self, monkeypatch):
         monkeypatch.setattr(_native, "resolve", lambda *a, **k: 1 / 0)
         assert record(Load(name="x", text="y"), loads=NativeLoads()) is None

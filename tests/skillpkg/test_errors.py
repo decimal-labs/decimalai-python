@@ -152,8 +152,9 @@ FIXES = {
     ),
     "UnavailableError": "check the reference and your API key (`DECIMAL_API_KEY`), then retry",
     "SkillNotFoundError": (
-        "check the spelling, or pass the skill's url_slug or id; `decimalai skills list` "
-        "shows your organization's skills"
+        "check the spelling, or pass the skill's url_slug or id; `decimalai skills search <words>` "
+        "finds registry skills, and with an API key `decimalai skills list` shows your "
+        "organization's skills"
     ),
     "AmbiguousRefError": "pass the full registry name (`owner/name`) or the skill's id",
     "SkillWithheldError": (
