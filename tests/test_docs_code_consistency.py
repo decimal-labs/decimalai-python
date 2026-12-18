@@ -111,7 +111,8 @@ def test_ci_langchain_matrix_tests_the_declared_floor():
 
 #: The `decimalai skills` verbs of the package manager.
 SKILLS_VERBS = {"add", "install", "update", "remove", "status", "verify", "migrate", "pull",
-                "list", "sync", "scan", "review", "benchmark", "push"}
+                "list", "sync", "scan", "review", "benchmark", "push",
+                "search"}  # decimalai/cli/skills_pm.py: @click.command("search")
 
 
 def _sdk_sources() -> str:
