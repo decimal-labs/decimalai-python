@@ -8,6 +8,8 @@ and patch releases are fixes.
 
 ### Fixed
 
+- `decimalai eval push` reports malformed `--score` values as one-line errors before
+  creating a client, instead of raising a traceback.
 - `decimalai skills add` with a name no registry skill matches now points to
   `decimalai skills search <words>`. Its hint used to name only `decimalai skills list`, which
   needs an API key, so someone trying DecimalAI without an account was sent to a dead end.
