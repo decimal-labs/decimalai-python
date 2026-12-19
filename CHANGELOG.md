@@ -6,8 +6,22 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Added
+
+- `decimalai skills add <skill> --files` writes a skill into a project that is connected to
+  DecimalAI: its folder in `.agents/skills/`, which Cursor, Codex, Copilot and Claude Code
+  (`claude --plugin-dir .agents`) read, and its entries in `.decimal/skills.toml` and
+  `.decimal/skills.lock`. It uses your API key, so your organization's private skills are
+  found. Once a project was connected (it has `.decimal/link.toml`), `skills add` only added
+  the skill to the agent on DecimalAI and wrote no files, so the one way to get a team's
+  private skill into those tools was an undocumented Python call. `--files` changes no agent on
+  DecimalAI unless `--to-agent` is given too; with it, the command does both.
+
 ### Fixed
 
+- `decimalai skills remove` in a connected project says an agent keeps the skill on DecimalAI
+  only when that agent was given it. It said so for every agent of the project, including ones
+  that never had the skill.
 - `decimalai skills add` with a name no registry skill matches now points to
   `decimalai skills search <words>`. Its hint used to name only `decimalai skills list`, which
   needs an API key, so someone trying DecimalAI without an account was sent to a dead end.
