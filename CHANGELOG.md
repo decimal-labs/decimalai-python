@@ -6,6 +6,8 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+## [0.31.0] — 2026-12-20
+
 ### Added
 
 - `decimalai skills add <skill> --files` writes a skill into a project that is connected to
@@ -25,6 +27,13 @@ and patch releases are fixes.
   `link.toml` with the skill. A decimalai older than this one that rewrites `link.toml` (a new
   agent's first keyed run, or `skills add` or `skills sync` to an agent) drops the table, and
   the message comes back until `skills add <skill> --files` is run again.
+
+### Changed
+
+- Traces waiting to be sent are capped at 1,000. If DecimalAI can't be reached for long enough
+  to fill that, new traces are dropped instead of being held in memory without limit:
+  `decimalai.export_status().dropped` counts them, and a warning is logged when drops start and
+  every 100 drops after. Set `DECIMAL_MAX_EXPORT_QUEUE_SIZE` to change the cap.
 
 ### Fixed
 
