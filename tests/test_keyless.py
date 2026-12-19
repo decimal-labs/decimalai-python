@@ -852,7 +852,16 @@ def test_an_agent_that_connects_later_is_not_given_a_files_skill(world, monkeypa
     link = keyless.read_link(None)
     assert link["assigned"]["billing"] == {"acme/refund-policy": "2"}
     assert link["files_only"] == {"acme/order-tracking": True}, "connecting keeps the record"
-    err = capsys.readouterr().err
-    assert "copied acme/refund-policy v2 onto it" in err and "order-tracking" not in err
+    assert ("copied acme/refund-policy v2 onto it. Left out acme/order-tracking, which is in the "
+            "project for coding tools only (added with --files); to give it to this agent: "
+            "`decimalai skills add acme/order-tracking --to-agent billing`. From now on"
+            ) in capsys.readouterr().err, "a listed skill that is missing is explained"
     decimalai.agent_config("billing")
     assert capsys.readouterr().err == "", "and its start does not ask for it"
+
+
+def test_several_skills_left_out_are_named_together():
+    assert keyless._left_out("billing", ["acme/house-style", "acme/order-tracking"]) == (
+        "Left out acme/house-style, acme/order-tracking, which are in the project for coding tools "
+        "only (added with --files); to give one to this agent: `decimalai skills add <name> "
+        "--to-agent billing`. ")

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shlex
 import sys
 import threading
 from collections import OrderedDict
@@ -1001,7 +1002,9 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
         return
     usable = link if link and not link.get("damaged") else {}
     files = _files_only(usable)
-    wanted = {name: want for name, want in _wanted(project).items() if name not in files}
+    every = _wanted(project)
+    wanted = {name: want for name, want in every.items() if name not in files}
+    left_out = sorted(name for name in every if name in files)
     own = _own(project)
     done: Dict[str, str] = {}
     labels: List[str] = []
@@ -1030,12 +1033,27 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
                           files_only=files)
     if changed:
         copied = f"copied {', '.join(labels)} onto it. " if labels else ""
+        copied += _left_out(agent_name, left_out)
         _say(f"connected agent {agent_name!r} to your DecimalAI workspace: {copied}From now on "
              "its skills live on DecimalAI: change them in the dashboard or with `decimalai "
              f"skills add`; editing {project.rel(project.manifest_path)} no longer changes them. "
              f"Wrote {project.rel(link_path(project))}: commit it.")
     _say_edited(project, agent_name, wanted)
     _say_failed(agent_name, failed)
+
+
+def _left_out(agent_name: str, names: Sequence[str]) -> str:
+    """The connect message's sentence on the skills it did not copy because ``--files`` put
+    them in the project for coding tools, so a listed skill that is missing is explained."""
+    if not names:
+        return ""
+    if len(names) == 1:
+        return (f"Left out {names[0]}, which is in the project for coding tools only (added with "
+                f"--files); to give it to this agent: `decimalai skills add {shlex.quote(names[0])} "
+                f"--to-agent {shlex.quote(agent_name)}`. ")
+    return (f"Left out {', '.join(names)}, which are in the project for coding tools only (added "
+            "with --files); to give one to this agent: `decimalai skills add <name> --to-agent "
+            f"{shlex.quote(agent_name)}`. ")
 
 
 def _check(project: Any, agent_name: str, link: Dict[str, Any]) -> None:
