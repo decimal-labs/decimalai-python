@@ -795,3 +795,64 @@ def test_each_connected_agent_is_named_on_its_own_start(world, monkeypatch, caps
     err = capsys.readouterr().err
     assert "agent 'billing' gets its skills from DecimalAI" in err
     assert "agent 'order-support' gets its skills from DecimalAI" in err
+
+
+# ── skills put in the project for coding tools: `skills add --files` ────────────
+#
+# In a connected project `--files` writes a skill into .agents/skills and skills.toml for
+# Claude Code, Cursor, Codex and Copilot, and gives no agent it. Each keyed start used to
+# name it as missing, and the advice, followed, gave it to the production agent.
+
+
+def add_files(monkeypatch, ref):
+    """`decimalai skills add <ref> --files`, with no key in the environment (public skills)."""
+    from click.testing import CliRunner
+
+    from decimalai.cli.main import cli
+
+    with monkeypatch.context() as m:
+        m.delenv("DECIMAL_API_KEY", raising=False)
+        result = CliRunner().invoke(cli, ["skills", "add", ref, "--files"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+
+
+def test_a_skill_added_with_files_after_connecting_is_not_asked_for(world, monkeypatch, capsys):
+    workspace = connected(world, monkeypatch, capsys)
+    add_files(monkeypatch, "acme/order-tracking")
+    assert '"acme/order-tracking" = "latest"' in manifest(world)
+    before = (world.project / ".decimal/link.toml").read_bytes()
+    capsys.readouterr()
+    decimalai.agent_config("order-support", fallback=FALLBACK)
+    assert capsys.readouterr().err == ""
+    untouched(world, workspace, before)
+
+
+def test_a_files_skill_the_agent_has_at_another_version_is_not_named(world, monkeypatch, capsys):
+    """The file's version is the coding tools'; the agent's is set on DecimalAI."""
+    world.registry.add_skill("acme/house-style", versions=2, description="How Acme writes to customers.")
+    connected(world, monkeypatch, capsys)
+    add_files(monkeypatch, "acme/house-style@1")
+    # What `skills add acme/house-style@1 --files --to-agent order-support` records once assigned.
+    keyless.record(_project(world), agent_name="order-support", assigned={"acme/house-style": "1"})
+    add_files(monkeypatch, "acme/house-style@2")
+    capsys.readouterr()
+    decimalai.agent_config("order-support")
+    assert capsys.readouterr().err == ""
+
+
+def test_an_agent_that_connects_later_is_not_given_a_files_skill(world, monkeypatch, capsys):
+    workspace = connected(world, monkeypatch, capsys)
+    add_files(monkeypatch, "acme/order-tracking")
+    workspace.assign_error = None
+    capsys.readouterr()
+    decimalai.agent_config("billing", fallback=FALLBACK)
+    policy = lock_entry(world, "acme/refund-policy")
+    assert workspace.assigned == [(f"/api/v1/agents/billing/skills/{policy['skill_id']}",
+                                   {"pin_version_id": policy["version_id"]})]
+    link = keyless.read_link(None)
+    assert link["assigned"]["billing"] == {"acme/refund-policy": "2"}
+    assert link["files_only"] == {"acme/order-tracking": True}, "connecting keeps the record"
+    err = capsys.readouterr().err
+    assert "copied acme/refund-policy v2 onto it" in err and "order-tracking" not in err
+    decimalai.agent_config("billing")
+    assert capsys.readouterr().err == "", "and its start does not ask for it"

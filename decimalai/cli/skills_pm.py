@@ -336,17 +336,20 @@ def _python_step(project: Any, question: str) -> None:
         click.echo(f"    {_FRAMEWORK_DOCS}")
 
 
-def _next_steps(project: Any, change: Any, base_url: str, *, python: bool = True) -> None:
+def _next_steps(project: Any, change: Any, base_url: str, *, python: bool = True,
+                link: bool = False) -> None:
     """What to commit, then how to try the skill, with nothing but this text to go on.
 
     ``python=False`` leaves out the agent_config() example: in a connected project an
-    agent's skills come from DecimalAI, not from these files.
+    agent's skills come from DecimalAI, not from these files. ``link``: the command
+    changed ``.decimal/link.toml`` too.
     """
     from .main import _dashboard_url
 
+    files = ".decimal/skills.toml, .decimal/skills.lock" + (
+        ", .decimal/link.toml and .agents/" if link else " and .agents/")
     click.echo("")
-    click.echo("  Commit .decimal/skills.toml, .decimal/skills.lock and .agents/; CI and "
-               "Docker run `decimalai skills install --frozen`.")
+    click.echo(f"  Commit {files}; CI and Docker run `decimalai skills install --frozen`.")
 
     name = change.skill or change.install_name
     skill_id = _skill_id(project, change.install_name)
@@ -428,7 +431,9 @@ def skills_add(ref, yes, force, no_install, files, agent_name, directory, api_ke
     .decimal/skills.toml and .decimal/skills.lock. Cursor, Codex, Copilot and other coding
     agents read that folder, and Claude Code loads it with --plugin-dir, so this is how
     they get your organization's private skills: with an API key, the registry finds them.
-    It changes no agent on DecimalAI unless --to-agent is given too.
+    It changes no agent on DecimalAI unless --to-agent is given too. In a connected
+    project, .decimal/link.toml records the skill as one for coding tools: agent_config()
+    does not ask for it, and an agent that connects later is not given it.
 
     A skill whose safety review has not cleared it (caution, unreviewed) is asked about
     on a terminal and refused without one, unless --yes. Blocked skills are refused.
@@ -461,7 +466,7 @@ def _add(ref: str, *, yes: bool, force: bool, no_install: bool, files: bool,
                                    "DecimalAI; set DECIMAL_API_KEY to add a skill to it")
         _add_to_project(project, ref, yes=yes, force=force, no_install=no_install,
                         directory=directory, api_key=api_key, base_url=base_url,
-                        connected=bool(link), agents=agents, to_agent=agent_name)
+                        connected=bool(link), agents=agents, to_agent=agent_name, files=True)
         return
     target = agent_name
     if target is None and link:
@@ -478,16 +483,18 @@ def _add(ref: str, *, yes: bool, force: bool, no_install: bool, files: bool,
         return
     _add_to_project(project, ref, yes=yes, force=force, no_install=no_install,
                     directory=directory, api_key=api_key, base_url=base_url,
-                    connected=bool(link), agents=agents, to_agent=None)
+                    connected=bool(link), agents=agents, to_agent=None, files=False)
 
 
 def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_install: bool,
                     directory: Optional[str], api_key: Optional[str], base_url: str,
-                    connected: bool, agents: List[str], to_agent: Optional[str]) -> None:
+                    connected: bool, agents: List[str], to_agent: Optional[str],
+                    files: bool) -> None:
     """``decimalai skills add`` into the project's files: before the project is connected,
     and with --files in any project. ``agents`` are the connected project's agents, which
-    this leaves alone; ``to_agent`` (--to-agent with --files) also gets the skill."""
-    from .. import _authored, skillpkg
+    this leaves alone; ``to_agent`` (--to-agent with --files) also gets the skill. With
+    ``files`` in a connected project, link.toml records the skill as one for coding tools."""
+    from .. import _authored, _keyless, skillpkg
 
     name = ref.strip()
     if not force and _authored.is_own_folder(project, name):
@@ -516,10 +523,18 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
         elif agents:
             _agents_unchanged(project, name, agents)
         return
+    link_file = _keyless.link_path(project)
+    link_before = link_file.read_bytes() if link_file.is_file() else None
     result = skillpkg.add(ref, yes=yes, force=force, no_install=no_install,
                           directory=directory, api_key=api_key or None, base_url=base_url,
                           **_gate())
     _print_result(result)
+    if result.ok and files and connected:
+        # The project's agents get their skills from DecimalAI, so this one is for coding
+        # tools: link.toml records it, and no agent's start asks for it unless it is named.
+        _keyless.record(project, files_only=sorted(
+            {c.skill for c in result.changes
+             if getattr(c, "skill", None) and c.action not in ("remove", "unlisted")}))
     if result.ok and to_agent is not None:
         _add_to_agent(project, ref, to_agent, yes=yes, api_key=api_key, base_url=base_url,
                       connected=False)
@@ -527,7 +542,9 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
         _agents_unchanged(project, name, agents)
     added = next((c for c in result.changes if getattr(c, "action", None) == "add"), None)
     if result.ok and added is not None:
-        _next_steps(project, added, base_url, python=not connected)
+        link_after = link_file.read_bytes() if link_file.is_file() else None
+        _next_steps(project, added, base_url, python=not connected,
+                    link=link_after != link_before)
     _exit(result)
 
 
@@ -938,6 +955,9 @@ def skills_remove(name, force, directory):
     if result.ok and result.changes:
         still(name, *(getattr(c, "skill", None) for c in result.changes),
               *(getattr(c, "install_name", None) for c in result.changes))
+        gone = {name, *(getattr(c, "skill", None) for c in result.changes)} - {None}
+        if gone & _keyless._files_only(link):
+            _keyless.record(project, removed=sorted(gone))
     _exit(result)
 
 

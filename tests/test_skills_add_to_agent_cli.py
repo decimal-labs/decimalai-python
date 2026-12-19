@@ -249,7 +249,6 @@ def test_files_writes_a_private_skill_into_a_connected_project_and_changes_no_ag
     house = registry.add_skill("acme/house-style", org=OWNER_ORG, public=False,
                                description="How Acme writes to customers.")
     connect_recorded(project, url=registry.url)
-    link = (project.state_dir / "link.toml").read_text()
     result = run("add", "acme/house-style", "--files", key=OWNER_KEY, url=registry.url)
     assert result.exit_code == 0, result.output
     assert (project.skills_root / "acme-house-style" / "SKILL.md").is_file()
@@ -257,12 +256,74 @@ def test_files_writes_a_private_skill_into_a_connected_project_and_changes_no_ag
     assert house.skill_id in (project.state_dir / "skills.lock").read_text()
     assert "added acme/house-style v1 as .agents/skills/acme-house-style" in result.output
     assert platform["assigned"] == [] and platform["synced"] == [], "no agent was changed"
-    assert (project.state_dir / "link.toml").read_text() == link
+    link = _keyless.read_link(project)
+    assert link["assigned"] == {"order-support": {}}, "nor recorded as given anything"
     assert ("agent 'order-support' on DecimalAI is unchanged (this project is connected: "
             ".decimal/link.toml). To add the skill to it too: decimalai skills add "
             "acme/house-style --to-agent order-support") in result.output
     assert "claude --plugin-dir" in result.output
     assert "agent_config(" not in result.output, "a connected agent's skills come from DecimalAI"
+
+
+def test_files_records_the_skill_in_the_link_as_one_for_coding_tools(project, registry, platform):
+    """So the agent's starts don't ask for it: the project lists it, and no agent was given it."""
+    connect_recorded(project, url=registry.url)
+    result = run("add", "acme/order-tracking", "--files", key=OWNER_KEY, url=registry.url)
+    assert result.exit_code == 0, result.output
+    link = _keyless.read_link(project)
+    assert link["files_only"] == {"acme/order-tracking": True}
+    assert (link["agents"], link["assigned"]) == (["order-support"], {"order-support": {}})
+    assert ("Commit .decimal/skills.toml, .decimal/skills.lock, .decimal/link.toml and .agents/"
+            in result.output), "teammates' agents ask for it until link.toml is committed"
+
+
+def test_files_with_to_agent_records_it_too_so_the_other_agents_are_not_asked(
+        project, registry, platform, capsys):
+    connect_recorded(project, url=registry.url, agents=("billing", "order-support"))
+    result = run("add", "acme/order-tracking", "--files", "--to-agent", "billing",
+                 key=OWNER_KEY, url=registry.url)
+    assert result.exit_code == 0, result.output
+    link = _keyless.read_link(project)
+    assert link["files_only"] == {"acme/order-tracking": True}
+    assert link["assigned"] == {"billing": {"acme/order-tracking": "latest"}, "order-support": {}}
+    _keyless._reset()
+    _keyless._check(project, "order-support", link)
+    assert "which it was not given" not in capsys.readouterr().err
+
+
+def test_adding_to_the_agent_later_keeps_the_files_record(project, registry, platform):
+    connect_recorded(project, url=registry.url)
+    assert run("add", "acme/order-tracking", "--files", key=OWNER_KEY, url=registry.url).exit_code == 0
+    result = run("add", "refund-tone", key="dai_sk_test")
+    assert result.exit_code == 0, result.output
+    link = _keyless.read_link(project)
+    assert link["assigned"]["order-support"] == {"refund-tone": "authored"}
+    assert link["files_only"] == {"acme/order-tracking": True}, "rewriting the link keeps it"
+
+
+def test_files_again_records_a_skill_an_older_decimalai_dropped_from_the_link(
+        project, registry, platform):
+    connect_recorded(project, url=registry.url)
+    assert run("add", "acme/order-tracking", "--files", key=OWNER_KEY, url=registry.url).exit_code == 0
+    connect_recorded(project, url=registry.url)  # rewritten by a decimalai without the table
+    again = run("add", "acme/order-tracking", "--files", key=OWNER_KEY, url=registry.url)
+    assert again.exit_code == 0, again.output
+    assert _keyless.read_link(project)["files_only"] == {"acme/order-tracking": True}
+
+
+def test_remove_takes_a_files_skill_out_of_the_link(project, registry, platform):
+    registry.add_skill("acme/house-style", description="How Acme writes to customers.")
+    connect_recorded(project, url=registry.url)
+    for ref in ("acme/order-tracking", "acme/house-style"):
+        assert run("add", ref, "--files", key=OWNER_KEY, url=registry.url).exit_code == 0
+    result = run("remove", "acme/order-tracking")
+    assert result.exit_code == 0, result.output
+    assert "keeps it" not in result.output, "no agent was given it"
+    assert _keyless.read_link(project)["files_only"] == {"acme/house-style": True}
+    assert run("remove", "acme-house-style").exit_code == 0
+    link = _keyless.read_link(project)
+    assert "files_only" not in link, "the last one out takes the table with it"
+    assert (link["agents"], link["assigned"]) == (["order-support"], {"order-support": {}})
 
 
 def test_files_without_a_key_finds_public_skills_only(project, registry):
@@ -342,3 +403,18 @@ def test_remove_names_only_the_agents_that_were_given_the_skill(project, registr
     assert "removed acme/order-tracking" in result.output
     assert "agent billing keeps it on DecimalAI" in result.output
     assert "order-support" not in result.output, "it was never given the skill"
+
+
+def test_files_in_a_project_connected_by_0_24_records_no_agent_as_given_it(
+        project, registry, platform):
+    """A 0.24 link records nothing per agent: what the project listed is read as what was
+    copied. A skill --files put in the project afterwards was never copied."""
+    connect(project, url=registry.url)
+    added = run("add", "acme/order-tracking", "--files", key=OWNER_KEY, url=registry.url)
+    assert added.exit_code == 0, added.output
+    link = _keyless.read_link(project)
+    assert link["files_only"] == {"acme/order-tracking": True}
+    assert link["assigned"] == {"order-support": {}}
+    result = run("remove", "acme-order-tracking")
+    assert result.exit_code == 0, result.output
+    assert "keeps it" not in result.output, "agent order-support never had it"

@@ -22,6 +22,9 @@ workspace and what was copied. From then on the agent's list lives on DecimalAI:
 dashboard and ``decimalai skills add`` change it, and a run never does. A later keyed
 start reads only local files and says when the project disagrees with what was copied
 (an entry added to ``skills.toml`` by hand, a skill you wrote edited since its upload).
+A registry skill ``decimalai skills add --files`` wrote into a connected project is for
+coding tools: ``link.toml`` records it under ``[files_only]``, a start does not compare
+it with the agent, and an agent that connects later is not given it.
 A run with no key in that project raises (:func:`check_link`) rather than quietly running
 keyless: that file, committed, is what protects a production deploy that lost its key.
 The prompt in the code is never saved to DecimalAI: a saved prompt overrides the
@@ -37,7 +40,7 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
 from . import _authored
@@ -581,20 +584,33 @@ def _uploaded(link: Optional[Mapping[str, Any]]) -> Dict[str, str]:
     return {k: v for k, v in table.items() if isinstance(k, str) and isinstance(v, str)}
 
 
+def _files_only(link: Optional[Mapping[str, Any]]) -> Set[str]:
+    """The ``[files_only]`` table: registry skills ``decimalai skills add --files`` wrote into
+    the connected project for coding tools. An agent has one only if it was named."""
+    table = (link or {}).get("files_only")
+    if not isinstance(table, dict):
+        return set()
+    return {k for k, v in table.items() if isinstance(k, str) and v is not False}
+
+
 def _record_of(project: Any, link: Mapping[str, Any], agent_name: str) -> Dict[str, str]:
     """An agent's record, or for a 0.24 link (none kept) what the project lists now: that
-    link assigned everything its file listed, so nothing in it is news."""
+    link assigned everything its file listed, so nothing in it is news. A skill ``--files``
+    put in the project since was not assigned."""
     if _has_record(link, agent_name):
         return _assigned(link, agent_name)
-    record = {name: want.spec for name, want in _wanted(project).items()}
+    skip = _files_only(link)
+    record = {name: want.spec for name, want in _wanted(project).items() if name not in skip}
     record.update({name: AUTHORED for name in _authored.listed(project)})
     return record
 
 
 def _write_link(project: Any, *, url: str, identity: Mapping[str, Optional[str]],
                 agents: Sequence[str], assigned: Mapping[str, Mapping[str, str]],
-                uploaded: Optional[Mapping[str, str]] = None) -> bool:
-    """Write ``.decimal/link.toml``; True when its bytes changed."""
+                uploaded: Optional[Mapping[str, str]] = None,
+                files_only: Iterable[str] = ()) -> bool:
+    """Write ``.decimal/link.toml``; True when its bytes changed. Every caller passes on
+    what the file holds, ``[files_only]`` included: a table left out is a table lost."""
     from .skillpkg.manifest import _quote
 
     lines = [
@@ -628,6 +644,17 @@ def _write_link(project: Any, *, url: str, identity: Mapping[str, Optional[str]]
         ]
         for name, digest in sorted(uploaded.items()):
             lines.append(f"{_quote(name)} = {_quote(digest)}")
+    files = sorted(set(files_only))
+    if files:
+        lines += [
+            "",
+            "# Skills `decimalai skills add --files` wrote into this project for coding tools",
+            "# (Claude Code, Cursor, Codex, Copilot). An agent gets one only when it is named",
+            "# with --to-agent: agent_config() does not ask for them, and an agent that connects",
+            "# later is not given them. `decimalai skills remove` takes one out.",
+            "[files_only]",
+        ]
+        lines += [f"{_quote(name)} = true" for name in files]
     data = ("\n".join(lines) + "\n").encode("utf-8")
     path = link_path(project)
     if path.is_file() and path.read_bytes() == data:
@@ -639,9 +666,12 @@ def _write_link(project: Any, *, url: str, identity: Mapping[str, Optional[str]]
 
 def record(project: Any, *, agent_name: Optional[str] = None,
            assigned: Optional[Mapping[str, str]] = None,
-           uploaded: Optional[Mapping[str, str]] = None) -> bool:
+           uploaded: Optional[Mapping[str, str]] = None,
+           files_only: Iterable[str] = (), removed: Iterable[str] = ()) -> bool:
     """Add to a connected project's link file what a ``decimalai skills`` command just did:
-    skills it gave ``agent_name``, and the instructions it uploaded. False (nothing written)
+    skills it gave ``agent_name``, the instructions it uploaded, the registry skills
+    ``skills add --files`` wrote into the project (``files_only``), and the ones ``skills
+    remove`` took out of it (``removed``, which leave that table). False (nothing written)
     when the project is not connected or its link file cannot be read."""
     link = read_link(project)
     if not link or link.get("damaged"):
@@ -649,12 +679,16 @@ def record(project: Any, *, agent_name: Optional[str] = None,
     agents = [a for a in link.get("agents") or [] if isinstance(a, str)]
     if agent_name and agent_name not in agents:
         agents.append(agent_name)
-    table = {a: _record_of(project, link, a) for a in agents}
+    files = (_files_only(link) | set(files_only)) - set(removed)
+    # A 0.24 link's agents are read as given what the project lists: not what --files put there.
+    view = {**link, "files_only": dict.fromkeys(files, True)}
+    table = {a: _record_of(project, view, a) for a in agents}
     if agent_name and assigned:
         table[agent_name] = {**table.get(agent_name, {}), **assigned}
     identity = {key: link.get(key) for key in ("org_id", "org_slug", "workspace_id")}
     return _write_link(project, url=link.get("base_url") or base_url(), identity=identity,
-                       agents=agents, assigned=table, uploaded={**_uploaded(link), **(uploaded or {})})
+                       agents=agents, assigned=table, uploaded={**_uploaded(link), **(uploaded or {})},
+                       files_only=files)
 
 
 # ── the first keyed run ──────────────────────────────────────────────────────
@@ -705,7 +739,9 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
     time (the agent is not in ``.decimal/link.toml`` yet) it copies the project's list
     onto the agent: each registry skill is assigned at the version the lock pins (a
     ``"latest"`` entry follows the latest), and each skill you wrote (``[authored]``) is
-    uploaded to the organization, not published, and added to the agent. It then records
+    uploaded to the organization, not published, and added to the agent. A skill
+    ``decimalai skills add --files`` put in the project for coding tools (the link's
+    ``[files_only]``) is not copied, and later starts do not ask for it. It then records
     the agent, the key's organization and workspace, and what it copied in
     ``.decimal/link.toml``. From then on the agent's skills live on DecimalAI: every later
     keyed start reads local files only, makes no request, changes nothing, and says once
@@ -963,7 +999,9 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
     if link and not link.get("damaged") and _elsewhere(link, url, identity):
         _leave_elsewhere(project, link, url, identity)
         return
-    wanted = _wanted(project)
+    usable = link if link and not link.get("damaged") else {}
+    files = _files_only(usable)
+    wanted = {name: want for name, want in _wanted(project).items() if name not in files}
     own = _own(project)
     done: Dict[str, str] = {}
     labels: List[str] = []
@@ -982,14 +1020,14 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
                 done.update(assigned)
                 labels += said
                 failed += refused
-    usable = link if link and not link.get("damaged") else {}
     agents = list(usable.get("agents") or []) if isinstance(usable.get("agents"), list) else []
     agents = [a for a in agents if isinstance(a, str)]
     assigned_all = {a: _record_of(project, usable, a) for a in agents}
     assigned_all[agent_name] = done
     kept = {key: identity.get(key) or usable.get(key) for key in ("org_id", "org_slug", "workspace_id")}
     changed = _write_link(project, url=url, identity=kept, agents=[*agents, agent_name],
-                          assigned=assigned_all, uploaded={**_uploaded(usable), **uploaded})
+                          assigned=assigned_all, uploaded={**_uploaded(usable), **uploaded},
+                          files_only=files)
     if changed:
         copied = f"copied {', '.join(labels)} onto it. " if labels else ""
         _say(f"connected agent {agent_name!r} to your DecimalAI workspace: {copied}From now on "
@@ -1003,12 +1041,15 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
 def _check(project: Any, agent_name: str, link: Dict[str, Any]) -> None:
     """A connected agent's later keyed start: reads local files only, writes nothing,
     asks nothing. Says once per process what the project lists that the agent was not
-    given, and which skills you wrote changed since this project uploaded them."""
+    given, and which skills you wrote changed since this project uploaded them. A skill
+    ``skills add --files`` put in the project for coding tools (``[files_only]``) is not
+    compared: an agent has one only if it was named, at the version it was given."""
     if not _has_record(link, agent_name):
         given = _record_of(project, link, agent_name)  # a 0.24 link: the file is the record
     else:
         given = _assigned(link, agent_name)
-    wanted = _wanted(project)
+    files = _files_only(link)
+    wanted = {name: want for name, want in _wanted(project).items() if name not in files}
     listed = [n for n in _authored.listed(project) if _authored.is_own_folder(project, n)]
     manifest = project.rel(project.manifest_path)
     missing = sorted([n for n in wanted if n not in given] + [n for n in listed if n not in given])

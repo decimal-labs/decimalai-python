@@ -16,6 +16,15 @@ and patch releases are fixes.
   the skill to the agent on DecimalAI and wrote no files, so the one way to get a team's
   private skill into those tools was an undocumented Python call. `--files` changes no agent on
   DecimalAI unless `--to-agent` is given too; with it, the command does both.
+- In a connected project, `skills add --files` also records the skill in `.decimal/link.toml`,
+  in a new `[files_only]` table, as one for coding tools. The agent's `agent_config()` starts
+  don't compare these skills with the agent, so they no longer say `.decimal/skills.toml` lists
+  a skill the agent was not given: advice that, followed, gave the production agent a skill
+  meant for coding tools. An agent that connects later isn't given them either; `--to-agent`
+  gives one to the agent it names. `skills remove` takes the skill out of the table. Commit
+  `link.toml` with the skill. A decimalai older than this one that rewrites `link.toml` (a new
+  agent's first keyed run, or `skills add` or `skills sync` to an agent) drops the table, and
+  the message comes back until `skills add <skill> --files` is run again.
 
 ### Fixed
 
