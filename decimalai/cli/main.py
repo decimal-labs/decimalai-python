@@ -1201,15 +1201,23 @@ def eval():
 @common_options
 def eval_push(trace_id, score, source, api_key, base_url):
     """Push evaluation scores to a trace."""
+    scores = []
+    for raw_score in score:
+        name, separator, value = raw_score.partition("=")
+        name = name.strip()
+        error = f"Invalid --score {raw_score!r}; expected name=value with a numeric value."
+        if not separator or not name:
+            raise click.ClickException(error)
+        try:
+            numeric_score = float(value)
+        except ValueError as exc:
+            raise click.ClickException(error) from exc
+        scores.append({"name": name, "score": numeric_score})
+    if not scores:
+        raise click.ClickException("at least one --score name=value is required")
+
     client = _make_client(api_key, base_url)
     try:
-        scores = []
-        for s in score:
-            name, val = s.split("=", 1)
-            scores.append({"name": name.strip(), "score": float(val)})
-        if not scores:
-            click.echo("Error: at least one --score name=value is required", err=True)
-            raise SystemExit(1)
         client.push_eval_scores(trace_id, source=source, scores=scores)
         click.echo(f"Pushed {len(scores)} scores to trace {trace_id[:8]}")
     finally:
