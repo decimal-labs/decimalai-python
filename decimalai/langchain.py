@@ -1175,11 +1175,15 @@ def instrument(
     _builtin_evals_enabled = builtin_evals
     _install_agent_name = agent_name
 
+    # A pull request's step (`manifest_only`) has the files of a change nobody has merged, and the
+    # agent it names is live: neither its evals nor its skills go to the platform from there.
+    from ._config import _is_manifest_only
+
     # Register SDK-defined evals with the platform so they appear in the UI
     # before any traces have been sent. User-supplied evals only — we exclude
     # `builtin=True` evaluators because those are platform-side concepts.
     user_evals = [e for e in _evals if not getattr(e, "builtin", False)]
-    if user_evals:
+    if user_evals and not _is_manifest_only():
         try:
             from ._config import _get_client, _sender
 
@@ -1219,7 +1223,7 @@ def instrument(
     # `decimalai skills` command runs. Folders that command installed are never
     # uploaded (that would copy a registry skill into your org).
     # disk_sync=False = platform is the sole source.
-    if disk_sync and _all_discovered:
+    if disk_sync and _all_discovered and not _is_manifest_only():
         try:
             from ._config import _get_config, _sender
 

@@ -1260,9 +1260,12 @@ def instrument(
     # mirrored every org skill into the working directory is gone, and registry
     # skills reach disk only when a `decimalai skills` command runs. Folders that
     # command installed are never uploaded (that would copy a registry skill into
-    # your org).
+    # your org). Nor does a pull request's step upload any: it has the files of a
+    # change nobody has merged, and the agent it names is live.
+    from ._config import _is_manifest_only
+
     sync_job = None
-    if disk_sync and resolved_skills:
+    if disk_sync and resolved_skills and not _is_manifest_only():
         try:
             from ._config import _get_config
 

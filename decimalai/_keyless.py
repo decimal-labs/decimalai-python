@@ -751,9 +751,11 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
     callable returning it, called only when there is something to copy. Only in a git
     checkout, the one place the file can be committed (a container built from the
     repository carries the committed file); elsewhere the run that creates the agent says
-    that its skills stayed behind. Never raises: a copy that fails is said, and
-    the agent runs either way.
+    that its skills stayed behind. Not in a pull request's step (``manifest_only``): it has
+    the files of a change nobody has merged, and the agent it names is live. Never raises: a
+    copy that fails is said, and the agent runs either way.
     """
+    from ._config import _is_manifest_only
     from .skillpkg.project import Project
 
     try:
@@ -772,6 +774,12 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
         linked = link.get("agents") if isinstance(link, dict) else None
         if isinstance(linked, list) and agent_name in linked:
             _check(project, agent_name, link)
+        elif _is_manifest_only():
+            listed = sorted({*_wanted(project), *_own(project)})
+            if listed and _once("step", agent_name):
+                _say(f"agent {agent_name!r} doesn't get the skills {project.rel(project.manifest_path)} lists "
+                     f"({', '.join(listed)}) from this step: what it checks isn't merged yet. A run of the agent in "
+                     f"this repository copies them; then commit {project.rel(link_path(project))}.")
         else:
             _connect(project, agent_name, link if isinstance(link, dict) else None, router)
     except Exception:

@@ -1494,7 +1494,12 @@ def register_manifest(
         is_closed_world=(contract_mode == "closed"),
     )
     snapshot = extract_from_config(agent_name=agent_name, **declared)
-    snapshot.contract_mode = contract_mode
+    if _config._is_manifest_only():
+        # A pull request's step. What production's runs are held to is up to the code that runs, and
+        # this may be the very version it runs, with another contract_mode.
+        snapshot.is_closed_world = False
+    else:
+        snapshot.contract_mode = contract_mode
 
     try:
         response = _config._get_client().register_manifest(snapshot)

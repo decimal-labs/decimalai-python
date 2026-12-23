@@ -26,6 +26,11 @@ and patch releases are fixes.
   `start_trace()` or `decimalai.otel.instrument()` in a project that holds skill files. The step in CI
   now says which kinds of parts it wasn't given, and the check calls none of those removed. Pass
   `skills=decimalai.skills.discover_skills()` to have the skills compared too.
+- The pull-request check's step (`DECIMALAI_MODE=manifest_only`) could change the live agent before anybody
+  merged the pull request. An app that uploads its skills as it starts (`instrument(skill_dirs=...)` or
+  `disk_sync=True`, and `agent_config()` in a project whose `.decimal/link.toml` isn't committed) did so in
+  that step too: the live agent then used the pull request's text of a skill, or got its new one. The step
+  now registers the version and nothing else.
 - When DecimalAI was down, the pull-request check failed the job at `flush_manifest_for_ci()`, before the
   Action could say "check did not run" and pass, which is what it does unless you set `on-error: fail`.
   The step now tries for about a minute, then logs an error and lets the job go on to the check. A wrong
