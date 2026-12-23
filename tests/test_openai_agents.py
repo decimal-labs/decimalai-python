@@ -532,6 +532,24 @@ class TestUtilities:
         str_models = _introspect_agent(_StrAgent())["models"]
         assert str_models["default"] == {"provider": "openai", "model": "gpt-5-mini"}
 
+    def test_a_tool_is_recorded_with_what_it_says_it_does(self):
+        """The model reads a tool's description, so the version holds it: without it a
+        reworded description was a change the regression check could not see."""
+        agents = pytest.importorskip("agents")
+        from decimalai.openai_agents import _introspect_agent
+
+        @agents.function_tool
+        def look_up_order(order_id: str) -> str:
+            """Look an order up by its number."""
+            return order_id
+
+        agent = agents.Agent(name="support", instructions="Help.", tools=[look_up_order, agents.WebSearchTool()])
+        look_up, web_search = _introspect_agent(agent)["tools"]
+        assert look_up["name"] == "look_up_order"
+        assert look_up["description"] == "Look an order up by its number."
+        assert look_up["schema"] == look_up_order.params_json_schema
+        assert web_search == {"name": "web_search"}  # a hosted tool says neither
+
     def test_parse_iso(self):
         from decimalai.openai_agents import _parse_iso
 

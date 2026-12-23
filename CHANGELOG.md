@@ -6,8 +6,35 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Changed
+
+- A version of an agent now holds what each tool says it does and the fields it takes, not only a
+  fingerprint of them. DecimalAI can then say which field was renamed, added or removed, and offer to
+  repair older runs; before, every change to a tool read "traces will break". After upgrading, most
+  agents get one new version, with nothing to act on. With `init(send_text=False)`, names, types and
+  required fields are sent and the wording is not.
+
 ### Fixed
 
+- The pull-request check, set up as the guide says (`flush_manifest_for_ci(chain=agent)`), failed pull
+  requests that changed nothing: CI recorded a LangChain agent's tools and neither its model nor its
+  prompt, and its runs recorded something else again. Both sides now describe the agent the same way.
+  What can't be read from the agent, such as a prompt written while it runs, is left out, and the step
+  says which argument to pass for it.
+- An unchanged agent got a new version each time a run called other tools (LangChain, OpenAI, Pydantic
+  AI, and `start_trace()`), so its history was full of changes nobody made. A version now holds the
+  tools the model is offered. `start_trace()` only sees the tools a run calls: it adds them up, and
+  `@decimalai.tool` declares them from the start.
+- `start_trace()` with several agents in one program, such as a parent and its child: from the second
+  round on, each agent's runs were filed under another agent's version.
+- If DecimalAI could not take an agent's new version for a moment, LangChain and `start_trace()` kept
+  the first of the waiting runs and lost the others. All of them arrive now.
+- Google ADK and LlamaIndex: when an agent went back to a model it had used before, its runs stayed
+  filed under the other model's version.
+- `init(send_text=False)` still sent the wording of tools, skills, guardrails and answer formats with
+  each version, and the answer format's wording with each run. Only names, types and fingerprints go now.
+- A tool whose inputs can't be described, such as one that takes a function, no longer stops
+  `flush_manifest_for_ci()`.
 - LangChain and LangGraph with a model that thinks before it answers, such as Claude Haiku 5.5:
   a run's recorded answer was the start of the thinking block's signature, with the reply cut
   off, and evaluators graded that. The reply is recorded now, without the thinking. A question

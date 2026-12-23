@@ -12,15 +12,21 @@ Kept: ids, names, timings, statuses, models and their settings, token counts and
 tool NAMES, skill names, versions and hashes, prompt versions and hashes, variable NAMES,
 routing ids, scores and pass/fail, error codes, and the app's own ``session_metadata``.
 Dropped: every message and completion (``rendered_input``, ``output``), every preview,
-the final answer, tool inputs and outputs, error messages, span attributes other than
+the final answer, tool inputs and outputs, error messages, the words in an answer's format
+(``response_format``; its fields stay), span attributes other than
 DecimalAI's own content-free run record (``decimal.*``), an evaluator's reason and
 metadata, and each prompt's text in a manifest (its hash stays, which is what a manifest
-diff compares when there is no text).
+diff compares when there is no text). In a manifest a tool keeps its name and the names and
+types of its inputs, and the answer's format keeps its fields; what they say about themselves
+goes, and a value written into them (an allowed value, a default) is a hash. A skill and a
+guardrail lose their description, a policy its rules.
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, List
+
+from .schema.manifest import _hash_content
 
 #: Trace fields that hold what a person or a model wrote.
 _TRACE_TEXT = ("user_input_preview", "final_output_preview", "final_output", "error_message")
@@ -34,6 +40,14 @@ _KEPT_SCORE_KEYS = ("name", "score", "passed", "category", "source", "eval_versi
                     "evaluator_name", "label", "id")
 #: A prompt component's text in a manifest.
 _PROMPT_TEXT_KEYS = ("content", "text_preview")
+#: In a tool's inputs (a JSON schema): what holds more schemas by name, what holds one or a list of them, what
+#: is a word of the schema language or a name, and what a person wrote but a change of should still show.
+_SCHEMAS_BY_NAME = ("properties", "$defs", "definitions", "dependentSchemas")
+_SCHEMAS = ("items", "prefixItems", "additionalItems", "additionalProperties", "unevaluatedProperties", "unevaluatedItems",
+            "contains", "propertyNames", "anyOf", "oneOf", "allOf", "not", "if", "then", "else",
+            "json_schema", "schema")      # the last two wrap the schema of an answer's format
+_SCHEMA_WORDS = ("type", "format", "required", "$ref", "propertyOrdering", "name", "modalities")
+_SCHEMA_VALUES = ("enum", "const", "default", "pattern")
 
 
 def trace_without_text(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -58,21 +72,54 @@ def trace_without_text(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def manifest_without_text(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """A manifest payload whose prompts keep their hash and lose their text."""
+    """A manifest payload whose prompts keep their hash and lose their text, and whose tools keep their shape."""
     if not isinstance(payload, dict) or not isinstance(payload.get("components"), list):
         return payload
     out = dict(payload)
     components: List[Any] = []
     for component in out["components"]:
-        if (isinstance(component, dict) and component.get("component_type") == "prompt"
-                and isinstance(component.get("schema_json"), dict)):
-            component = dict(component)
-            component["schema_json"] = {
-                key: value for key, value in component["schema_json"].items() if key not in _PROMPT_TEXT_KEYS
-            }
+        if isinstance(component, dict) and isinstance(component.get("schema_json"), dict):
+            component = {**component, "schema_json": _part_without_text(
+                component.get("component_type"), component["schema_json"])}
         components.append(component)
     out["components"] = components
     return out
+
+
+def _part_without_text(kind: Any, kept: Dict[str, Any]) -> Dict[str, Any]:
+    if kind == "prompt":
+        return {key: value for key, value in kept.items() if key not in _PROMPT_TEXT_KEYS}
+    if kind == "output_schema":
+        return _schema_without_text(kept)
+    if kind == "behavioral_policy":
+        return {key: value for key, value in kept.items() if key in ("policy_id", "policy_hash", "version")}
+    kept = dict(kept)
+    if kind in ("tool", "skill", "guardrail"):
+        kept["description"] = None
+    if isinstance(kept.get("annotations"), dict):
+        kept["annotations"] = _schema_without_text(kept["annotations"])
+    if "parameters" in kept and kind == "tool":
+        kept["parameters"] = _schema_without_text(kept["parameters"])
+    return kept
+
+
+def _schema_without_text(schema: Any) -> Any:
+    if isinstance(schema, list):
+        return [_schema_without_text(part) for part in schema]
+    if not isinstance(schema, dict):
+        return schema if isinstance(schema, bool) else None
+    kept: Dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _SCHEMAS_BY_NAME and isinstance(value, dict):
+            kept[key] = {name: _schema_without_text(part) for name, part in value.items()}
+        elif key in _SCHEMAS:
+            kept[key] = _schema_without_text(value)
+        elif key in _SCHEMA_VALUES:
+            kept[key] = [_hash_content(each) for each in value] if isinstance(value, list) else _hash_content(value)
+        elif value is None or isinstance(value, (bool, int, float)) or (
+                key in _SCHEMA_WORDS and not isinstance(value, dict)):
+            kept[key] = value
+    return kept
 
 
 def _span_without_text(span: Any) -> Any:
@@ -97,6 +144,8 @@ def _call_without_text(call: Any) -> Any:
     for key in _CALL_TEXT:
         if key in call:
             call[key] = None
+    if isinstance(call.get("response_format"), dict):
+        call["response_format"] = _schema_without_text(call["response_format"])
     if isinstance(call.get("tool_calls"), list):
         call["tool_calls"] = [_tool_call_without_text(tool) for tool in call["tool_calls"]]
     return call

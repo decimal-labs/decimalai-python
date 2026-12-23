@@ -1033,7 +1033,11 @@ def _introspect_agent(agent: Any) -> Dict[str, Any]:
             if name in _SKILL_TOOL_NAMES:
                 continue
             tool_entry: Dict[str, Any] = {"name": name}
-            # FunctionTool carries params_json_schema; hosted tools carry none.
+            # FunctionTool carries a description and params_json_schema; hosted tools
+            # carry neither.
+            description = getattr(t, "description", None)
+            if isinstance(description, str) and description:
+                tool_entry["description"] = description
             schema = getattr(t, "params_json_schema", None)
             if schema:
                 tool_entry["schema"] = schema

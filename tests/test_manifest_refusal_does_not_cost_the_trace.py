@@ -208,11 +208,7 @@ def test_a_healthy_platform_is_untouched(prod):
 def generic_state(monkeypatch):
     import decimalai.generic as g
 
-    monkeypatch.setattr(g, "_manifest_id", None)
     monkeypatch.setattr(g, "_manifest_tracker", ManifestTracker())
-    for name in ("_pending_snapshot", "_last_registration_error"):
-        if hasattr(g, name):
-            monkeypatch.setattr(g, name, None)
     return g
 
 
@@ -231,7 +227,44 @@ def test_the_generic_tracer_also_holds_the_trace(prod, generic_state):
         f"the platform answered 400 for {prod.rejected}"
     )
     assert len(prod.accepted) == 1, "the trace was lost instead of held"
-    assert generic_state._manifest_id == "mf-real"
+    with decimalai.start_trace(agent_name="native-bot", auto_send=False) as later:
+        pass
+    assert later.build_trace().manifest_id == "mf-real"
+
+
+# ── every run of an outage is held, not only the first ───────────────────────
+
+
+def _outage(prod, monkeypatch, one_run):
+    """Four runs end while the platform refuses every version. Then it is back, and the sender gets to them."""
+    waiting = []
+    monkeypatch.setattr(cfg._sender, "submit", lambda job, *args: waiting.append((job, args)))
+    _WINDOW[0] = 1e9
+    for _ in range(4):
+        one_run()
+    assert len(waiting) == 4 and not prod.accepted, "the stub never actually refused a registration"
+    _WINDOW[0] = 0.0
+    for job, args in waiting:
+        job(*args)
+
+
+def test_every_langchain_run_of_an_outage_arrives(prod, monkeypatch):
+    """The first held trace got the version stored; the others then found nothing left to register, took that
+    for a refusal and were given up."""
+    handler = lc.CallbackHandler(auto_send=False, agent_name="support-bot")
+    _outage(prod, monkeypatch, lambda: handler._auto_send(_one_run()))
+    assert len(prod.accepted) == 4
+    assert prod.rejected == []
+
+
+def test_every_generic_run_of_an_outage_arrives(prod, generic_state, monkeypatch):
+    def one_run():
+        with decimalai.start_trace(agent_name="native-bot") as t:
+            t.log_llm_call(model="gemini-3.6-flash", input=[], output={"content": "hello"})
+
+    _outage(prod, monkeypatch, one_run)
+    assert len(prod.accepted) == 4
+    assert prod.rejected == []
 
 
 # ── The other four adapters, extended 2026-09-05 ────────────────────────────────

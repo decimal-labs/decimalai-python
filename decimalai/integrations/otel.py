@@ -35,9 +35,12 @@ from uuid import uuid4
 # module, no cycle.
 from ..otel import (
     _extract_system_prompt,
+    _get_span_id,
+    _inside_a_tool,
     _ManifestRegistry,
     _messages_from_attrs,
     _submit_or_send_inline,
+    _tools_offered,
 )
 
 logger = logging.getLogger("decimalai.integrations.otel")
@@ -171,7 +174,7 @@ class DecimalSpanExporter:
         # Manifest accumulators for this trace; folded into the per-agent
         # cumulative view by _ManifestRegistry below.
         seen_model: Optional[Dict[str, Any]] = None
-        seen_tools: Dict[str, Dict[str, Any]] = {}
+        seen_tools: Dict[str, Dict[str, Dict[str, Any]]] = {"offered": {}, "called": {}}
         seen_prompts: Dict[str, str] = {}
 
         # ── Keep the shape the framework emitted ──
@@ -188,8 +191,13 @@ class DecimalSpanExporter:
             if sid is not None and sid not in span_uuids:
                 span_uuids[sid] = uuid4()
 
+        by_id = {_get_span_id(span): span for span in spans}
         for span in spans:
             attrs = dict(span.attributes or {})
+            inside_a_tool = _inside_a_tool(span, by_id)
+            if not inside_a_tool:
+                for tool in _tools_offered(attrs):
+                    seen_tools["offered"].setdefault(tool["name"], tool)
             # This span's identity, and its parent's — the latter only when the
             # parent is one of the spans in this trace. A parent that never
             # reached this exporter stays unset rather than becoming a dangling
@@ -308,7 +316,8 @@ class DecimalSpanExporter:
             elif is_tool_span:
                 # ── Tool execution span (CrewAI / AutoGen) ──
                 resolved_name = str(tool_name or span.name or "unknown_tool")
-                seen_tools.setdefault(resolved_name, {"name": resolved_name})
+                if not inside_a_tool:
+                    seen_tools["called"].setdefault(resolved_name, {"name": resolved_name})
                 tool_input = _extract_preview(attrs, "input") or ""
                 tool_output = _extract_preview(attrs, "output") or ""
 

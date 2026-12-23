@@ -331,6 +331,35 @@ def extract_provider(invocation_params: Optional[Dict[str, Any]], serialized: Op
     return None
 
 
+# ── What a Model Call Says About the Agent ─────────────────────
+
+def declared_model(
+    invocation_params: Optional[Dict[str, Any]], serialized: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """The model as an agent's version records it, or None when the call names none.
+
+    A run and the CI step (``langchain_introspect``) both take it from here, so an
+    unchanged agent reads as unchanged.
+    """
+    params = invocation_params or {}
+    name = extract_model_name(params)
+    if not name:
+        return None
+    return {
+        "provider": extract_provider(params, serialized) or "unknown",
+        "model": name,
+        "temperature": params.get("temperature"),
+        "max_tokens": params.get("max_tokens"),
+        "top_p": params.get("top_p"),
+    }
+
+
+def declared_output(invocation_params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The format the call asks the answer in, when it asks for one."""
+    asked = (invocation_params or {}).get("response_format")
+    return asked if isinstance(asked, dict) and asked else None
+
+
 # ── Output Extraction ──────────────────────────────────────────
 
 def extract_output_text(response: Any) -> Optional[str]:

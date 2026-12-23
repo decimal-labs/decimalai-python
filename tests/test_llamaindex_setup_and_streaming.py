@@ -522,6 +522,25 @@ class TestManifestDoesNotChurn:
         assert [t.manifest_id for t in traces] == ["m1", "m2"]
         assert cfg._client.register_manifest.call_count == 2
 
+    def test_two_models_tried_side_by_side_keep_their_own_versions(self):
+        """Going back to a model seen before goes back to its version, not to the latest one."""
+        import decimalai._config as cfg
+
+        cfg._client.register_manifest.side_effect = [
+            {"manifest_id": "m1"}, {"manifest_id": "m2"},
+        ]
+
+        h = DecimalSpanHandler(agent_name="rag")
+        for i, model in enumerate(("gpt-4o-mini", "gpt-4o", "gpt-4o-mini", "gpt-4o")):
+            h.new_span(f"root{i}", None, instance=QueryEngine(), parent_span_id=None)
+            h.new_span(f"llm{i}", None, instance=OpenAI(model=model),
+                       parent_span_id=f"root{i}")
+            h.prepare_to_exit_span(f"llm{i}", None, instance=OpenAI(), result="ok")
+            h.prepare_to_exit_span(f"root{i}", None, instance=QueryEngine(), result="ok")
+
+        assert [t.manifest_id for t in _flush_and_get_traces()] == ["m1", "m2", "m1", "m2"]
+        assert cfg._client.register_manifest.call_count == 2
+
 
 # ── 7. Token usage arrives with the LLM end event ────────────────────
 

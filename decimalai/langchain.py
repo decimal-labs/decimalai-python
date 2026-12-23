@@ -50,6 +50,8 @@ except Exception:  # noqa: BLE001 - any import failure means "not installed"
 
 from ._usage import anthropic_cache_split
 from .integrations._lc_compat import (
+    declared_model,
+    declared_output,
     extract_cache_usage,
     extract_message_content,
     extract_model_name,
@@ -60,7 +62,13 @@ from .integrations._lc_compat import (
     normalize_role,
 )
 from .schema.common import FinishReason, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config
+from .schema.manifest import (
+    OWN_TOOLS,
+    ManifestTracker,
+    add_tools,
+    extract_from_config,
+    tools_offered,
+)
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
 
 logger = logging.getLogger("decimalai.langchain")
@@ -130,6 +138,7 @@ _manifest_lock = threading.Lock()  # Thread safety for manifest registration
 _manifest_ids: Dict[str, str] = {}
 _manifest_hashes: Dict[str, str] = {}
 _explicit_manifest_config: Optional[Dict[str, Any]] = None  # From instrument() kwargs
+_seen_agents: Dict[str, "_SeenAgent"] = {}  # what each agent's runs have shown, see `_made_of`
 # Agent names we have already asked the platform about on the
 # "nothing to declare" path (see `_adopt_active_manifest`). One probe per
 # agent per process, hit or miss.
@@ -265,9 +274,65 @@ def _forget_manifests_if_tracker_reset() -> None:
     if _manifest_tracker.last_hash is None and (_manifest_ids or _manifest_hashes):
         _manifest_ids.clear()
         _manifest_hashes.clear()
+        _seen_agents.clear()
         _unregistered_agents.clear()
         _pending_snapshots.clear()
         _last_registration_error.clear()
+
+
+class _SeenAgent:
+    """What an agent's runs in this process have shown of it, see `_made_of`."""
+
+    __slots__ = ("own_call", "offered", "called", "model", "prompts", "output_contract")
+
+    def __init__(self) -> None:
+        self.own_call = -1  # how much the model call the rest is from is the agent's own
+        self.offered: Dict[str, Dict[str, Any]] = {}
+        self.called: Dict[str, Dict[str, Any]] = {}
+        self.model: Optional[Dict[str, Any]] = None
+        self.prompts: Dict[str, str] = {}
+        self.output_contract: Optional[Dict[str, Any]] = None
+
+
+def _made_of(agent_name: str, state: "_RunState") -> tuple:
+    """This agent's (tools, prompts, model, answer format), as far as its runs in this process have shown them.
+
+    An agent has the tools its model is OFFERED. The ones a run happens to CALL are a
+    slice of them: recorded from those, an unchanged agent got another version, "tool
+    removed", each time a run called something else. So calls count only when no model
+    was offered anything, which is how a pipeline that calls its tools itself shows them.
+
+    No run shows everything. A graph offers different tools in different steps, so the
+    list only grows. And a run may ask the agent's model nothing at all: it fails before,
+    a step answers by itself, only a classifier or a sub-agent is asked. That says nothing
+    about the agent; what its other runs showed is not gone.
+    """
+    with _manifest_lock:
+        _forget_manifests_if_tracker_reset()
+        seen = _seen_agents.setdefault(agent_name, _SeenAgent())
+        add_tools(seen.called, {name: tool for name, tool in state.seen_tools.items() if name not in OWN_TOOLS})
+        if state.own_call > seen.own_call:
+            seen.own_call, seen.offered, seen.output_contract = state.own_call, {}, None
+        if state.own_call == seen.own_call:
+            add_tools(seen.offered, state.offered_tools)
+            seen.model, seen.prompts = state.seen_model, dict(state.seen_prompts)
+            seen.output_contract = state.seen_output_contract or seen.output_contract
+        return list((seen.offered or seen.called).values()), dict(seen.prompts), seen.model, seen.output_contract
+
+
+def _is_inside_a_tool(state: "_RunState", run_id: Optional[UUID]) -> bool:
+    """Whether what runs under ``run_id`` runs inside a tool: a sub-agent the agent asks, not the agent.
+
+    A run that is itself a tool, an agent offered to others and tried alone, is no such case.
+    """
+    for _ in range(1000):
+        span = state.spans.get(run_id) if run_id is not None else None
+        if span is None:
+            return False
+        if span.span_type == SpanType.TOOL and span.parent_span_id is not None:
+            return True
+        run_id = span.parent_span_id
+    return False
 
 
 # Same ladder as `generic._maybe_register_manifest`: registration runs on the
@@ -348,8 +413,7 @@ def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
             # never stored, and ingest answered "manifest_id does not exist" for
             # the life of the process. Measured on prod 2026-09-03: 9% of the
             # fleet's trace POSTs were that 400. The other adapters roll back on
-            # failure (generic/adk/otel/llamaindex reset the tracker, the Claude
-            # Agent SDK adapter leaves the hash unset); this one did neither.
+            # failure or remember nothing before it succeeds; this one did neither.
             #
             # The local id is still stamped on the trace about to ship — the
             # platform's answer to it names the real cause, and
@@ -403,8 +467,10 @@ def _reregister_refused(agent_name: str) -> Optional[str]:
     with _manifest_lock:
         snapshot = _pending_snapshots.get(agent_name)
         exc = _last_registration_error.get(agent_name)
-    if snapshot is None:
-        return None
+        if snapshot is None:
+            # Stored since, by an earlier held trace or a later run. Answering None here
+            # cost every held trace of an outage but the first.
+            return None if agent_name in _unregistered_agents else _manifest_ids.get(agent_name)
     if exc is not None and _is_permanent_registration_failure(exc):
         return None  # 401/403 will not come back to life; do not burn the ladder.
     _register_snapshot(agent_name, snapshot)
@@ -1307,7 +1373,8 @@ class _RunState:
         "tool_requests",
         "span_stack", "trace_started_at", "user_input_preview",
         "final_output_preview", "seen_tools", "seen_model", "seen_prompts",
-        "seen_output_contract", "streaming_buffers", "active_skills",
+        "seen_output_contract", "offered_tools", "own_call", "config_template",
+        "streaming_buffers", "active_skills",
         "skills_offered_in_prompt", "skills_loaded_by_agent", "skills_delivered",
         "skills_delivered_versions",
         "routing_id",
@@ -1407,6 +1474,12 @@ class _RunState:
         self.seen_model: Optional[Dict[str, Any]] = None
         self.seen_prompts: Dict[str, str] = {}  # role -> text
         self.seen_output_contract: Optional[Dict[str, Any]] = None  # response_format
+        #: The tools the agent's model was offered, and how much the call they came
+        #: from is the agent's own: see `CallbackHandler._note_call`.
+        self.offered_tools: Dict[str, Dict[str, Any]] = {}
+        self.own_call: int = -1
+        #: The saved prompt of the run's ``agent_config()``, as written.
+        self.config_template: Optional[str] = None
         self.streaming_buffers: Dict[UUID, List[str]] = {}  # token buffers
         # Skill activation tracking
         self.active_skills: Dict[str, Optional[str]] = {}
@@ -1728,7 +1801,7 @@ class CallbackHandler(_CallbackBase):
             if isinstance(template, str) and template and "system" not in state.seen_prompts:
                 # The saved prompt as written: the same on every run, where the text the
                 # model saw changes with each message's skill list and variables.
-                state.seen_prompts["system"] = template
+                state.seen_prompts["system"] = state.config_template = template
 
         routing_id = _routing_id_ctx.get()
         if routing_id and state.routing_id is None:
@@ -2170,6 +2243,34 @@ class CallbackHandler(_CallbackBase):
             state.streaming_buffers[run_id] = []
         state.streaming_buffers[run_id].append(token)
 
+    def _note_call(
+        self, state: _RunState, params: Dict[str, Any], serialized: Optional[Dict[str, Any]],
+        parent_run_id: Optional[UUID],
+    ) -> bool:
+        """Take from a model call what it says about the agent. False when the call isn't the agent's.
+
+        One run can ask several models: a sub-agent's, asked through a tool, or the one a
+        middleware sums a long conversation up with. The agent's own is the one offered
+        the tools, outside of any tool; of what a run holds, the closest to that counts.
+        """
+        offered = {tool["name"]: tool for tool in tools_offered(params.get("tools"))}
+        outside = not _is_inside_a_tool(state, parent_run_id)
+        own_call, before = 2 * outside + bool(offered), state.own_call
+        if outside or before < 2:
+            # A graph may ask for the answer's format in a call of its own, without the tools.
+            if outside and before < 2:
+                state.seen_output_contract = None
+            state.seen_output_contract = state.seen_output_contract or declared_output(params)
+        if own_call < before:
+            return False
+        if own_call > before:
+            state.own_call = own_call
+            state.offered_tools, state.seen_model = {}, None
+            state.seen_prompts = {"system": state.config_template} if state.config_template else {}
+        state.offered_tools.update(offered)
+        state.seen_model = state.seen_model or declared_model(params, serialized)
+        return True
+
     def on_llm_start(
         self,
         serialized: Dict[str, Any],
@@ -2188,13 +2289,11 @@ class CallbackHandler(_CallbackBase):
 
         rendered_input = [{"role": "user", "content": p} for p in prompts]
 
-        provider = extract_provider(params, serialized)
-        model_name = extract_model_name(params)
         call = LlmCallRecord(
             id=call_id,
             span_id=parent_run_id,
             agent_name=self._resolve_agent_name(parent_run_id, state),
-            provider=provider,
+            provider=extract_provider(params, serialized),
             model_name=_record_model_name(params, serialized),
             temperature=params.get("temperature"),
             max_output_tokens=params.get("max_tokens"),
@@ -2207,14 +2306,7 @@ class CallbackHandler(_CallbackBase):
         # A completion model is still a declared model. Only `on_chat_model_
         # start` used to record one, so a non-chat LLM produced an empty
         # manifest and every one of its traces 400'd on the manifest gate.
-        if model_name and not state.seen_model:
-            state.seen_model = {
-                "provider": provider or "unknown",
-                "model": model_name,
-                "temperature": params.get("temperature"),
-                "max_tokens": params.get("max_tokens"),
-                "top_p": params.get("top_p"),
-            }
+        self._note_call(state, params, serialized, parent_run_id)
 
     def on_chat_model_start(
         self,
@@ -2285,22 +2377,9 @@ class CallbackHandler(_CallbackBase):
 
         state.llm_calls[call_id] = call
 
-        # Auto-detect model and prompts for manifest
-        provider = extract_provider(params, serialized)
-        model_name = extract_model_name(params)
-        if model_name and not state.seen_model:
-            state.seen_model = {
-                "provider": provider or "unknown",
-                "model": model_name,
-                "temperature": params.get("temperature"),
-                "max_tokens": params.get("max_tokens"),
-                "top_p": params.get("top_p"),
-            }
-
-        # Capture structured output schema (response_format) as output_contract
-        resp_fmt = params.get("response_format")
-        if resp_fmt and isinstance(resp_fmt, dict) and not state.seen_output_contract:
-            state.seen_output_contract = resp_fmt
+        # Auto-detect the tools, model, answer format and prompts for the manifest
+        if not self._note_call(state, params, serialized, parent_run_id):
+            return
         # Capture system/human prompts from chat messages (auto-detection)
         # NOTE: This captures the RENDERED prompt, not the template.
         # If prompts include dynamic content (RAG chunks, dates, few-shot
@@ -3075,18 +3154,16 @@ class CallbackHandler(_CallbackBase):
             prompts = _explicit_manifest_config.get("prompts")
             models = _explicit_manifest_config.get("models")
 
-        # Fall back to auto-detected values
-        if not tools and state.seen_tools:
-            tools = list(state.seen_tools.values())
-        if not prompts and state.seen_prompts:
-            prompts = dict(state.seen_prompts)
-        if not models and state.seen_model:
-            models = {"default": state.seen_model}
+        # Same label the trace ships under, or the manifest lands on a
+        # different agent than the traces that reference its manifest_id.
+        agent_name = self._agent_name_or_default(state)
 
-        # Include output contract if detected
-        output_contract = None
-        if state.seen_output_contract:
-            output_contract = state.seen_output_contract
+        # Fall back to auto-detected values
+        seen_tools, seen_prompts, seen_model, output_contract = _made_of(agent_name, state)
+        tools = tools or seen_tools
+        prompts = prompts or seen_prompts
+        if not models and seen_model:
+            models = {"default": seen_model}
 
         skills = (_explicit_manifest_config or {}).get("skills")
         subagents = self.subagents
@@ -3120,10 +3197,6 @@ class CallbackHandler(_CallbackBase):
         # The forward transition (placeholder → first real declaration) is
         # left as a real version bump: it says a model was declared where
         # none had been, which is true, and it deletes nothing.
-        # Same label the trace ships under, or the manifest lands on a
-        # different agent than the traces that reference its manifest_id.
-        agent_name = self._agent_name_or_default(state)
-
         if not tools and not prompts and not models and not skills and not subagents:
             self._resolve_manifest_for_empty_run(agent_name)
             return

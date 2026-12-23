@@ -50,7 +50,13 @@ from uuid import UUID, uuid4
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 from ._usage import anthropic_cache_split
 from .schema.common import FinishReason, SourceType, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config
+from .schema.manifest import (
+    OWN_TOOLS,
+    ManifestTracker,
+    add_tools,
+    extract_from_config,
+    tools_offered,
+)
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
 
 logger = logging.getLogger("decimalai.otel")
@@ -942,6 +948,11 @@ class _ManifestRegistry:
     Accumulating monotonically means the snapshot can grow (a genuine
     addition, which the diff calls minor/non-breaking) but never shrink.
 
+    Another process starts from nothing, though, and its first runs may call
+    other tools. So the tools the model was OFFERED are the agent's wherever a
+    span says them (:func:`_tools_offered`), and the ones runs were seen to
+    call count only for an agent none of whose spans does.
+
     Same reason a "nothing observed" trace that follows a populated one
     reuses the last manifest instead of registering the empty snapshot: an
     empty snapshot ON TOP of a populated one is exactly the "everything was
@@ -971,10 +982,12 @@ class _ManifestRegistry:
         agent_name: str,
         *,
         model: Optional[Dict[str, Any]] = None,
-        tools: Optional[Dict[str, Dict[str, Any]]] = None,
+        tools: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
         prompts: Optional[Dict[str, str]] = None,
     ) -> Optional[str]:
         """Fold one trace's observations in and return the manifest id to stamp.
+
+        ``tools`` is ``{"offered": {name: tool}, "called": {name: tool}}``.
 
         Returns None when the SDK is disabled, or when registration failed: the
         platform has stored no id for this trace yet, so the caller must hold it
@@ -993,14 +1006,16 @@ class _ManifestRegistry:
 
             # Monotonic merge — first observation of each component wins, and
             # nothing is ever dropped. See the class docstring.
-            for tool_name, tool in (tools or {}).items():
-                state.tools.setdefault(tool_name, tool)
+            for how, seen in (tools or {}).items():
+                known = state.tools[how]
+                add_tools(known, {name: tool for name, tool in seen.items()
+                                  if name not in OWN_TOOLS and name not in known})
             if state.model is None and model:
                 state.model = model
             for prompt_name, prompt_text in (prompts or {}).items():
                 state.prompts.setdefault(prompt_name, prompt_text)
 
-            declared_tools = list(state.tools.values()) or None
+            declared_tools = list((state.tools["offered"] or state.tools["called"]).values()) or None
             declared_models = {"default": state.model} if state.model else None
             declared_prompts = self._explicit_prompts or (state.prompts or None)
             undeclared = not (
@@ -1155,7 +1170,7 @@ class _AgentManifestState:
         #: (snapshot, exception) of a registration that failed and has not landed
         #: since; the traces it was for are held until it does.
         self.pending: Optional[tuple] = None
-        self.tools: Dict[str, Dict[str, Any]] = {}
+        self.tools: Dict[str, Dict[str, Dict[str, Any]]] = {"offered": {}, "called": {}}
         self.model: Optional[Dict[str, Any]] = None
         self.prompts: Dict[str, str] = {}
         self.adoption_checked = False
@@ -1558,7 +1573,7 @@ class DecimalSpanExporter:
         trace_status = Status.SUCCESS
         # Manifest auto-detection accumulators
         seen_model: Optional[Dict[str, Any]] = None
-        seen_tools: Dict[str, Dict[str, Any]] = {}
+        seen_tools: Dict[str, Dict[str, Dict[str, Any]]] = {"offered": {}, "called": {}}
         seen_prompts: Dict[str, str] = {}
         # Skill tracking — merge from OTEL span attributes + auto-detection
         active_skills: Dict[str, Optional[str]] = {}
@@ -1671,10 +1686,15 @@ class DecimalSpanExporter:
         # the model's request. Unjoined, a tool call stays RUNNING: requested, unseen.
         requested_calls: Dict[str, ToolCallRecord] = {}
         tool_outcomes: List[tuple] = []
+        by_id = {_get_span_id(span): span for span in otel_spans}
 
         for otel_span in otel_spans:
             attrs = _get_attributes(otel_span)
             name = _get_span_name(otel_span)
+            inside_a_tool = _inside_a_tool(otel_span, by_id)
+            if not inside_a_tool:
+                for tool in _tools_offered(attrs):
+                    seen_tools["offered"].setdefault(tool["name"], tool)
             parent_id = _get_parent_span_id(otel_span)
             span_id_str = _get_span_id(otel_span)
             started_at = _ns_to_datetime(getattr(otel_span, "start_time", None))
@@ -1759,12 +1779,10 @@ class DecimalSpanExporter:
 
                 # Harvest tools for manifest auto-detection. Frameworks that
                 # inline tool calls in the LLM span (OpenInference — CrewAI,
-                # LlamaIndex, …) emit no dedicated tool spans, so the declared
-                # tool set and the tools actually invoked both live here.
-                for tname in _extract_declared_tools(attrs):
-                    seen_tools.setdefault(tname, {"name": tname})
-                for tc in llm_call.tool_calls:
-                    seen_tools.setdefault(tc.tool_name, {"name": tc.tool_name})
+                # LlamaIndex, …) emit no dedicated tool spans, so the tools
+                # actually invoked live here.
+                for tc in llm_call.tool_calls if not inside_a_tool else ():
+                    seen_tools["called"].setdefault(tc.tool_name, {"name": tc.tool_name})
                 for tc, (part_name, call_id) in zip(
                     llm_call.tool_calls, _semconv_tool_call_ids(attrs)
                 ):
@@ -1844,7 +1862,8 @@ class DecimalSpanExporter:
                     tool_name = str(
                         attrs.get("gen_ai.tool.name") or attrs.get("tool.name") or name
                     )
-                    seen_tools.setdefault(tool_name, {"name": tool_name})
+                    if not inside_a_tool:
+                        seen_tools["called"].setdefault(tool_name, {"name": tool_name})
                     call_id = attrs.get("gen_ai.tool.call.id")
                     if call_id and "gen_ai.tool.call.result" in attrs:
                         tool_outcomes.append(
@@ -2044,7 +2063,7 @@ class DecimalSpanExporter:
         self,
         agent_name: str,
         seen_model: Optional[Dict[str, Any]],
-        seen_tools: Dict[str, Dict[str, Any]],
+        seen_tools: Dict[str, Dict[str, Dict[str, Any]]],
         seen_prompts: Optional[Dict[str, str]] = None,
     ) -> Optional[str]:
         """Fold this trace's observations into the agent's manifest.
@@ -2407,24 +2426,48 @@ def _extract_tool_calls(attrs: Dict[str, Any]) -> List[ToolCallRecord]:
     return records or _semconv_tool_calls(attrs)
 
 
-def _extract_declared_tools(attrs: Dict[str, Any]) -> List[str]:
-    """Pull declared tool names from OpenInference ``llm.tools.*.tool.json_schema``
-    attributes — the tool set the agent was given, i.e. the manifest's tools."""
-    names: List[str] = []
-    for key, val in attrs.items():
-        if not (key.startswith("llm.tools.") and key.endswith(".tool.json_schema")):
-            continue
-        schema = val
-        if isinstance(schema, str):
-            try:
-                schema = json.loads(schema)
-            except (ValueError, TypeError):
-                continue
-        if isinstance(schema, dict):
-            tname = schema.get("name")
-            if tname:
-                names.append(str(tname))
-    return names
+def _tools_offered(attrs: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The tools a span says its model was given: the agent's, as ``tools_offered`` reads them.
+
+    OpenInference writes one ``llm.tools.{i}.tool.json_schema`` per tool, each in the form its
+    provider takes; the GenAI semconv (Pydantic AI) one list, ``gen_ai.tool.definitions``.
+    """
+    definitions: List[Any] = [
+        _from_json(value) for key, value in attrs.items()
+        if key.startswith("llm.tools.") and key.endswith(".tool.json_schema")
+    ]
+    listed = _from_json(attrs.get("gen_ai.tool.definitions"))
+    if isinstance(listed, (list, tuple)):
+        definitions += [_from_json(tool) for tool in listed]
+    return tools_offered(definitions)
+
+
+def _from_json(value: Any) -> Any:
+    """An attribute's value, read when it is JSON text. None when it can't be."""
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _inside_a_tool(span: Any, by_id: Dict[Any, Any]) -> bool:
+    """Whether ``span`` was recorded while a tool of the agent ran.
+
+    A model asked there is a sub-agent's, and so are its tools: whether a run gets to them
+    depends on what it is asked. A run that is itself a tool (an MCP server's) is no such case.
+    """
+    above = by_id.get(_get_parent_span_id(span))
+    for _ in by_id:
+        if above is None:
+            return False
+        attrs, over = _get_attributes(above), by_id.get(_get_parent_span_id(above))
+        kind = str(attrs.get("openinference.span.kind") or attrs.get("gen_ai.operation.name") or "").lower()
+        if over is not None and ("tool" in kind or attrs.get("gen_ai.tool.name") or attrs.get("tool.name")):
+            return True
+        above = over
+    return False
 
 
 # OpenInference carries the chat messages on the LLM span as

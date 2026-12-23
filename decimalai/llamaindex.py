@@ -999,13 +999,17 @@ class DecimalSpanHandler:
             tracker = self._manifest_trackers.get(agent_name)
             if tracker is None:
                 tracker = self._manifest_trackers[agent_name] = ManifestTracker()
-            if not tracker.check_and_update(snapshot):
-                # Same agent, same structure — already registered.
-                return self._manifest_ids.get(agent_name)
+            registered = tracker.id_of(snapshot)
+            if registered:
+                # Same agent, same structure — already registered. Not always the latest
+                # one: an agent that goes back to a model goes back to that version.
+                self._manifest_ids[agent_name] = registered
+                return registered
             try:
                 client = _config._get_client()
                 result = client.register_manifest(snapshot)
                 manifest_id = result.get("manifest_id", snapshot.id)
+                tracker.registered_as(snapshot, manifest_id)
                 self._manifest_ids[agent_name] = manifest_id
                 self._pending_manifests.pop(agent_name, None)
                 self._manifest_confirmed.add(agent_name)
@@ -1027,11 +1031,7 @@ class DecimalSpanHandler:
                     _config._sender.record_manifest_error(exc)
                 except Exception:
                     pass
-                # check_and_update already committed this hash to THIS agent's
-                # tracker; without the reset every later tree short-circuits on
-                # it and registration is never retried, so one blip poisons the
-                # whole process.
-                tracker.reset()
+                # The tracker learns nothing, so the agent's next tree tries again.
                 self._manifest_ids[agent_name] = snapshot.id
                 self._manifest_id = snapshot.id
                 # Hand the send side something to retry WITH. Without it the trace

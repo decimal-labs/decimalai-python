@@ -1629,9 +1629,15 @@ def flush_manifest_for_ci(
 
     Args:
         agent_name: Name of the agent.
+        chain: Your built LangChain or LangGraph agent. Its tools, prompt, model
+            and answer format are read from it, without running it. What the
+            object doesn't show, such as a prompt a middleware writes for each
+            question, is recorded as unknown rather than absent, and a warning
+            names the argument to pass for it.
         tools, prompts, models, subagents, output_schema, guardrails,
         context_config, skills, workflow, behavioral_policy, environment,
-        version_label: Same as register_manifest().
+        version_label: Same as register_manifest(). With ``chain``, each one
+            passed here is used instead of what ``chain`` shows.
         output_path: Optional explicit file path to write the manifest_id.
             If not provided, falls back to $GITHUB_OUTPUT or
             ./decimal_manifest_id.txt.
@@ -1661,37 +1667,34 @@ def flush_manifest_for_ci(
             models={...},
         )
 
-        # Or via LangChain introspection (no explicit dicts needed):
-        from langchain.agents import create_react_agent
-        agent = create_react_agent(llm, tools, prompt)
-        decimalai.flush_manifest_for_ci(
-            agent_name="support-agent",
-            chain=agent,  # introspect tools/prompts/models from the agent object
-        )
-
-        # langgraph `create_react_agent` users: tools auto-detect, but
-        # model + prompt are closure-captured and not extractable.
-        # Pass them explicitly:
-        from langgraph.prebuilt import create_react_agent
-        agent = create_react_agent(model=llm, tools=tools, prompt=prompt_text)
-        decimalai.flush_manifest_for_ci(
-            agent_name="support-agent",
-            chain=agent,
-            prompts={"system": prompt_text},
-            models={"default": {"provider": "openai", "model": "gpt-4o"}},
-        )
+        # LangChain and LangGraph: read from the agent, no dicts needed.
+        from langchain.agents import create_agent
+        agent = create_agent("openai:gpt-4o", tools=[...], system_prompt="...")
+        decimalai.flush_manifest_for_ci(agent_name="support-agent", chain=agent)
     """
-    # If a LangChain chain is provided, introspect it for tools/prompts/models.
-    # Explicit args override anything introspection finds — that's the escape
-    # hatch when introspection picks up the wrong thing.
-    if chain is not None:
-        from .integrations.langchain_introspect import introspect_chain
-        i_tools, i_prompts, i_models = introspect_chain(chain)
-        tools = tools or i_tools
-        prompts = prompts or i_prompts
-        models = models or i_models
+    from ._config import _get_client
+    from .schema.manifest import extract_from_config
 
-    response = register_manifest(
+    unread: list = []
+    if chain is not None:
+        from .integrations.langchain_introspect import read_agent
+
+        read = read_agent(chain)
+        passed = {"tools": tools, "model": models, "prompt": prompts}
+        unread = [part for part in read.unread if not passed[part]]
+        tools = tools or read.tools
+        prompts = prompts or read.prompts
+        models = models or read.models
+        output_schema = output_schema or read.output_schema
+    if unread:
+        arguments = {"tools": "tools=", "model": "models=", "prompt": "prompts="}
+        logger.warning(
+            "chain= doesn't show this agent's %s, so the check can't tell when that changes. "
+            "Pass %s to flush_manifest_for_ci() as well to have it compared.",
+            " or ".join(unread), " and ".join(arguments[part] for part in unread),
+        )
+
+    snapshot = extract_from_config(
         agent_name=agent_name,
         tools=tools,
         prompts=prompts,
@@ -1705,7 +1708,14 @@ def flush_manifest_for_ci(
         behavioral_policy=behavioral_policy,
         environment=environment,
         version_label=version_label,
+        # A version somebody wrote down is a contract its runs are held to. One read from
+        # the agent isn't: it doesn't list what a sub-agent uses, or a model that only sums up.
+        is_closed_world=chain is None,
     )
+    if unread:
+        # What isn't in this version hasn't gone from the agent.
+        snapshot.component_summary_json = {**(snapshot.component_summary_json or {}), "not_recorded": unread}
+    response = _get_client().register_manifest(snapshot)
 
     manifest_id = response.get("manifest_id")
     if not manifest_id:

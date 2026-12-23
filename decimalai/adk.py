@@ -1588,12 +1588,17 @@ def _plugin_class() -> Any:
                 tracker = _manifest_trackers.get(agent)
                 if tracker is None:
                     tracker = _manifest_trackers[agent] = ManifestTracker()
-                if not tracker.check_and_update(snapshot):
-                    return _manifest_ids.get(agent)  # same hash, already registered
+                registered = tracker.id_of(snapshot)
+                if registered:
+                    # Same shape, already registered. Not always the latest one: an agent
+                    # that goes back to a model it ran before goes back to that version.
+                    _manifest_ids[agent] = registered
+                    return registered
                 try:
                     client = _config._get_client()
                     result = client.register_manifest(snapshot)
                     _manifest_ids[agent] = result.get("manifest_id", snapshot.id)
+                    tracker.registered_as(snapshot, _manifest_ids[agent])
                     _pending_manifests.pop(agent, None)
                     logger.info(
                         "Registered ADK manifest %s for %s (hash=%s, components=%d)",
@@ -1611,11 +1616,8 @@ def _plugin_class() -> Any:
                     _manifest_ids[agent] = snapshot.id
                     # Hand the send side something to retry WITH, so the trace is held
                     # rather than posted under an id the platform never stored.
+                    # The tracker learns nothing, so the agent's next run tries again.
                     _pending_manifests[agent] = (snapshot, exc)
-                    # The hash is already committed to this agent's tracker;
-                    # without the reset every later run short-circuits on it and
-                    # registration is never retried.
-                    tracker.reset()
             return _manifest_ids.get(agent)
 
     _PluginClass = _DecimalAIPlugin

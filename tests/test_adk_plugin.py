@@ -109,6 +109,22 @@ def test_the_trace_is_filed_under_init_s_agent_else_adk_s(client, monkeypatch):
     assert [t.agent_name for t in _flushed(client)] == ["adk_node", "from-init"]
 
 
+def test_two_models_tried_side_by_side_keep_their_own_versions(client):
+    """A model tried against another in one process: each run goes under the version that ran it.
+
+    A shape seen before was recognised but answered with the agent's LATEST version, so from the
+    second round on every run of the first model was filed under the second one's.
+    """
+    import decimalai.adk as adk
+
+    client.register_manifest.side_effect = [{"manifest_id": "first"}, {"manifest_id": "second"}]
+    for model in ("model-one", "model-two", "model-one", "model-two"):
+        asyncio.run(_one_turn(_runner(adk.DecimalAIPlugin(agent_name="support"), model=model)))
+
+    assert [t.manifest_id for t in _flushed(client)] == ["first", "second", "first", "second"]
+    assert client.register_manifest.call_count == 2, "a shape the platform already has was sent again"
+
+
 def test_nothing_in_adk_is_patched(client):
     """Building a plugin, a config and a runner leaves ADK's classes as they were."""
     from google.adk.agents import LlmAgent
