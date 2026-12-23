@@ -6,6 +6,17 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Fixed
+
+- LangChain and LangGraph with a model that thinks before it answers, such as Claude Haiku 5.5:
+  a run's recorded answer was the start of the thinking block's signature, with the reply cut
+  off, and evaluators graded that. The reply is recorded now, without the thinking. A question
+  that comes after an attached photo is recorded too.
+- OpenTelemetry: a model's reasoning text is no longer recorded as the start of its answer.
+- `decimalai init --framework langchain`: the generated `run()` returned such a model's answer as
+  a raw list of blocks. It returns the text. In a file you already generated, change
+  `state["messages"][-1].content` to `state["messages"][-1].text`.
+
 ## [0.31.0] — 2026-12-20
 
 ### Added

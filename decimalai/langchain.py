@@ -3250,6 +3250,11 @@ def _turn_tracing_on() -> None:
         logger.debug("could not turn LangChain tracing on (non-fatal)", exc_info=True)
 
 
+#: Content blocks that hold a model's reasoning, not what it said: Anthropic's two,
+#: the OpenAI Responses API's (and langchain-core's own name for all), Bedrock's.
+_REASONING_BLOCKS = frozenset({"thinking", "redacted_thinking", "reasoning", "reasoning_content"})
+
+
 def _preview(obj: Any, max_len: int = 2000) -> str:
     """Create a JSON-friendly preview string from any LangChain object.
 
@@ -3282,10 +3287,13 @@ def _preview(obj: Any, max_len: int = 2000) -> str:
         if content is None and isinstance(last, dict):
             content = last.get("content")
         if content is not None:
-            # If content is itself a list of content blocks (multimodal), join them
+            # A list of content blocks: the text first, then the rest. A thinking model's
+            # signature or an attached photo is longer than this whole preview, and
+            # whatever came after one was cut off.
             if isinstance(content, list):
-                parts = [str(p.get("text", p)) if isinstance(p, dict) else str(p) for p in content]
-                content = "\n".join(parts)
+                shown = [p for p in content if not (isinstance(p, dict) and p.get("type") in _REASONING_BLOCKS)]
+                shown.sort(key=lambda p: isinstance(p, dict) and "text" not in p)
+                content = "\n".join(str(p.get("text", p)) if isinstance(p, dict) else str(p) for p in shown)
             text = str(content).strip()
             if text:
                 return text[:max_len]

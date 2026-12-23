@@ -868,6 +868,29 @@ def test_langchain_template_survives_a_bound_tool(tmp_path):
     assert "SKILL_BODY_DELIVERED: True" in out, out
 
 
+def test_langchain_template_returns_the_reply_of_a_model_that_thinks_first(tmp_path):
+    """Claude's answer is a list: its signed thinking, then the text. `run()` returned the
+    list, so the first thing `python agent.py` printed was the signature (2026-12-23)."""
+    if not _have("langchain"):
+        pytest.skip("langchain not installed")
+    said = 'AIMessage(content="stubbed answer")'
+    stub = RUNTIMES["langchain"]["stub"]
+    assert said in stub
+    stub = stub.replace(said, "AIMessage(content=[{'type': 'thinking', 'thinking': '', 'signature': 'CAQS'},"
+                              " {'type': 'text', 'text': 'stubbed answer'}])")
+    agent_py = tmp_path / "agent.py"
+    agent_py.write_text(render_agent_file(AGENT, "langchain", SKILLS, model="anthropic:claude-haiku-5-5"))
+    driver = tmp_path / "driver.py"
+    driver.write_text(DRIVER.format(
+        stub=stub, probe='print("ANSWER:", repr(str(_mod["run"]("Hello?"))))', path=str(agent_py),
+        agent=AGENT, prompt=PROMPT, router=ROUTER_FIXTURE,
+    ))
+    proc = subprocess.run([sys.executable, str(driver)], capture_output=True, text=True, cwd=tmp_path,
+                          timeout=SLOW_TIMEOUT, env={**_ENV, "ANTHROPIC_API_KEY": "stub-not-a-real-key"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ANSWER: 'stubbed answer'" in proc.stdout, proc.stdout
+
+
 def test_langchain_template_emits_no_deprecation_warnings(tmp_path):
     """The generated file must not warn on every run.
 

@@ -23,6 +23,7 @@ No backend and no real OTEL — spans and the client are mocked.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
@@ -269,6 +270,21 @@ def test_rendered_input_and_output_populated_from_plain_genai_keys():
         {"role": "user", "content": "What is the capital of France?"}
     ]
     assert call.output == {"role": "assistant", "content": "Paris."}
+
+
+@pytest.mark.parametrize("kind", ["reasoning", "thinking"])  # the semconv's name, Pydantic AI's name
+def test_a_models_reasoning_is_not_recorded_as_its_answer(kind):
+    """The reasoning part comes first, and both landed in the answer: what evaluators grade and
+    what a training set teaches."""
+    said = [{"role": "assistant", "parts": [
+        {"type": kind, "content": "The capital of France. Easy."}, {"type": "text", "content": "Paris."}]}]
+    rt = _assemble([
+        _MockSpan("root", 0xC7, 0x01),
+        _MockSpan("chat", 0xC7, 0x02, parent_span_id=0x01, attributes={
+            "gen_ai.request.model": "gpt-5.4", "gen_ai.output.messages": json.dumps(said)}),
+    ])
+    assert rt.llm_calls[0].output == {"role": "assistant", "content": "Paris."}
+    assert rt.final_output_preview == "Paris."
 
 
 def test_rendered_input_is_not_truncated_to_the_preview_length():

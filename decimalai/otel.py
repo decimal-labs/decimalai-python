@@ -2526,6 +2526,8 @@ def _text_from_parts(parts: Any) -> str:
         if not isinstance(part, dict):
             continue
         ptype = part.get("type")
+        if ptype in ("reasoning", "thinking"):  # what the model thought is not what it said
+            continue
         if ptype == "tool_call":
             args = part.get("arguments")
             if not isinstance(args, str):
