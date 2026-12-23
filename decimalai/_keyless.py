@@ -750,7 +750,8 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
     wrote has changed since its upload. ``router`` is the SkillRouter to copy with, or a
     callable returning it, called only when there is something to copy. Only in a git
     checkout, the one place the file can be committed (a container built from the
-    repository carries the committed file). Never raises: a copy that fails is said, and
+    repository carries the committed file); elsewhere the run that creates the agent says
+    that its skills stayed behind. Never raises: a copy that fails is said, and
     the agent runs either way.
     """
     from .skillpkg.project import Project
@@ -759,6 +760,11 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
         project = Project.find()
         top = project.directory
         if not any(os.path.lexists(d / ".git") for d in (top, *top.parents)):
+            if created and (_wanted(project) or _own(project)):
+                _say(f"agent {agent_name!r} was not given the skills {project.rel(project.manifest_path)} "
+                     "lists: they are copied onto a new agent only in a git repository, where the "
+                     "record of it can be committed. Run `git init` here and start again, or add one "
+                     f"with `decimalai skills add <name> --to-agent {shlex.quote(agent_name)}`.")
             return
         if not created and not project.manifest_path.is_file():
             return

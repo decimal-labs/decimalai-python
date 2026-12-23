@@ -681,6 +681,16 @@ class TestInstall:
         assert f"fetched {REFUND} v1" in result.output
         assert env.lock().skills[REFUND_DIR]["version"] == 1
 
+    def test_leaving_an_edited_skill_alone_is_not_every_skill_matches(self, env):
+        env.skill()
+        _added(env)
+        path = env.folder() / "SKILL.md"
+        path.write_text(path.read_text(encoding="utf-8") + "\nMine.\n", encoding="utf-8")
+        result = env.run("install")
+        assert result.exit_code == 0, result.output
+        assert "it was left as it is" in result.output
+        assert "every skill matches the lock" not in result.output
+
     def test_no_manifest_is_3(self, env):
         result = env.run("install")
         assert result.exit_code == 3, result.output

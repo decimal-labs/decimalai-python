@@ -553,6 +553,30 @@ def test_outside_a_git_checkout_nothing_is_written(world, monkeypatch):
     assert not (world.project / ".decimal/link.toml").exists()
 
 
+def test_outside_a_git_checkout_the_run_that_creates_the_agent_says_its_skills_stayed_behind(
+        world, monkeypatch, capsys):
+    """Without a key it had them a minute ago: they must not vanish without a word."""
+    keyless_phase(world)
+    (world.project / ".git").rmdir()
+    workspace = Workspace()
+    with_key(monkeypatch, workspace)
+    capsys.readouterr()
+    decimalai.agent_config("order-support")
+    said = capsys.readouterr().err
+    assert workspace.assigned == []
+    assert "agent 'order-support' was not given the skills .decimal/skills.toml lists" in said
+    assert "`git init`" in said and "`decimalai skills add <name> --to-agent order-support`" in said
+    decimalai.agent_config("order-support")   # the agent exists now
+    assert "was not given" not in capsys.readouterr().err
+
+
+def test_outside_a_git_checkout_a_project_without_skills_has_nothing_to_say(world, monkeypatch, capsys):
+    (world.project / ".git").rmdir()
+    with_key(monkeypatch, Workspace())
+    decimalai.agent_config("order-support")
+    assert "was not given" not in capsys.readouterr().err
+
+
 def test_a_platform_that_does_not_answer_connects_nothing_and_the_next_run_tries_again(world, monkeypatch):
     keyless_phase(world)
     workspace = Workspace("order-support")

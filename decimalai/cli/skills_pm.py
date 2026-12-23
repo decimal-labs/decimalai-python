@@ -184,7 +184,7 @@ def _print_result(result: Any, *, nothing: Optional[str] = None) -> None:
             glyph = "✓"
         click.echo(f"  {glyph} {change}")
     _print_problems(result.problems)
-    if nothing and result.ok and not result.changes:
+    if nothing and result.ok and not result.changes and not result.problems:
         click.echo(f"  ✓ {nothing}")
 
 

@@ -16,6 +16,11 @@ and patch releases are fixes.
 - `decimalai init --framework langchain`: the generated `run()` returned such a model's answer as
   a raw list of blocks. It returns the text. In a file you already generated, change
   `state["messages"][-1].content` to `state["messages"][-1].text`.
+- Setting `DECIMAL_API_KEY` in a project outside a git repository: the new agent is not given the
+  skills `.decimal/skills.toml` lists (that needs a repository), and the first run now says so and
+  how to add them. They used to vanish without a word.
+- `decimalai skills install` no longer ends with "every skill matches the lock" after saying it
+  left an edited one alone.
 
 ## [0.31.0] — 2026-12-20
 
