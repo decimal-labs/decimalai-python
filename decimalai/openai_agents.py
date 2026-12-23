@@ -87,7 +87,7 @@ def _coerce_span_id(raw: Any) -> Optional[UUID]:
         return uuid5(NAMESPACE_OID, s)
 
 from .schema.common import FinishReason, SourceType, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config
+from .schema.manifest import ManifestTracker, extract_from_config, tool_definition
 from .schema.trace import (
     FINAL_OUTPUT_MAX_CHARS,
     LlmCallRecord,
@@ -989,6 +989,10 @@ def _agent_model_name(agent: Any) -> Optional[str]:
     return name if isinstance(name, str) and name else None
 
 
+#: What the Agents SDK, and so each run's spans, calls every hosted MCP server.
+_ANY_HOSTED_SERVER = "hosted_mcp"
+
+
 def _introspect_agent(agent: Any) -> Dict[str, Any]:
     """Introspect an OpenAI Agents SDK Agent object for manifest data.
 
@@ -1014,6 +1018,8 @@ def _introspect_agent(agent: Any) -> Dict[str, Any]:
             name = getattr(t, "name", None) or str(t)
             if name in _SKILL_TOOL_NAMES:
                 continue
+            if name == _ANY_HOSTED_SERVER:
+                name = tool_definition(getattr(t, "tool_config", None)).get("name") or name
             tool_entry: Dict[str, Any] = {"name": name}
             # FunctionTool carries a description and params_json_schema; hosted tools
             # carry neither.
@@ -1977,6 +1983,8 @@ def _declare(
             # schemas), but never the reverse.
             if len(tool) >= len(state["tools"].get(name, {})):
                 state["tools"][name] = tool
+        if any(name.startswith("mcp:") for name in state["tools"]):  # the agent said which servers
+            state["tools"].pop(_ANY_HOSTED_SERVER, None)
         for key, cfg in (models or {}).items():
             if not cfg:
                 continue

@@ -15,7 +15,7 @@ import time
 import warnings
 from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -430,6 +430,9 @@ OWN_TOOLS = frozenset({"load_skill"})
 #: How many tools a version put together from several runs grows to.
 MOST_TOOLS = 256
 
+#: Of how many agents a process remembers what their runs showed.
+MOST_AGENTS = 500
+
 #: Where frameworks and providers put a tool's inputs.
 _TOOL_INPUTS = ("schema", "input_schema", "parameters", "parameters_json_schema", "params_json_schema", "inputSchema")
 
@@ -459,11 +462,24 @@ def add_tools(known: Dict[str, Dict[str, Any]], seen: Dict[str, Dict[str, Any]])
             known[name] = tool
 
 
+def known_agent(agents: Dict[str, Any], agent_name: str, unknown: Callable[[], Any]) -> Any:
+    """What ``agents`` holds of this one, or a new ``unknown()``. Of too many, those used last are kept.
+
+    An app with an agent name for each customer would otherwise hold every customer's tools for as long as it
+    runs. One that is forgotten starts afresh.
+    """
+    known = agents.pop(agent_name, None) or unknown()
+    agents[agent_name] = known
+    while len(agents) > MOST_AGENTS:
+        del agents[next(iter(agents))]
+    return known
+
+
 def tool_definition(tool: Any) -> Dict[str, Any]:
     """A tool as ``{"name", "description", "schema"}``, whichever way its framework or provider writes it.
 
     What the tool doesn't say is left out. A provider's own tool (``{"type": "web_search"}``) has no name and
-    goes by its type.
+    goes by its type, an MCP server that the provider calls by the server's name: ``mcp:github``.
     """
     if not isinstance(tool, dict):
         return {}
@@ -471,6 +487,9 @@ def tool_definition(tool: Any) -> Dict[str, Any]:
     told = tool if nested is None else nested
     found: Dict[str, Any] = {}
     name = told.get("name") or (tool.get("type") if tool.get("type") not in ("function", "custom") else None)
+    server = tool.get("server_label") or tool.get("mcp_server_name")  # OpenAI's and Anthropic's word for it
+    if isinstance(server, str) and server:
+        name = f"mcp:{server}"
     if isinstance(name, str) and name:
         found["name"] = name
     if isinstance(told.get("description"), str):
@@ -496,11 +515,17 @@ def tools_offered(definitions: Any) -> List[Dict[str, Any]]:
 
 
 def _unpacked(entry: Any) -> List[Any]:
-    """The tools in one entry. Gemini puts all of an agent's functions into one, beside its own tools by name."""
+    """The tools in one entry. OpenAI can put several into a namespace. Gemini puts all of an agent's functions
+    into one, beside its MCP servers and its own tools by name."""
+    if isinstance(entry, dict) and entry.get("type") == "namespace" and isinstance(entry.get("tools"), list):
+        return entry["tools"]
     if not isinstance(entry, dict) or any(key in entry for key in ("name", "type", "function", "custom", "toolSpec")):
         return [entry]
     packed = entry.get("function_declarations") or entry.get("functionDeclarations") or []
+    servers = entry.get("mcp_servers") or entry.get("mcpServers") or []
     return [*(packed if isinstance(packed, (list, tuple)) else ()),
+            *({"server_label": server.get("name")} for server in (servers if isinstance(servers, (list, tuple)) else ())
+              if isinstance(server, dict)),
             *({"name": key} for key, settings in entry.items() if isinstance(settings, dict))]
 
 

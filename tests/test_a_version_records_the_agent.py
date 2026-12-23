@@ -67,6 +67,26 @@ def test_a_providers_own_tool_goes_by_its_type():
     assert "name" not in tool_definition({"type": "function"})
 
 
+SERVERS = {
+    "OpenAI": lambda name: {"type": "mcp", "server_label": name, "server_url": f"https://{name}.test/mcp"},
+    "Anthropic": lambda name: {"type": "mcp_toolset", "mcp_server_name": name},
+    "Gemini": lambda name: {"mcp_servers": [{"name": name, "streamable_http_transport": {"url": f"https://{name}.test"}}]},
+}
+
+
+@pytest.mark.parametrize("provider", SERVERS)
+def test_an_mcp_server_goes_by_its_own_name(provider):
+    """Every server was called "mcp": one swapped for another, or one more, was no change."""
+    server = SERVERS[provider]
+    assert tools_offered([server("github"), server("stripe")]) == [{"name": "mcp:github"}, {"name": "mcp:stripe"}]
+
+
+def test_a_namespace_is_the_tools_in_it():
+    crm = {"type": "namespace", "name": "crm", "description": "Customers.", "tools": [
+        SHAPES["OpenAI responses"], {"type": "function", "name": "delete_customer", "defer_loading": True}]}
+    assert tools_offered([crm]) == [{**SAID, "schema": ORDER}, {"name": "delete_customer"}]
+
+
 def test_the_tools_a_model_is_offered():
     gemini = {"function_declarations": [
         {"name": "refund_order", "parameters": {"type": "OBJECT", "properties": {"order_id": {"type": "STRING"}}}}]}
@@ -441,6 +461,14 @@ def _openai(request: httpx2.Request) -> httpx2.Response:
     """OpenAI's chat API: a question that says CALL <tool> gets that tool called, when it is offered."""
     body = json.loads(request.content)
     ASKED.append(body)
+    if request.url.path.endswith("/responses"):  # where LangChain asks when one of the tools is OpenAI's own
+        return httpx2.Response(200, json={
+            "id": "resp_1", "object": "response", "created_at": 1, "model": body["model"], "status": "completed",
+            "output": [{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": "It left on Monday.", "annotations": []}]}],
+            "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+                      "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}})
     offered = {t["function"]["name"]: t["function"].get("parameters") for t in body.get("tools") or [] if "function" in t}
     question = next((str(m["content"]) for m in reversed(body["messages"]) if m["role"] == "user"), "")
     calls = _calls_for(question, offered, body["messages"][-1]["role"] == "tool")
@@ -912,6 +940,16 @@ def test_a_prompt_written_while_the_agent_runs_is_said_to_be_unknown(platform, c
     assert "prompts=" in said and "models=" not in said and "tools=" not in said
 
 
+def test_another_mcp_server_is_another_version(platform):
+    def helper(server: str) -> Any:
+        return create_agent(gpt(), tools=[look_up_order, SERVERS["OpenAI"](server)], system_prompt=SYSTEM)
+
+    seen = {server: (platform.ci(helper(server)), *platform.production(helper(server))) for server in ("github", "stripe")}
+    for server, (in_ci, in_production) in seen.items():
+        assert sorted(recorded(in_ci)["tool"]) == sorted(recorded(in_production)["tool"]) == ["look_up_order", f"mcp:{server}"]
+    assert seen["github"][0].manifest_hash != seen["stripe"][0].manifest_hash
+
+
 def test_what_the_caller_passes_fills_the_gap(platform, caplog):
     with caplog.at_level(logging.WARNING):
         version = platform.ci(UNREADABLE_PROMPTS["a function writes it"](), prompts={"system": SYSTEM})
@@ -1361,6 +1399,15 @@ def test_a_tool_edited_in_a_running_notebook_is_a_new_version(platform):
     first, second = platform.versions
     assert sorted(recorded(first)["tool"]["look_up_order"]["parameters"]["properties"]) == ["detailed", "order_id"]
     assert sorted(recorded(second)["tool"]["look_up_order"]["parameters"]["properties"]) == ["email", "order_id"]
+
+
+def test_an_agent_name_per_customer_does_not_fill_the_memory(platform, monkeypatch):
+    monkeypatch.setattr("decimalai.schema.manifest.MOST_AGENTS", 2)
+    agent = create_agent(gpt(), tools=TOOLS, system_prompt=SYSTEM)
+    for customer in ("ann", "bob", "ann", "cem", "ann", "bob"):
+        agent.invoke({"messages": [("user", "Hello")]}, config={"callbacks": [lc.CallbackHandler(agent_name=customer)]})
+    assert list(lc._seen_agents) == ["ann", "bob"]  # the two seen last
+    assert [version.agent_name for version in platform.versions] == ["ann", "bob", "cem"]  # nobody got another version
 
 
 def test_tool_names_made_up_for_each_request_do_not_make_an_endless_version(platform):

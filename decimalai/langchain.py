@@ -67,6 +67,7 @@ from .schema.manifest import (
     ManifestTracker,
     add_tools,
     extract_from_config,
+    known_agent,
 )
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
 
@@ -303,7 +304,7 @@ def _made_of(agent_name: str, state: "_RunState") -> tuple:
     """
     with _manifest_lock:
         _forget_manifests_if_tracker_reset()
-        seen = _seen_agents.setdefault(agent_name, _SeenAgent())
+        seen = known_agent(_seen_agents, agent_name, _SeenAgent)
         add_tools(seen.called, {name: tool for name, tool in state.seen_tools.items() if name not in OWN_TOOLS})
         step = (state.own_step.count("|"), state.own_step)
         if state.own_call > seen.own_call:

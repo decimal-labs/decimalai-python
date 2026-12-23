@@ -232,6 +232,17 @@ def test_another_setting_for_the_same_model_is_another_version(platform):
     assert again == cold
 
 
+def test_an_agent_name_per_customer_does_not_fill_the_memory(platform, monkeypatch):
+    monkeypatch.setattr("decimalai.schema.manifest.MOST_AGENTS", 2)
+    for customer in ("ann", "bob", "ann", "cem", "ann", "bob"):
+        _run(customer, "look_up")
+
+    assert platform.misfiled() == []
+    assert list(generic._agents) == ["ann", "bob"]  # the two seen last
+    assert platform.registrations == {"ann": 1, "bob": 2, "cem": 1}  # one that was forgotten starts afresh
+    assert len(set(platform.versions_of("bob"))) == 1
+
+
 def test_tool_names_made_up_for_each_run_do_not_make_an_endless_version(platform):
     """``fetch_4711`` and the like: every new name is a new version, and each would hold all the names before."""
     for n in range(MOST_TOOLS + 40):

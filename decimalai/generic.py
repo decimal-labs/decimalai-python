@@ -32,6 +32,7 @@ from .schema.manifest import (
     ManifestTracker,
     add_tools,
     extract_from_config,
+    known_agent,
 )
 from .schema.trace import LlmCallRecord, RunTrace, TraceSpan
 
@@ -89,7 +90,7 @@ def _known(agent_name: str) -> _Agent:
     """This agent's state. Call it with ``_manifest_lock`` held."""
     if _manifest_tracker.last_hash is None:
         _agents.clear()
-    return _agents.setdefault(agent_name, _Agent())
+    return known_agent(_agents, agent_name, _Agent)
 
 
 class TraceContext:

@@ -37,6 +37,10 @@ and patch releases are fixes.
 - LangChain and LangGraph: changing the answer's format (`response_format=`, `with_structured_output()`)
   makes a new version whichever way the model is asked for it. OpenAI's default way and Claude's went
   unnoticed.
+- An MCP server that the provider calls for you is listed by its own name (`mcp:github`), so swapping it
+  for another, or adding one, is a new version. The OpenAI Agents SDK's went by `hosted_mcp`, whichever
+  server it was: with `instrument(agent=...)`, the first version after upgrading shows that one tool
+  replaced by the server's name.
 - `start_trace()` with several agents in one program, such as a parent and its child: from the second
   round on, each agent's runs were filed under another agent's version.
 - If DecimalAI could not take an agent's new version for a moment, waiting runs could be lost, and the

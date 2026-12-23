@@ -550,6 +550,26 @@ class TestUtilities:
         assert look_up["schema"] == look_up_order.params_json_schema
         assert web_search == {"name": "web_search"}  # a hosted tool says neither
 
+    def test_an_mcp_server_goes_by_its_own_name(self, monkeypatch):
+        """The Agents SDK calls every hosted server "hosted_mcp", and so do its spans: one
+        swapped for another, or one more, was no change to the agent."""
+        agents = pytest.importorskip("agents")
+        from decimalai import openai_agents as oa
+
+        monkeypatch.setattr(oa, "_declared", {})
+        agent = agents.Agent(name="support", instructions="Help.", tools=[
+            agents.HostedMCPTool(tool_config={"type": "mcp", "server_label": server,
+                                              "server_url": f"https://{server}.test/mcp", "require_approval": "never"})
+            for server in ("github", "stripe")])
+        tools = oa._introspect_agent(agent)["tools"]
+        assert tools == [{"name": "mcp:github"}, {"name": "mcp:stripe"}]
+        oa._declare("support", tools=tools, from_agent=True)
+        in_a_run = [{"name": tool.name} for tool in agent.tools]
+        assert in_a_run == [{"name": "hosted_mcp"}] * 2
+        assert oa._declare("support", tools=in_a_run)["tools"] == tools
+        # Without the agent at hand, the spans' name is all there is.
+        assert oa._declare("another", tools=in_a_run)["tools"] == [{"name": "hosted_mcp"}]
+
     def test_parse_iso(self):
         from decimalai.openai_agents import _parse_iso
 
