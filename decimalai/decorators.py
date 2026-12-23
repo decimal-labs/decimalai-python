@@ -45,6 +45,8 @@ from typing import (
     get_type_hints,
 )
 
+from .schema.manifest import FromCode
+
 logger = logging.getLogger("decimalai")
 
 # Module-level registry of decorated tools — consumed by the generic
@@ -145,11 +147,11 @@ def _function_to_tool_schema(fn: Callable) -> Dict[str, Any]:
         if param_name in ("self", "cls"):
             continue
 
-        param_schema: Dict[str, Any] = {}
+        param_schema: Dict[str, Any] = FromCode()
 
         # Get type from hints
         if param_name in hints:
-            param_schema = _python_type_to_json_schema(hints[param_name])
+            param_schema.update(_python_type_to_json_schema(hints[param_name]))
 
         # Add default value
         if param.default is not inspect.Parameter.empty:

@@ -11,8 +11,9 @@ and patch releases are fixes.
 - A version of an agent now holds what each tool says it does and the fields it takes, not only a
   fingerprint of them. DecimalAI can then say which field was renamed, added or removed, and offer to
   repair older runs; before, every change to a tool read "traces will break". After upgrading, most
-  agents get one new version, with nothing to act on. With `init(send_text=False)`, names, types and
-  required fields are sent and the wording is not.
+  agents get one new version, with nothing to act on. A default written in a `@decimalai.tool` function
+  that isn't a number or a switch is sent as a fingerprint, since only your code knows it. With
+  `init(send_text=False)`, names, types and required fields are sent and the wording is not.
 
 ### Fixed
 
@@ -33,8 +34,9 @@ and patch releases are fixes.
   plan's limit, no longer holds up every other run for up to a minute each.
 - Google ADK and LlamaIndex: when an agent went back to a model it had used before, its runs stayed
   filed under the other model's version.
-- `init(send_text=False)` still sent the wording of tools, skills, guardrails and answer formats with
-  each version, and the answer format's wording with each run. Only names, types and fingerprints go now.
+- `init(send_text=False)` still sent the wording of tools, skills, guardrails, model settings and
+  answer formats with each version, and the answer format's wording with each run. Only names, types and
+  fingerprints go now.
 - A tool whose inputs can't be described, such as one that takes a function, no longer stops
   `flush_manifest_for_ci()`.
 - LangChain and LangGraph with a model that thinks before it answers, such as Claude Haiku 5.5:

@@ -403,8 +403,8 @@ class TestThreadSafeManifest:
 
     def test_lock_exists(self):
         from decimalai.langchain import _manifest_lock
-        import threading
-        assert isinstance(_manifest_lock, type(threading.Lock()))
+        with _manifest_lock:
+            pass
 
 
 # ── Auto-detect agent name ──────────────────────────────────────

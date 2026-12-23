@@ -15,17 +15,19 @@ import json
 import logging
 import re
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
+from pydantic import BaseModel, Field
 
 import decimalai
 import decimalai._config as cfg
 from decimalai._config import DecimalConfig
 from decimalai._text_free import manifest_without_text, trace_without_text
-from decimalai.schema.manifest import MOST_TOOLS, ManifestTracker, extract_from_config, tool_definition, tools_offered
+from decimalai.schema.manifest import (MOST_TOOLS, ManifestTracker, _hash_content, extract_from_config, tool_definition,
+                                       tools_offered)
 
 ORDER = {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}
 
@@ -76,6 +78,37 @@ def test_the_tools_a_model_is_offered():
         {"name": "google_search"},
     ]
     assert tools_offered(None) == tools_offered("tools") == tools_offered([]) == []
+
+
+def test_googles_own_way_of_writing_a_tool_reads_like_everybody_elses():
+    """Beside Google Search, LangChain hands a tool over as a dump of Google's objects: a field's type is an enum
+    with its address in memory, so each process made a version of its own."""
+    model = pytest.importorskip("langchain_google_genai").ChatGoogleGenerativeAI(model="gemini-3.5-flash", api_key="x")
+
+    def look_up(order_id: str, tags: List[str], limit: Optional[int] = None) -> str:
+        """Look up an order."""
+
+    google, ours = tools_offered(model.bind_tools([look_up, {"google_search": {}}]).kwargs["tools"])
+    assert google == {"name": "google_search"}
+    assert ours["name"] == "look_up" and ours["description"] == "Look up an order."
+    fields = ours["schema"]["properties"]
+    assert fields["order_id"] == {"type": "string"}
+    assert fields["tags"] == {"type": "array", "items": {"type": "string"}}
+    assert fields["limit"]["type"] == "integer"
+    assert ours["schema"]["type"] == "object" and sorted(ours["schema"]["required"]) == ["order_id", "tags"]
+    assert not re.search(r" at 0x|: null", json.dumps(ours, default=str))
+
+
+def test_googles_words_for_a_schema_are_read_and_a_field_may_be_called_like_one():
+    unset = dict.fromkeys(["any_of", "property_ordering", "default", "min_items", "nullable", "max_length"])
+    kind = {"_value_": "STRING", "_name_": "STRING", "__objclass__": "<enum at 0x1010ded40>"}
+    schema = {**unset, "type": {"_value_": "OBJECT"}, "required": ["type"], "properties": {
+        "type": {**unset, "type": kind, "max_length": 4},
+        "any_of": {**unset, "any_of": [{**unset, "type": kind}, {**unset, "type": {"_value_": "NULL"}}]}}}
+    (tool,) = tools_offered([{"function_declarations": [{"name": "find", "parameters": schema}], "google_search": None}])
+    assert tool["schema"] == {"type": "object", "required": ["type"], "properties": {
+        "type": {"type": "string", "maxLength": 4},
+        "any_of": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}
 
 
 # ── what a version keeps of a tool ─────────────────────────────────────────────────────────────────
@@ -143,6 +176,78 @@ def test_inputs_that_cannot_travel_never_stop_the_version(schema, sent):
     assert ("parameters" in json.loads(body)["components"][0]["schema_json"]) is sent
 
 
+KEY = "sk-live-7f3a91"
+
+
+class Client:
+    def __repr__(self):
+        return f"Client({KEY})"
+
+
+class Where(BaseModel):
+    region: str = KEY
+
+
+def _from_code(function: Callable) -> Dict[str, Any]:
+    """The tool `@decimalai.tool` makes of a function."""
+    return decimalai.tool(function)._decimal_tool_schema
+
+
+@pytest.fixture
+def no_tools_yet(monkeypatch):
+    monkeypatch.setattr("decimalai.decorators._registered_tools", {})
+
+
+def test_a_default_in_the_code_is_not_sent(no_tools_yet):
+    """A function's defaults were written for the program. One can be a key; 0.31 sent only a fingerprint of them."""
+    def search(query: str, limit: int = 10, fuzzy: bool = False, after: Optional[str] = None, key: str = KEY,
+               client: Any = Client(), headers: dict = {"Authorization": KEY}, where: Where = Where()) -> str:
+        """Search the shop."""
+
+    tool = _from_code(search)
+    (part,) = extract_from_config(agent_name="support-agent", tools=[tool]).components
+    assert KEY not in json.dumps(part.model_dump(mode="json"))
+    fields = part.schema_json["parameters"]["properties"]
+    assert fields["limit"] == {"type": "integer", "default": 10}
+    assert fields["fuzzy"] == {"type": "boolean", "default": False}
+    assert fields["after"]["default"] is None
+    assert "default" not in fields["key"] and fields["key"]["type"] == "string"
+    assert fields["where"]["properties"]["region"]["type"] == "string"
+    assert part.schema_json["parameters"]["required"] == ["query"]
+    # The fingerprint is still the one 0.31 made, of the schema with its defaults.
+    assert part.schema_json["input_schema_hash"] == _hash_content(json.loads(json.dumps(tool["schema"], default=str)))
+
+
+def test_another_default_in_the_code_still_shows(no_tools_yet):
+    def one(currency: str = "USD") -> str: ...
+    def other(currency: str = "EUR") -> str: ...
+    fields = []
+    for function in (one, other):
+        (part,) = extract_from_config(agent_name="support-agent", tools=[_from_code(function)]).components
+        fields.append(part.schema_json["parameters"]["properties"]["currency"])
+    assert fields[0] != fields[1]
+
+
+def test_a_default_that_is_an_object_is_the_same_in_every_process(no_tools_yet):
+    """`str()` of an object names its address in memory, which made another version in each process."""
+    kept = []
+
+    def version() -> str:
+        class Connection: ...
+        kept.append(Connection())
+
+        def search(query: str, connection: Any = kept[-1]) -> str: ...
+        return extract_from_config(agent_name="support-agent", tools=[_from_code(search)]).manifest_hash
+
+    assert version() == version() and str(kept[0]) != str(kept[1])
+
+
+def test_a_default_in_a_schema_the_caller_wrote_is_sent():
+    schema = {"type": "object", "properties": {"currency": {"type": "string", "default": "USD"}}}
+    (part,) = extract_from_config(agent_name="support-agent", tools=[{"name": "price", "schema": schema}]).components
+    assert part.schema_json["parameters"] == schema
+
+
 # ── init(send_text=False) ──────────────────────────────────────────────────────────────────────────
 
 PRIVATE = "ACME-PRIVATE"
@@ -176,22 +281,88 @@ def test_without_text_a_tool_keeps_its_shape_and_loses_its_words():
     assert inputs["$defs"]["Region"]["type"] == "string"
 
 
-def test_without_text_no_part_of_a_version_quotes_anybody():
-    snapshot = extract_from_config(
-        agent_name="filing-reader", prompts={"system": PRIVATE},
-        tools=[{"name": "look_up_order", "annotations": {"title": PRIVATE, "readOnlyHint": True}}],
-        skills=[{"name": "read-10-k", "hash": "a" * 64, "description": PRIVATE}],
-        guardrails=[{"name": "pii", "kind": "pii", "scope": "output", "description": PRIVATE}],
+SAYS = f"{PRIVATE} said something"
+CARD = 4111111111111111
+
+
+def _everything_somebody_wrote() -> Dict[str, Any]:
+    """Every part a version can have, with somebody's words (and a card number) wherever one can stand."""
+    schema = {
+        "type": "object", "title": SAYS, "required": ["a", SAYS], "properties": {
+            "a": {"type": "string", "example": SAYS, "examples": [SAYS], "format": SAYS, "$comment": SAYS, "minLength": 4},
+            "b": {"type": SAYS, "name": SAYS, "required": [SAYS], "propertyOrdering": [SAYS], "modalities": [SAYS]},
+            "c": {"type": "integer", "example": CARD, "x-account": CARD, "default": CARD, "maximum": 9},
+            "d": {"$ref": SAYS, "x-order": SAYS, "enumDescriptions": [SAYS], "x-more": {"type": SAYS}},
+            "e": {"type": ["string", "null"], "nullable": True, "enum": {"a": SAYS}, "default": {"text": SAYS}},
+            "f": {"patternProperties": {SAYS: {"description": SAYS}}, "dependentRequired": {"a": [SAYS]}},
+            "g": SAYS, "h": [SAYS]},
+        "$defs": {"G": {"type": "object", "description": SAYS, "properties": {"z": {"description": SAYS}}}}}
+    return dict(
+        prompts={"system": SAYS},
+        tools=[{"name": "look_up_order", "description": SAYS, "schema": schema, "output_schema": {"description": SAYS},
+                "annotations": {"title": SAYS, "name": SAYS, "type": SAYS, "readOnlyHint": True}, "stability": SAYS}],
+        models={"default": {"provider": "openai", "model": "gpt-4o", "temperature": 0.2, "reasoning_effort": "low",
+                            "instructions": SAYS, "response_format": {"description": SAYS}, "stop": [SAYS]}},
+        subagents=[{"name": "billing", "description": SAYS, "instructions": SAYS}],
+        skills=[{"name": "read-10-k", "hash": "a" * 64, "description": SAYS, "body": SAYS, "stability": SAYS}],
+        guardrails=[{"name": "pii", "kind": "pii", "scope": "output", "description": SAYS, "rules": SAYS},
+                    {"name": "tone", "kind": SAYS, "scope": SAYS}],
         output_schema={"type": "json_schema", "json_schema": {"name": "Answer", "strict": True, "schema": {
-            "type": "object", "description": PRIVATE, "properties": {"text": {"type": "string", "description": PRIVATE}}}}},
-        behavioral_policy={"policy_id": "refunds", "policy_hash": "b" * 64, "rules": {"refund": PRIVATE}})
-    sent = manifest_without_text(snapshot.model_dump(mode="json"))
-    assert PRIVATE not in json.dumps(sent)
-    kept = {part["component_type"]: part["schema_json"] for part in sent["components"]}
-    assert kept["tool"]["annotations"] == {"readOnlyHint": True}
-    assert kept["guardrail"]["kind"] == "pii" and kept["behavioral_policy"]["policy_id"] == "refunds"
-    assert kept["output_schema"]["json_schema"] == {
+            "type": "object", "description": SAYS, "properties": {"text": {"type": "string", "description": SAYS}}}}},
+        workflow={"name": "flow", "description": SAYS, "nodes": [{"name": "plan", "instructions": SAYS}], "notes": {SAYS: 1}},
+        context_config={"retrieval": {"source": "pinecone", "top_k": 5, "query_template": SAYS}, "memory": {"policy": SAYS}},
+        behavioral_policy={"policy_id": "refunds", "policy_hash": "b" * 64, "rules": {"refund": SAYS, "limit": CARD}},
+        environment={"region": "us", "notes": SAYS, "feature_flags": {"new": SAYS}})
+
+
+def _without_text(parts: Dict[str, Any]) -> Dict[str, Any]:
+    return manifest_without_text(extract_from_config(agent_name="filing-reader", **parts).model_dump(mode="json"))
+
+
+def test_without_text_no_part_of_a_version_quotes_anybody():
+    sent = _without_text(_everything_somebody_wrote())
+    assert PRIVATE not in json.dumps(sent) and str(CARD) not in json.dumps(sent)
+    kept = {(part["component_type"], part["component_name"]): part["schema_json"] for part in sent["components"]}
+    assert kept["tool", "look_up_order"]["annotations"] == {"readOnlyHint": True}
+    inputs = kept["tool", "look_up_order"]["parameters"]
+    assert inputs["required"] == ["a"]
+    assert inputs["properties"]["a"]["type"] == "string" and inputs["properties"]["a"]["minLength"] == 4
+    assert inputs["properties"]["c"]["maximum"] == 9
+    model = kept["model", "default"]
+    assert (model["provider"], model["model"], model["temperature"], model["reasoning_effort"]) == ("openai", "gpt-4o", 0.2, "low")
+    assert sent["agent_models_json"]["default"] == model
+    assert kept["guardrail", "pii"]["kind"] == "pii" and kept["guardrail", "pii"]["scope"] == "output"
+    assert kept["behavioral_policy", "behavioral_policy"] == {"policy_id": "refunds", "policy_hash": "b" * 64}
+    assert kept["context_config", "context"]["retrieval"]["source"] == "pinecone"
+    assert kept["context_config", "context"]["retrieval"]["top_k"] == 5
+    assert kept["environment", "environment"]["region"] == "us"
+    assert kept["workflow", "flow"]["nodes"][0]["name"] == "plan"
+    assert kept["output_schema", "output"]["json_schema"] == {
         "name": "Answer", "strict": True, "schema": {"type": "object", "properties": {"text": {"type": "string"}}}}
+
+
+def test_without_text_a_default_is_not_taken_for_a_value():
+    """The platform fills a new field of older runs with its default: a fingerprint is none."""
+    sent = _on_the_wire({"name": "price", "schema": {"type": "object", "properties": {"currency": {"default": "USD"}}}})
+    assert "default" not in sent["parameters"]["properties"]["currency"]
+    other = _on_the_wire({"name": "price", "schema": {"type": "object", "properties": {"currency": {"default": "EUR"}}}})
+    assert sent["parameters"] != other["parameters"]
+
+
+@pytest.mark.parametrize("kind, change", [
+    ("models", lambda parts: parts["models"]["default"].update(instructions="other words")),
+    ("workflow", lambda parts: parts["workflow"]["nodes"][0].update(instructions="other words")),
+    ("context_config", lambda parts: parts["context_config"]["retrieval"].update(query_template="other words")),
+    ("environment", lambda parts: parts["environment"].update(notes="other words")),
+])
+def test_without_text_other_words_still_show_as_a_change(kind, change):
+    parts = _everything_somebody_wrote()
+    before = _without_text(parts)
+    change(parts)
+    after = _without_text(parts)
+    changed = [old["component_type"] for old, new in zip(before["components"], after["components"])
+               if old["schema_json"] != new["schema_json"]]
+    assert changed == [kind.removesuffix("s")]
 
 
 @pytest.mark.parametrize("kind", ["tool", "model", "workflow"])
@@ -236,7 +407,6 @@ from langchain_core.tools import tool  # noqa: E402
 from langchain_openai import ChatOpenAI  # noqa: E402
 from langgraph.graph import END, START, MessagesState, StateGraph  # noqa: E402
 from langgraph.prebuilt import ToolNode, create_react_agent, tools_condition  # noqa: E402
-from pydantic import BaseModel, Field  # noqa: E402
 
 import decimalai._langchain_config as lcc  # noqa: E402
 import decimalai.langchain as lc  # noqa: E402

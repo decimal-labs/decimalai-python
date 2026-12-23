@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import secrets
 import time
 import warnings
@@ -411,9 +412,14 @@ def _mint_amf_id() -> str:
     return f"amf_{_crockford_encode(now_ms, 10)}{_crockford_encode(rand, 16)}"
 
 
+def _as_text(value: Any) -> str:
+    """What JSON has no form for, as text that reads the same in every process: `str()` of an object names its address."""
+    return re.sub(r" at 0x[0-9a-fA-F]+", "", str(value))
+
+
 def _hash_content(content: Any) -> str:
     """SHA-256 hash of JSON-serialized content."""
-    serialized = json.dumps(content, sort_keys=True, default=str)
+    serialized = json.dumps(content, sort_keys=True, default=_as_text)
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
@@ -432,6 +438,13 @@ _TOOL_INPUTS = ("schema", "input_schema", "parameters", "parameters_json_schema"
 _DEEPEST_INPUTS = 50
 
 _GEMINI_TYPES = frozenset({"STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT", "NULL"})
+
+#: What Google's library calls the words of JSON Schema.
+_GOOGLES_WORDS = {
+    "any_of": "anyOf", "additional_properties": "additionalProperties", "defs": "$defs", "ref": "$ref",
+    "max_items": "maxItems", "min_items": "minItems", "max_length": "maxLength", "min_length": "minLength",
+    "max_properties": "maxProperties", "min_properties": "minProperties", "property_ordering": "propertyOrdering",
+}
 
 
 def add_tools(known: Dict[str, Dict[str, Any]], seen: Dict[str, Dict[str, Any]]) -> None:
@@ -477,7 +490,7 @@ def tools_offered(definitions: Any) -> List[Dict[str, Any]]:
             if "name" not in found or found["name"] in OWN_TOOLS:
                 continue
             if "schema" in found:
-                found["schema"] = _plain_types(found["schema"])
+                found["schema"] = _plain_schema(found["schema"])
             offered.append(found)
     return offered
 
@@ -491,12 +504,47 @@ def _unpacked(entry: Any) -> List[Any]:
             *({"name": key} for key, settings in entry.items() if isinstance(settings, dict))]
 
 
-def _plain_types(schema: Any) -> Any:
-    """A schema with Gemini's capital type names written the way everybody else writes them."""
-    if isinstance(schema, dict):
-        return {key: value.lower() if key == "type" and isinstance(value, str) and value in _GEMINI_TYPES
-                else _plain_types(value) for key, value in schema.items()}
-    return [_plain_types(value) for value in schema] if isinstance(schema, list) else schema
+def _plain_schema(schema: Any) -> Any:
+    """A schema from Gemini or from Google's library, written the way everybody else writes one."""
+    if isinstance(schema, list):
+        return [_plain_schema(value) for value in schema]
+    if not isinstance(schema, dict):
+        return schema
+    if "property_ordering" in schema and "any_of" in schema:  # the library's own object, every word it knows spelled out
+        schema = {_GOOGLES_WORDS.get(word, word): value for word, value in schema.items() if value is not None}
+    plain: Dict[str, Any] = {}
+    for word, value in schema.items():
+        if word == "type":  # an enum there, or a field called "type"
+            value = value.get("_value_", value) if isinstance(value, dict) else value
+            value = value.lower() if isinstance(value, str) and value in _GEMINI_TYPES else value
+        plain[word] = _plain_schema(value)
+    return plain
+
+
+class FromCode(dict):
+    """The schema of one input of a tool, as its function's signature has it.
+
+    A default in it was written for the program. It can be a key, or an object that prints one. It counts in the
+    tool's fingerprint, and it isn't sent.
+    """
+
+
+def _without_code(schema: Any, from_code: bool = False) -> Any:
+    """A tool's inputs, a default that only the program knows (see `FromCode`) as ``default_hash``."""
+    from_code = from_code or isinstance(schema, FromCode)
+    if isinstance(schema, list):
+        return [_without_code(value, from_code) for value in schema]
+    if not isinstance(schema, dict):
+        return schema
+    kept: Dict[str, Any] = {}
+    for word, value in schema.items():
+        if word in ("properties", "$defs", "definitions") and isinstance(value, dict):  # a field may be called "default"
+            kept[word] = {name: _without_code(field, from_code) for name, field in value.items()}
+        elif word == "default" and from_code and not (value is None or isinstance(value, (bool, int, float))):
+            kept["default_hash"] = _hash_content(value)
+        else:
+            kept[word] = _without_code(value, from_code)
+    return kept
 
 
 def _inputs_to_send(schema: Any) -> Optional[Dict[str, Any]]:
@@ -504,7 +552,7 @@ def _inputs_to_send(schema: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(schema, dict) or not schema:
         return None
     try:
-        inputs = json.loads(json.dumps(schema, default=str, allow_nan=False))
+        inputs = json.loads(json.dumps(_without_code(schema), default=_as_text, allow_nan=False))
     except (TypeError, ValueError, RecursionError):
         return None
     level, depth = [inputs], 0
