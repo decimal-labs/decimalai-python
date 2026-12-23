@@ -26,6 +26,17 @@ and patch releases are fixes.
   AI, and `start_trace()`), so its history was full of changes nobody made. A version now holds the
   tools the model is offered. `start_trace()` only sees the tools a run calls: it adds them up, and
   `@decimalai.tool` declares them from the start.
+- LangGraph: a graph of several agents, such as a router and its specialists, got a new version each
+  time another one of them answered. It settles on one version now, which holds the tools of all of
+  them.
+- LangChain and LangGraph: what your agent asks a model on the side, such as a first step that sorts
+  the question, a chain inside a tool or a middleware that sums up, could stand in the agent's version
+  in place of its own model and prompt.
+- LangChain and LangGraph: a run whose agent asks an `agent_config()` agent through a tool was filed
+  under the agent it asked. It is filed under the agent that started it.
+- LangChain and LangGraph: changing the answer's format (`response_format=`, `with_structured_output()`)
+  makes a new version whichever way the model is asked for it. OpenAI's default way and Claude's went
+  unnoticed.
 - `start_trace()` with several agents in one program, such as a parent and its child: from the second
   round on, each agent's runs were filed under another agent's version.
 - If DecimalAI could not take an agent's new version for a moment, waiting runs could be lost, and the

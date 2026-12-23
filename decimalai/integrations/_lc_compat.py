@@ -20,6 +20,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..schema.manifest import tools_offered
+
 logger = logging.getLogger("decimalai.langchain.compat")
 
 # ── Version Detection ──────────────────────────────────────────
@@ -354,10 +356,25 @@ def declared_model(
     }
 
 
-def declared_output(invocation_params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """The format the call asks the answer in, when it asks for one."""
-    asked = (invocation_params or {}).get("response_format")
-    return asked if isinstance(asked, dict) and asked else None
+def declared_tools_and_output(
+    invocation_params: Optional[Dict[str, Any]], options: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """The tools a call offers, and the format it asks the answer in, when it asks for one.
+
+    ``with_structured_output()`` has some models, Claude by default, answer by calling a
+    tool that stands for the answer. That one is the format, not a tool of the agent's.
+    """
+    params, how = invocation_params or {}, (options or {}).get("ls_structured_output_format") or {}
+    tools = tools_offered(params.get("tools"))
+    asked = params.get("response_format") or (params.get("output_config") or {}).get("format")
+    if tools and (how.get("kwargs") or {}).get("method") == "function_calling":
+        tools, asked = [], {"type": "json_schema", "json_schema": tools[0]}
+    elif hasattr(asked, "model_json_schema"):
+        try:
+            asked = {"type": "json_schema", "json_schema": asked.model_json_schema()}
+        except Exception:       # a format no JSON schema describes
+            asked = None
+    return tools, asked if isinstance(asked, dict) and asked else None
 
 
 # ── Output Extraction ──────────────────────────────────────────

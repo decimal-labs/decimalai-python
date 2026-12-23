@@ -1679,7 +1679,7 @@ def flush_manifest_for_ci(
     if chain is not None:
         from .integrations.langchain_introspect import read_agent
 
-        read = read_agent(chain)
+        read = read_agent(chain, agent_name)
         passed = {"tools": tools, "model": models, "prompt": prompts}
         unread = [part for part in read.unread if not passed[part]]
         tools = tools or read.tools

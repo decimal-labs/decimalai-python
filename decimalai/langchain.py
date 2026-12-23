@@ -51,7 +51,7 @@ except Exception:  # noqa: BLE001 - any import failure means "not installed"
 from ._usage import anthropic_cache_split
 from .integrations._lc_compat import (
     declared_model,
-    declared_output,
+    declared_tools_and_output,
     extract_cache_usage,
     extract_message_content,
     extract_model_name,
@@ -67,7 +67,6 @@ from .schema.manifest import (
     ManifestTracker,
     add_tools,
     extract_from_config,
-    tools_offered,
 )
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
 
@@ -273,10 +272,11 @@ def _forget_manifests_if_tracker_reset() -> None:
 class _SeenAgent:
     """What an agent's runs in this process have shown of it, see `_made_of`."""
 
-    __slots__ = ("own_call", "offered", "called", "model", "prompts", "output_contract")
+    __slots__ = ("own_call", "own_step", "offered", "called", "model", "prompts", "output_contract")
 
     def __init__(self) -> None:
         self.own_call = -1  # how much the model call the rest is from is the agent's own
+        self.own_step = (0, "")  # and where in the graph it was made
         self.offered: Dict[str, Dict[str, Any]] = {}
         self.called: Dict[str, Dict[str, Any]] = {}
         self.model: Optional[Dict[str, Any]] = None
@@ -296,17 +296,25 @@ def _made_of(agent_name: str, state: "_RunState") -> tuple:
     list only grows. And a run may ask the agent's model nothing at all: it fails before,
     a step answers by itself, only a classifier or a sub-agent is asked. That says nothing
     about the agent; what its other runs showed is not gone.
+
+    A graph can hold several agents, and a question goes to one or the other. The tools of
+    all add up. The model and the prompt are those of one, always the same whichever is
+    asked: the outermost, of those the first by name.
     """
     with _manifest_lock:
         _forget_manifests_if_tracker_reset()
         seen = _seen_agents.setdefault(agent_name, _SeenAgent())
         add_tools(seen.called, {name: tool for name, tool in state.seen_tools.items() if name not in OWN_TOOLS})
+        step = (state.own_step.count("|"), state.own_step)
         if state.own_call > seen.own_call:
-            seen.own_call, seen.offered, seen.output_contract = state.own_call, {}, None
+            seen.own_call, seen.own_step, seen.offered, seen.output_contract = state.own_call, step, {}, None
         if state.own_call == seen.own_call:
             add_tools(seen.offered, state.offered_tools)
-            seen.model, seen.prompts = state.seen_model, dict(state.seen_prompts)
-            seen.output_contract = state.seen_output_contract or seen.output_contract
+            if step < seen.own_step:
+                seen.own_step, seen.output_contract = step, None
+            if step == seen.own_step:
+                seen.model, seen.prompts = state.seen_model, dict(state.seen_prompts)
+                seen.output_contract = state.seen_output_contract or seen.output_contract
         return list((seen.offered or seen.called).values()), dict(seen.prompts), seen.model, seen.output_contract
 
 
@@ -316,13 +324,32 @@ def _is_inside_a_tool(state: "_RunState", run_id: Optional[UUID]) -> bool:
     A run that is itself a tool, an agent offered to others and tried alone, is no such case.
     """
     for _ in range(1000):
-        span = state.spans.get(run_id) if run_id is not None else None
-        if span is None:
+        parent = state.member_ids.get(run_id) if run_id is not None else None
+        if parent is None:
             return False
-        if span.span_type == SpanType.TOOL and span.parent_span_id is not None:
+        if run_id in state.tool_calls:
             return True
-        run_id = span.parent_span_id
+        run_id = parent
     return False
+
+
+def _step_of(metadata: Optional[Dict[str, Any]]) -> str:
+    """Where in a graph a call is made, such as ``orders|model``. Empty outside of LangGraph."""
+    path = str((metadata or {}).get("langgraph_checkpoint_ns") or "")
+    return "|".join(step.partition(":")[0] for step in path.split("|"))
+
+
+#: The steps that ``create_agent`` makes of a middleware's hooks, and ``create_react_agent`` of its two.
+_HOOKS = (".before_agent", ".before_model", ".after_model", ".after_agent", "pre_model_hook", "post_model_hook")
+
+
+def _asked_by_a_middleware(metadata: Optional[Dict[str, Any]]) -> bool:
+    """Whether a middleware asks this for itself: to sum up, to pick the tools, to check a question.
+
+    LangChain's own say so (``lc_source``), and what runs in a hook is made in the hook's step.
+    """
+    return bool((metadata or {}).get("lc_source")) or any(
+        step.endswith(_HOOKS) for step in _step_of(metadata).split("|"))
 
 
 # Same ladder as `generic._maybe_register_manifest`: registration runs on the
@@ -1314,7 +1341,7 @@ class _RunState:
         "tool_requests",
         "span_stack", "trace_started_at", "user_input_preview",
         "final_output_preview", "seen_tools", "seen_model", "seen_prompts",
-        "seen_output_contract", "offered_tools", "own_call", "config_template",
+        "seen_output_contract", "offered_tools", "own_call", "own_step", "config_template",
         "streaming_buffers", "active_skills",
         "skills_offered_in_prompt", "skills_loaded_by_agent", "skills_delivered",
         "skills_delivered_versions",
@@ -1331,8 +1358,10 @@ class _RunState:
     ) -> None:
         self.root_run_id = root_run_id
         # Every run_id (root, nested chain, LLM call, tool) that belongs to
-        # this run, so the reverse `_root_of` index can be pruned on close.
-        self.member_ids: set[UUID] = {root_run_id} if root_run_id else set()
+        # this run, so the reverse `_root_of` index can be pruned on close, and
+        # the one each runs in (None for the root): spans leave out the
+        # wrappers of `_SKIP_CHAIN_TYPES`, this doesn't.
+        self.member_ids: Dict[UUID, Optional[UUID]] = {root_run_id: None} if root_run_id else {}
         # Router rail scopes this run owns that are NOT LangChain run ids: the
         # run key agent_config()'s middleware files its routing decision and
         # loads under. Recorded by `_capture_call_rails`, which runs inside the
@@ -1421,6 +1450,7 @@ class _RunState:
         #: from is the agent's own: see `CallbackHandler._note_call`.
         self.offered_tools: Dict[str, Dict[str, Any]] = {}
         self.own_call: int = -1
+        self.own_step: str = ""
         #: The saved prompt of the run's ``agent_config()``, as written.
         self.config_template: Optional[str] = None
         self.streaming_buffers: Dict[UUID, List[str]] = {}  # token buffers
@@ -1659,7 +1689,7 @@ class CallbackHandler(_CallbackBase):
                 )
             self._runs[root_run_id] = state
             self._root_of[root_run_id] = root_run_id
-            state.member_ids.add(root_run_id)
+            state.member_ids[root_run_id] = None
             self._current = state
         if evicted is not None:
             # Same reasoning as `_reset_state`: an evicted run's trace is
@@ -1696,7 +1726,7 @@ class CallbackHandler(_CallbackBase):
                     state = self._runs.get(root)
                     if state is not None:
                         if run_id is not None and run_id not in state.member_ids:
-                            state.member_ids.add(run_id)
+                            state.member_ids[run_id] = parent_run_id
                             self._root_of[run_id] = root
                         return state
             return None
@@ -1713,7 +1743,7 @@ class CallbackHandler(_CallbackBase):
         "skills_delivered_versions",
     )
 
-    def _capture_call_rails(self, state: _RunState) -> None:
+    def _capture_call_rails(self, state: _RunState, parent_run_id: Optional[UUID] = None) -> None:
         """Attach the skills rails of the model call that is starting NOW.
 
         Called from `on_llm_start` / `on_chat_model_start`, which LangChain
@@ -1737,14 +1767,14 @@ class CallbackHandler(_CallbackBase):
             state.rail_scopes.add(call_scope)
 
         config_agent = _config_agent_ctx.get()
-        if isinstance(config_agent, dict) and config_agent.get("agent") and state.config_agent_name is None:
+        if (isinstance(config_agent, dict) and config_agent.get("agent") and state.config_agent_name is None
+                # A run is filed under the agent that started it: not under one it asks through a tool.
+                and not (state.own_call >= 2 and _is_inside_a_tool(state, parent_run_id))):
             state.config_agent_name = str(config_agent["agent"])
             state.config_prompt = config_agent.get("prompt")
-            template = config_agent.get("template")
-            if isinstance(template, str) and template and "system" not in state.seen_prompts:
-                # The saved prompt as written: the same on every run, where the text the
-                # model saw changes with each message's skill list and variables.
-                state.seen_prompts["system"] = state.config_template = template
+            # The saved prompt as written: the same on every run, where the text the
+            # model saw changes with each message's skill list and variables.
+            state.config_template = config_agent.get("template")
 
         routing_id = _routing_id_ctx.get()
         if routing_id and state.routing_id is None:
@@ -2188,30 +2218,38 @@ class CallbackHandler(_CallbackBase):
 
     def _note_call(
         self, state: _RunState, params: Dict[str, Any], serialized: Optional[Dict[str, Any]],
-        parent_run_id: Optional[UUID],
+        parent_run_id: Optional[UUID], options: Optional[Dict[str, Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Take from a model call what it says about the agent. False when the call isn't the agent's.
+        """Take from a model call what it says about the agent. False when it says nothing of its prompt.
 
-        One run can ask several models: a sub-agent's, asked through a tool, or the one a
-        middleware sums a long conversation up with. The agent's own is the one offered
-        the tools, outside of any tool; of what a run holds, the closest to that counts.
+        One run can ask several models: a sub-agent's, asked through a tool; one that sorts
+        the question first; the one a middleware sums a long conversation up with. The
+        agent's own call is the one its ``agent_config()`` wraps, else the one outside of
+        any tool that offers tools. Of what a run holds, the closest to that counts.
         """
-        offered = {tool["name"]: tool for tool in tools_offered(params.get("tools"))}
-        outside = not _is_inside_a_tool(state, parent_run_id)
-        own_call, before = 2 * outside + bool(offered), state.own_call
-        if outside or before < 2:
-            # A graph may ask for the answer's format in a call of its own, without the tools.
-            if outside and before < 2:
-                state.seen_output_contract = None
-            state.seen_output_contract = state.seen_output_contract or declared_output(params)
-        if own_call < before:
+        tools, answer_format = declared_tools_and_output(params, options)
+        step, helps = _step_of(metadata), _asked_by_a_middleware(metadata)
+        outside = not helps and not _is_inside_a_tool(state, parent_run_id)
+        configured = not helps and state.config_agent_name is not None and (
+            (_config_agent_ctx.get() or {}).get("agent") == state.config_agent_name)
+        own_call = 4 * configured + 2 * outside + bool(tools)
+        around, _, name = step.rpartition("|")
+        if outside and name == "generate_structured_response" and around == state.own_step.rpartition("|")[0]:
+            # create_react_agent() asks for the answer's format in a step of its own.
+            state.seen_output_contract = answer_format
             return False
-        if own_call > before:
-            state.own_call = own_call
-            state.offered_tools, state.seen_model = {}, None
+        if own_call < state.own_call:
+            return False
+        if own_call > state.own_call:
+            state.own_call, state.own_step = own_call, step
+            state.offered_tools, state.seen_model, state.seen_output_contract = {}, None, None
             state.seen_prompts = {"system": state.config_template} if state.config_template else {}
-        state.offered_tools.update(offered)
+        state.offered_tools.update({tool["name"]: tool for tool in tools})
+        if step != state.own_step:
+            return False        # another agent of the same graph: only its tools add up
         state.seen_model = state.seen_model or declared_model(params, serialized)
+        state.seen_output_contract = state.seen_output_contract or answer_format
         return True
 
     def on_llm_start(
@@ -2228,7 +2266,7 @@ class CallbackHandler(_CallbackBase):
         call_id = run_id or uuid4()
         params = invocation_params or {}
         state = self._state_for_leaf(call_id, parent_run_id)
-        self._capture_call_rails(state)
+        self._capture_call_rails(state, parent_run_id)
 
         rendered_input = [{"role": "user", "content": p} for p in prompts]
 
@@ -2249,7 +2287,7 @@ class CallbackHandler(_CallbackBase):
         # A completion model is still a declared model. Only `on_chat_model_
         # start` used to record one, so a non-chat LLM produced an empty
         # manifest and every one of its traces 400'd on the manifest gate.
-        self._note_call(state, params, serialized, parent_run_id)
+        self._note_call(state, params, serialized, parent_run_id, kwargs.get("options"), kwargs.get("metadata"))
 
     def on_chat_model_start(
         self,
@@ -2265,7 +2303,7 @@ class CallbackHandler(_CallbackBase):
         call_id = run_id or uuid4()
         params = invocation_params or {}
         state = self._state_for_leaf(call_id, parent_run_id)
-        self._capture_call_rails(state)
+        self._capture_call_rails(state, parent_run_id)
         if state.native_skills:
             self._observe_native_prompt(state, messages)
 
@@ -2321,7 +2359,7 @@ class CallbackHandler(_CallbackBase):
         state.llm_calls[call_id] = call
 
         # Auto-detect the tools, model, answer format and prompts for the manifest
-        if not self._note_call(state, params, serialized, parent_run_id):
+        if not self._note_call(state, params, serialized, parent_run_id, kwargs.get("options"), kwargs.get("metadata")):
             return
         # Capture system/human prompts from chat messages (auto-detection)
         # NOTE: This captures the RENDERED prompt, not the template.

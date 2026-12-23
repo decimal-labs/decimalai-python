@@ -18,6 +18,7 @@ See ``tests/test_a_version_records_the_agent.py``.
 
 from __future__ import annotations
 
+import dis
 import functools
 import inspect
 import logging
@@ -27,7 +28,11 @@ from itertools import islice
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from ..schema.manifest import tools_offered
-from ._lc_compat import declared_model, declared_output, extract_message_content
+from ._lc_compat import (
+    declared_model,
+    declared_tools_and_output,
+    extract_message_content,
+)
 
 logger = logging.getLogger("decimalai.langchain.introspect")
 
@@ -48,13 +53,14 @@ def introspect_chain(chain: Any) -> Tuple[List[Dict[str, Any]], Dict[str, str], 
     return read_agent(chain)[:3]
 
 
-def read_agent(chain: Any) -> AgentOnPaper:
+def read_agent(chain: Any, agent_name: Optional[str] = None) -> AgentOnPaper:
     """The tools, prompt, model and answer format of a built agent.
 
     Reads what ``create_agent`` and ``create_react_agent`` return, chains
     (``prompt | model.bind_tools(...)``), graphs built by hand, and older objects with
     ``.tools``, ``.llm`` and ``.prompt``. For a graph of several agents: all their tools,
-    and the model and prompt they share.
+    and the model and prompt they share; of several with an ``agent_config()``, the one
+    called ``agent_name``.
     """
     reading = _Reading()
     try:
@@ -65,16 +71,18 @@ def read_agent(chain: Any) -> AgentOnPaper:
     if not asks and not reading.tool_steps:
         return _read_attributes(chain)
 
-    # The agent's own calls are the ones that offer its tools: `CallbackHandler._note_call`.
-    own = [ask for ask in asks if ask.tools] or asks
+    # The agent's own calls are the ones its agent_config() wraps, else the ones that
+    # offer tools: `CallbackHandler._note_call`.
+    configured = [ask for ask in asks if ask.agent == agent_name and agent_name] or [ask for ask in asks if ask.agent]
+    own = configured or [ask for ask in asks if ask.tools] or asks
     tools = {tool["name"]: tool for ask in own for tool in ask.tools}
-    models, prompts = [ask.model for ask in own], [ask.prompt for ask in own]
+    models, prompts, formats = [ask.model for ask in own], [ask.prompt for ask in own], [ask.output for ask in own]
     decided_later = {part for ask in own for part in ask.decided_later}
     unread = []
-    in_code = not tools and not reading.tool_steps and (reading.code_tools or reading.code_names_tools)
+    in_code = not tools and not configured and not reading.tool_steps and (reading.code_tools or reading.code_names_tools)
     if stopped or in_code or "tools" in decided_later:
         unread.append("tools")
-    if not tools:
+    if not tools and not configured:
         # No call is known to offer any: a step's own code binds them, or calls them.
         tools = {tool["name"]: tool for tool in tools_offered([_convert(tool) for tool in reading.tool_steps or reading.code_tools])}
     if not models or models[0] is None or models != models[:1] * len(models) or "model" in decided_later:
@@ -85,7 +93,7 @@ def read_agent(chain: Any) -> AgentOnPaper:
         tools=list(tools.values()),
         prompts={} if "prompt" in unread else {"system": prompts[0] or ""},
         models={} if "model" in unread else {"default": models[0] or {}},
-        output_schema=next((ask.output for ask in asks if ask.output), None),
+        output_schema=formats[0] if formats and formats == formats[:1] * len(formats) else None,
         unread=unread,
     )
 
@@ -106,18 +114,28 @@ class _Ask(NamedTuple):
     prompt: Optional[str] = None
     #: What a middleware may set anew on each call: "tools", "model".
     decided_later: Set[str] = set()
+    #: The ``agent_config()`` agent whose call it is.
+    agent: Optional[str] = None
 
 
 class _Reading:
     """What was met on the way."""
 
     def __init__(self) -> None:
-        self.seen: Set[int] = set()
+        #: The code read so far, by who it is. Kept, so that nothing else gets the same id.
+        self.seen: Dict[Any, Any] = {}
         #: The tools that the graph's tool steps can call.
         self.tool_steps: List[Any] = []
         #: The tools that the code of other steps uses; and whether it does anything with tools.
         self.code_tools: List[Any] = []
         self.code_names_tools = False
+
+    def is_new(self, part: Any) -> bool:
+        key = (id(part.__func__), id(part.__self__)) if isinstance(part, types.MethodType) else id(part)
+        if key in self.seen or len(self.seen) >= 1000:
+            return False
+        self.seen[key] = part
+        return True
 
 
 def _asks(part: Any, reading: _Reading, prompt: Optional[str] = None, given: Optional[Dict[str, Any]] = None) -> Iterator[_Ask]:
@@ -138,14 +156,13 @@ def _asks(part: Any, reading: _Reading, prompt: Optional[str] = None, given: Opt
         yield from _asks(part.bound, reading, prompt, {**(getattr(part, "kwargs", None) or {}), **given})
     elif hasattr(part, "_llm_type"):                                         # a model
         settings = _call_settings(part, given)
-        yield _Ask(tools_offered(settings.get("tools")), declared_model(settings, getattr(part, "_serialized", None)),
-                   declared_output(settings), prompt)
-    elif id(part) not in reading.seen and len(reading.seen) < 1000:
-        reading.seen.add(id(part))
+        tools, output = declared_tools_and_output(settings, given)
+        yield _Ask(tools, declared_model(settings, getattr(part, "_serialized", None)), output, prompt)
+    elif reading.is_new(part):
         # A step's code, or a runnable that holds others: a branch, a map, RunnablePassthrough.assign().
         if _is_function(part) and not _is_langchains(part):
             reading.code_names_tools |= any("tool" in name.lower() for name in _names_in(part))
-        for held in _flat(_used_by(part) if _is_function(part) else vars(part).values()):
+        for held in map(_as_code, _flat(_used_by(part) if _is_function(part) else vars(part).values())):
             if _is_a_tool(held):         # and whom a tool asks isn't this agent
                 reading.code_tools.append(held)
             elif not _is_function(held) or _is_worth_reading(held, part):
@@ -174,10 +191,10 @@ def _asks_of_graph(graph: Any, reading: _Reading) -> Iterator[_Ask]:
         yield from (_ask_of_create_agent(holds, reading) for holds in ready_made)
     elif react:
         for holds in react:
-            yield from _asks(holds["static_model"], reading)
-        for holds in built.values():
-            if holds.get("response_format") is not None:
-                yield from _ask_for_the_format(holds, react[0]["static_model"], reading)
+            wanted = [_format_of(other["response_format"], holds["static_model"], reading)
+                      for other in built.values() if other.get("response_format") is not None]
+            for ask in _asks(holds["static_model"], reading):
+                yield ask._replace(output=wanted[0] if wanted else ask.output)
     else:
         for step in built:
             if not hasattr(step, "tools_by_name"):
@@ -197,7 +214,7 @@ def _ask_of_create_agent(holds: Dict[str, Any], reading: _Reading) -> _Ask:
     for middleware in _middleware_in(holds.get("wrap_model_call_handler")):
         ours = getattr(middleware, "agent_config", None)
         if hasattr(ours, "_template"):
-            prompt = ours._template()            # agent_config(): the saved prompt, as a run records it
+            prompt, ask = ours._template(), ask._replace(agent=ours.name)      # the saved prompt, as a run records it
             continue
         sets = _set_by(middleware)
         decided_later |= sets - {"prompt"}
@@ -206,13 +223,12 @@ def _ask_of_create_agent(holds: Dict[str, Any], reading: _Reading) -> _Ask:
     return ask._replace(prompt=prompt, decided_later=decided_later)
 
 
-def _ask_for_the_format(holds: Dict[str, Any], asked: Any, reading: _Reading) -> Iterator[_Ask]:
-    """``create_react_agent(response_format=...)`` asks for the answer in a call of its own."""
-    wanted = holds["response_format"]
+def _format_of(wanted: Any, asked: Any, reading: _Reading) -> Optional[Dict[str, Any]]:
+    """``create_react_agent(response_format=...)`` asks the same model for it in a call of its own."""
     model = asked.steps[-1]
     model = getattr(model, "bound", None) or model
-    for ask in _asks(model.with_structured_output(wanted[1] if isinstance(wanted, tuple) else wanted), reading):
-        yield ask._replace(tools=[])
+    asks = _asks(model.with_structured_output(wanted[1] if isinstance(wanted, tuple) else wanted), reading)
+    return next((ask.output for ask in asks), None)
 
 
 def _prompt_of(step: Any) -> Optional[str]:
@@ -255,6 +271,11 @@ def _middleware_in(handler: Any) -> List[Any]:
     return list(found.values())
 
 
+#: What a middleware can set on a model call, and the part of a version it changes.
+_SETTINGS = {"system_message": "prompt", "system_prompt": "prompt", "tools": "tools", "model": "model",
+             "model_settings": "model", "messages": "", "tool_choice": "", "response_format": "", "state": ""}
+
+
 def _set_by(middleware: Any) -> Set[str]:
     """What a middleware's code sets on a model call, of "prompt", "tools" and "model"."""
     sets: Set[str] = set()
@@ -266,13 +287,19 @@ def _set_by(middleware: Any) -> Set[str]:
         if code is None or id(code) in seen:
             continue
         seen.add(id(code))
-        names, keywords = _words(code.__code__)
-        if {"override", "replace"} & names:          # request.override(system_message=...)
-            sets |= {"prompt"} if {"system_message", "system_prompt"} & keywords else set()
+        words = _words(code.__code__)
+        named = words.keywords if {"override", "replace"} & words.names else set()        # request.override(model=...)
+        if _is_langchains(code):
             # LangChain's own change the model after a failure, or offer fewer of the same tools.
-            sets |= {"tools", "model"} & keywords if not _is_langchains(code) else set()
+            named = named & {"system_message", "system_prompt"}
+        else:
+            named = named | words.assigned                                                # request.model = ...
+            if words.spreads and "override" in words.names:                               # request.override(**changes)
+                named |= words.texts
+                named = named if named & set(_SETTINGS) else set(_SETTINGS)               # named somewhere else
+        sets |= {_SETTINGS[name] for name in named & set(_SETTINGS)}
         queue += [used for used in _used_by(func) if _is_function(used) and _is_worth_reading(used, func)]
-    return sets
+    return sets - {""}
 
 
 def _used_by(func: Any) -> List[Any]:
@@ -304,19 +331,28 @@ def _plain(func: Any) -> Optional[types.FunctionType]:
 
 def _names_in(func: Any) -> Set[str]:
     code = _plain(func)
-    return _words(code.__code__)[0] if code is not None else set()
+    return _words(code.__code__).names if code is not None else set()
 
 
-def _words(code: types.CodeType) -> Tuple[Set[str], Set[str]]:
-    """The names a function's code uses, and the keywords it passes; its inner functions' too."""
-    names, keywords = set(code.co_names), set()
+class _Words(NamedTuple):
+    """The words of a function's code, its inner functions' included."""
+
+    names: Set[str]         # it uses
+    keywords: Set[str]      # it passes, f(model=...)
+    texts: Set[str]         # written in it
+    assigned: Set[str]      # attributes it sets
+    spreads: bool           # whether it passes keywords as f(**changes)
+
+
+def _words(code: types.CodeType) -> _Words:
+    steps = list(dis.get_instructions(code))
+    words = _Words(set(code.co_names), {word for texts in code.co_consts if isinstance(texts, tuple) for word in texts if isinstance(word, str)},
+                   {text for text in code.co_consts if isinstance(text, str)},
+                   {step.argval for step in steps if step.opname == "STORE_ATTR"}, any(step.opname == "CALL_FUNCTION_EX" for step in steps))
     for constant in code.co_consts:
         if isinstance(constant, types.CodeType):
-            inner = _words(constant)
-            names, keywords = names | inner[0], keywords | inner[1]
-        elif isinstance(constant, tuple):
-            keywords |= {word for word in constant if isinstance(word, str)}
-    return names, keywords
+            words = _Words(*(mine | theirs for mine, theirs in zip(words, _words(constant))))
+    return words
 
 
 def _closure_of(func: Any) -> Dict[str, Any]:
@@ -358,6 +394,14 @@ def _flat(things: Any, levels: int = 3) -> Iterator[Any]:
                 yield from _flat(thing.values() if isinstance(thing, dict) else thing, levels - 1)
         else:
             yield thing
+
+
+def _as_code(thing: Any) -> Any:
+    """An object that can be called is a step like a function: ``class Assistant: def __call__(self, state)``."""
+    call = getattr(type(thing), "__call__", None)
+    if isinstance(call, types.FunctionType) and not (_is_function(thing) or _is_runnable(thing) or isinstance(thing, type)):
+        return types.MethodType(call, thing)
+    return thing
 
 
 def _is_function(thing: Any) -> bool:

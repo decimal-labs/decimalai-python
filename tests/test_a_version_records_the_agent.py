@@ -395,8 +395,8 @@ httpx2 = pytest.importorskip("httpx2")
 
 from langchain.agents import create_agent  # noqa: E402
 from langchain.agents.middleware import (  # noqa: E402
-    AgentMiddleware, ContextEditingMiddleware, ModelFallbackMiddleware, PIIMiddleware, SummarizationMiddleware,
-    TodoListMiddleware, ToolRetryMiddleware, dynamic_prompt, wrap_model_call,
+    AgentMiddleware, ContextEditingMiddleware, LLMToolSelectorMiddleware, ModelFallbackMiddleware, PIIMiddleware,
+    SummarizationMiddleware, TodoListMiddleware, ToolRetryMiddleware, dynamic_prompt, wrap_model_call,
 )
 from langchain.agents.structured_output import ToolStrategy  # noqa: E402
 from langchain.chat_models import init_chat_model  # noqa: E402
@@ -425,15 +425,31 @@ def _calls_for(question: str, offered: Dict[str, Any], answered: bool) -> List[D
     return [{"name": wanted.group(1), "args": {name: "4312" for name in fields}}]
 
 
+def _fitting(schema: Dict[str, Any], question: str) -> Any:
+    """An answer of the shape asked for. Of several choices it takes the one the question names, or the first."""
+    choices = schema.get("enum") or [c["const"] for c in (schema, *schema.get("anyOf", [])) if "const" in c]
+    if choices:
+        return next((c for c in choices if str(c) in question), choices[0])
+    if "properties" in schema:
+        return {name: _fitting(field, question) for name, field in schema["properties"].items()}
+    if schema.get("type") == "array":
+        return [_fitting(schema["items"], question)]
+    return "SPAM" in question if schema.get("type") == "boolean" else "It left on Monday."
+
+
 def _openai(request: httpx2.Request) -> httpx2.Response:
     """OpenAI's chat API: a question that says CALL <tool> gets that tool called, when it is offered."""
     body = json.loads(request.content)
     ASKED.append(body)
     offered = {t["function"]["name"]: t["function"].get("parameters") for t in body.get("tools") or [] if "function" in t}
-    questions = [str(m["content"]) for m in body["messages"] if m["role"] == "user"]
-    calls = _calls_for(questions[-1] if questions else "", offered, body["messages"][-1]["role"] == "tool")
-    answer = {"text": "It left on Monday."} if body.get("response_format") else "It left on Monday."
-    message: Dict[str, Any] = {"role": "assistant", "content": json.dumps(answer) if isinstance(answer, dict) else answer}
+    question = next((str(m["content"]) for m in reversed(body["messages"]) if m["role"] == "user"), "")
+    calls = _calls_for(question, offered, body["messages"][-1]["role"] == "tool")
+    if isinstance(body.get("tool_choice"), dict):
+        name = body["tool_choice"]["function"]["name"]
+        calls = [{"name": name, "args": _fitting(offered[name], question)}]
+    shape = body.get("response_format")
+    answer = json.dumps(_fitting(shape["json_schema"]["schema"], question)) if shape else "It left on Monday."
+    message: Dict[str, Any] = {"role": "assistant", "content": answer}
     if calls:
         message = {"role": "assistant", "content": None, "tool_calls": [
             {"id": f"call_{len(ASKED)}", "type": "function",
@@ -450,8 +466,13 @@ def _anthropic(request: httpx2.Request) -> httpx2.Response:
     offered = {t["name"]: t.get("input_schema") for t in body.get("tools") or []}
     last = json.dumps(body["messages"][-1]["content"])
     calls = _calls_for(last, offered, "tool_result" in last)
+    if (body.get("tool_choice") or {}).get("type") == "tool":
+        name = body["tool_choice"]["name"]
+        calls = [{"name": name, "args": _fitting(offered[name], last)}]
+    shape = (body.get("output_config") or {}).get("format")
+    answer = json.dumps(_fitting(shape["schema"], last)) if shape else "It left on Monday."
     content = ([{"type": "tool_use", "id": "toolu_1", "name": c["name"], "input": c["args"]} for c in calls]
-               or [{"type": "text", "text": "It left on Monday."}])
+               or [{"type": "text", "text": answer}])
     return httpx2.Response(200, json={
         "id": "msg_1", "type": "message", "role": "assistant", "model": body["model"], "content": content,
         "stop_reason": "tool_use" if calls else "end_turn", "stop_sequence": None,
@@ -500,11 +521,13 @@ SYSTEM = "You help customers with their orders."
 CHAT = ChatPromptTemplate([("system", SYSTEM), ("placeholder", "{messages}")])
 
 
-def _with_agent_config():
-    saved = SimpleNamespace(agent_name="support-agent", system_prompt="Hello {{customer.name}}. You help with orders.",
-                            version_number=4, content_hash="4" * 64, is_fallback=False)
+SAVED = "Hello {{customer.name}}. You help with orders."
+
+
+def _with_agent_config(name="support-agent", prompt=SAVED, tools=TOOLS, model=None):
+    saved = SimpleNamespace(agent_name=name, system_prompt=prompt, version_number=4, content_hash="4" * 64, is_fallback=False)
     support = lcc.LangChainAgentConfig(saved, fallback=None, on_unavailable="continue")
-    return create_agent(gpt(), tools=TOOLS, middleware=[support.middleware])
+    return create_agent(model or gpt(), tools=tools, middleware=[support.middleware])
 
 
 def _by_hand():
@@ -686,8 +709,25 @@ class Desk:
         return {"messages": [self._ask(state["messages"])]}
 
 
+class Assistant:
+    """A graph's step as an object that can be called, as LangGraph's customer support tutorial writes it."""
+
+    def __init__(self, runnable) -> None:
+        self.runnable = runnable
+
+    def __call__(self, state, config):
+        return {"messages": [self.runnable.invoke(state)]}
+
+
 def _asks_the_shops(state):
     return {"messages": [SHOP.llm.invoke(state["messages"])]}
+
+
+CLERK = Assistant(CHAT | gpt().bind_tools(TOOLS))
+
+
+def _asks_an_assistant(state, config):
+    return CLERK(state, config)
 
 
 def _binds_the_tools_itself(state):
@@ -721,6 +761,31 @@ def _an_agent_with(*middleware, **settings):
 @wrap_model_call
 def _better_model(request, handler):
     return handler(request.override(model=CHEAP_OR_GOOD["good"]))
+
+
+@wrap_model_call
+def _assigns_the_model(request, handler):
+    request.model = CHEAP_OR_GOOD["good"]
+    return handler(request)
+
+
+class _AssignsTheModel(AgentMiddleware):
+    def wrap_model_call(self, request, handler):
+        request.model = CHEAP_OR_GOOD["good"]
+        return handler(request)
+
+
+@wrap_model_call
+def _changes_by_name(request, handler):
+    changes = {}
+    changes["model"] = CHEAP_OR_GOOD["good"]
+    changes["system_message"] = SystemMessage("Think hard.")
+    return handler(request.override(**changes))
+
+
+@wrap_model_call
+def _another_setting(request, handler):
+    return handler(request.override(model_settings={"temperature": 0.9}))
 
 
 @wrap_model_call
@@ -773,6 +838,10 @@ BUILT = {
         ModelFallbackMiddleware(gpt("gpt-4o")), ContextEditingMiddleware(), PIIMiddleware("email"), ToolRetryMiddleware()), None),
     "a middleware that looks on": (lambda: _an_agent_with(_Logs()), None),
     "a middleware picks the model": (lambda: _an_agent_with(_better_model), ["model"]),
+    "a middleware assigns the model": (lambda: _an_agent_with(_assigns_the_model), ["model"]),
+    "a middleware's method assigns the model": (lambda: _an_agent_with(_AssignsTheModel()), ["model"]),
+    "a middleware passes its changes by name": (lambda: _an_agent_with(_changes_by_name), ["model", "prompt"]),
+    "a middleware changes a setting": (lambda: _an_agent_with(_another_setting), ["model"]),
     "a middleware picks the tools": (lambda: _an_agent_with(_fewer_tools), ["tools"]),
     "a middleware changes the prompt": (lambda: _an_agent_with(_another_voice), ["prompt"]),
     "create_react_agent, a template": (lambda: create_react_agent(gpt(), TOOLS, prompt=CHAT), None),
@@ -781,6 +850,8 @@ BUILT = {
         lambda: create_react_agent(lambda state, runtime: gpt().bind_tools(TOOLS), TOOLS, prompt=SYSTEM), ["model", "prompt"]),
     "two agents in a row": (_two_agents, None),
     "a step that is a method": (lambda: _graph(Desk().answer), ["prompt"]),
+    "a step that is an object": (lambda: _graph(Assistant(CHAT | gpt().bind_tools([*TOOLS, Answer]))), None),
+    "a step that uses such an object": (lambda: _graph(_asks_an_assistant), None),
     "a step with a shared model": (lambda: _graph(_asks_the_shops), ["prompt"]),
     "a step that binds the tools": (lambda: _graph(_binds_the_tools_itself), ["prompt"]),
     "a step that binds them, no tool step": (lambda: _graph(_binds_the_tools_itself, tools=False), ["tools", "prompt"]),
@@ -1018,6 +1089,255 @@ def test_an_agent_offered_as_a_tool_and_tried_alone_is_the_agent(platform):
         support.invoke({"question": question}, config={"callbacks": [lc.CallbackHandler(agent_name="support-agent")]})
     assert platform.versions == []
     assert sorted(recorded(alone)["tool"]) == ["ask_researcher"]
+
+
+class Verdict(BaseModel):
+    """Whether it is spam."""
+
+    spam: bool
+
+
+GUARDS = {
+    "GPT": lambda: gpt("gpt-4o").with_structured_output(Verdict),
+    "GPT, through a tool": lambda: gpt("gpt-4o").with_structured_output(Verdict, method="function_calling"),
+    "Claude": lambda: claude().with_structured_output(Verdict),
+    "in words": lambda: gpt("gpt-4o"),
+}
+ANSWERS = {
+    "a step": (lambda: Assistant(CHAT | gpt().bind_tools(TOOLS)), SYSTEM),
+    "an agent": (AGENTS["OpenAI"], SYSTEM),
+    "agent_config": (_with_agent_config, SAVED),
+    "agent_config, no tools": (lambda: _with_agent_config(tools=[]), SAVED),
+}
+
+
+@pytest.mark.parametrize("when", ["always", "now and then"])
+@pytest.mark.parametrize("answers", ANSWERS)
+@pytest.mark.parametrize("guard", GUARDS)
+def test_who_looks_at_the_question_first_is_not_the_agent(platform, guard, answers, when):
+    """A step with a model and a prompt of its own sorts the questions. It isn't who answers them."""
+    guard = GUARDS[guard]()
+    build, prompt = ANSWERS[answers]
+
+    def check(state):
+        question = state["messages"][-1].content
+        if when == "always" or "CHECK" in question or "SPAM" in question:
+            guard.invoke([("system", "Say whether this is spam."), ("user", question)])
+        return {"messages": []}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("check", check)
+    graph.add_node("answer", build())
+    graph.add_edge(START, "check")
+    graph.add_conditional_edges("check", lambda s: END if "SPAM" in s["messages"][-1].content else "answer", [END, "answer"])
+    graph.add_edge("answer", END)
+    agent = graph.compile()
+
+    in_ci = platform.ci(agent)
+    kept = recorded(in_ci)
+    assert sorted(kept) == (["model", "prompt"] if "no tools" in answers else ["model", "prompt", "tool"])
+    assert sorted(kept.get("tool", {})) == ([] if "no tools" in answers else ["look_up_order", "refund_order"])
+    assert kept["model"]["default"]["model"] == "gpt-4o-mini" and kept["prompt"]["system"]["content"] == prompt
+    together = platform.production(agent, "Hello", "CHECK this", "SPAM", "Hello", one_process=True)
+    apart = platform.production(agent, "Hello", "CHECK this")
+    assert [v.manifest_hash for v in (*together, *apart)] == [in_ci.manifest_hash] * 3
+
+
+SHAPED = {
+    "GPT": lambda: CHAT | gpt().with_structured_output(Answer),
+    "GPT, through a tool": lambda: CHAT | gpt().with_structured_output(Answer, method="function_calling"),
+    "Claude": lambda: CHAT | claude().with_structured_output(Answer, method="json_schema"),
+    "Claude, through a tool": lambda: CHAT | claude().with_structured_output(Answer),
+    "create_agent": lambda: create_agent(gpt(), tools=TOOLS, system_prompt=SYSTEM, response_format=Answer),
+    "create_react_agent on GPT": lambda: create_react_agent(gpt(), TOOLS, prompt=SYSTEM, response_format=Answer),
+    "create_react_agent on Claude": lambda: create_react_agent(claude(), TOOLS, prompt=SYSTEM, response_format=Answer),
+}
+
+
+@pytest.mark.parametrize("how", SHAPED)
+def test_the_answers_format_is_part_of_the_agent_however_it_is_asked_for(platform, how):
+    """``with_structured_output()`` makes some models answer by calling a tool that stands for the answer: Claude,
+    unless told otherwise. That one isn't a tool of the agent's."""
+    agent = SHAPED[how]()
+    in_ci, (in_production,) = platform.ci(agent), platform.production(agent)
+    assert in_ci.manifest_hash == in_production.manifest_hash
+    kept = recorded(in_production)
+    assert sorted(kept.get("tool", {})) == (["look_up_order", "refund_order"] if "create" in how else [])
+    (shape,) = kept["output_schema"].values()
+    assert "What to say" in json.dumps(shape)
+
+
+@pytest.mark.parametrize("name", ["tool_calling_llm", "toolsmith", "answer"])
+@pytest.mark.parametrize("answers", ["a step", "an agent"])
+def test_a_step_may_have_the_word_tool_in_its_name(platform, name, answers):
+    """LangChain Academy calls its model step ``tool_calling_llm``. What runs in it isn't inside a tool."""
+    def says(what):
+        model = gpt("gpt-4o")
+        return lambda state: {"messages": [model.invoke([("system", what), *state["messages"]])]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("greet", says("Greet."))
+    graph.add_node(name, ANSWERS[answers][0]())
+    graph.add_node("polish", says("Rewrite it politely."))
+    graph.add_edge(START, "greet")
+    graph.add_edge("greet", name)
+    graph.add_edge(name, "polish")
+    graph.add_edge("polish", END)
+    agent = graph.compile()
+    in_ci, versions = platform.ci(agent), platform.production(agent, "Hello", "CALL look_up_order")
+    assert [v.manifest_hash for v in versions] == [in_ci.manifest_hash] * 2
+    kept = recorded(in_ci)
+    assert sorted(kept["tool"]) == ["look_up_order", "refund_order"]
+    assert kept["model"]["default"]["model"] == "gpt-4o-mini" and kept["prompt"]["system"]["content"] == SYSTEM
+
+
+def _desks_of_their_own(lead=None):
+    """A question about money goes to one agent, any other to the other: each with a model, a prompt and a tool."""
+    graph = StateGraph(MessagesState)
+    graph.add_node("orders", create_agent(gpt(), tools=[look_up_order], system_prompt="You find orders."))
+    graph.add_node("refunds", create_agent(gpt("gpt-4o"), tools=[refund_order], system_prompt="You refund orders."))
+    if lead is not None:
+        graph.add_node("supervisor", lead)
+        graph.add_edge(START, "supervisor")
+    graph.add_conditional_edges("supervisor" if lead else START,
+                                lambda s: "refunds" if "money" in str(s["messages"]) else "orders", ["orders", "refunds"])
+    return graph.compile()
+
+
+def test_a_graph_of_agents_settles_on_one_version(platform):
+    """Whichever of them answers, and whichever a process hears first."""
+    ends = []
+    for questions in (["parcel", "money"] * 3, ["money", "parcel"] * 3):
+        first, both = platform.production(_desks_of_their_own(), *questions, one_process=True)
+        assert len(recorded(first)["tool"]) == 1 and sorted(recorded(both)["tool"]) == ["look_up_order", "refund_order"]
+        ends.append(both)
+    assert ends[0].manifest_hash == ends[1].manifest_hash
+    assert recorded(ends[0])["model"]["default"]["model"] == "gpt-4o-mini"
+    assert recorded(ends[0])["prompt"]["system"]["content"] == "You find orders."
+
+
+def test_who_leads_a_graph_of_agents_speaks_for_it(platform):
+    @tool
+    def hand_over(desk: str) -> str:
+        """Hand the question over."""
+        return desk
+
+    lead = gpt("gpt-4.1").bind_tools([hand_over])
+    agent = _desks_of_their_own(lambda state: {"messages": [lead.invoke([("system", "You lead."), *state["messages"]])]})
+    versions = platform.production(agent, "parcel", "money", "parcel", one_process=True)
+    assert [sorted(recorded(v)["tool"]) for v in versions] == [
+        ["hand_over", "look_up_order"], ["hand_over", "look_up_order", "refund_order"]]
+    for version in versions:
+        assert recorded(version)["model"]["default"]["model"] == "gpt-4.1"
+        assert recorded(version)["prompt"]["system"]["content"] == "You lead."
+
+
+def test_what_a_tool_asks_other_models_is_its_own_business(platform):
+    """As a chain too: LangChain gives those no name, so a run doesn't show them as a step."""
+    @tool
+    def web_search(q: str) -> str:
+        """Search the web."""
+        return "found"
+
+    ask = ChatPromptTemplate([("system", "You search the web."), ("human", "{q}")]) | gpt("gpt-4o").bind_tools([web_search])
+    rate = ChatPromptTemplate([("system", "You judge."), ("human", "{q}")]) | claude().with_structured_output(Verdict)
+
+    @tool
+    def research(order_id: str) -> str:
+        """Find out more."""
+        return ask.invoke({"q": order_id}).text
+
+    @tool
+    def judge(order_id: str) -> str:
+        """Say what to think of it."""
+        return str(rate.invoke({"q": order_id}))
+
+    agent = create_agent(gpt(), tools=[look_up_order, research, judge], system_prompt=SYSTEM)
+    in_ci = platform.ci(agent)
+    versions = platform.production(agent, "Hello", "CALL research", "CALL judge", "Hello", one_process=True)
+    assert [v.manifest_hash for v in versions] == [in_ci.manifest_hash]
+    assert sorted(recorded(in_ci)["tool"]) == ["judge", "look_up_order", "research"]
+
+
+@pytest.mark.parametrize("picks", [lambda: gpt("gpt-4o"), claude], ids=["GPT", "Claude"])
+def test_a_model_that_only_picks_the_tools_is_not_the_agents(platform, picks):
+    agent = _an_agent_with(LLMToolSelectorMiddleware(model=picks(), max_tools=1))
+    in_ci = platform.ci(agent)
+    versions = platform.production(agent, "look_up_order", "refund_order", "look_up_order", one_process=True)
+    assert [sorted(recorded(v)["tool"]) for v in versions] == [["look_up_order"], ["look_up_order", "refund_order"]]
+    assert versions[-1].manifest_hash == in_ci.manifest_hash
+    assert recorded(versions[-1]) == recorded(in_ci) and "output_schema" not in recorded(in_ci)
+
+
+def _sums_up():
+    return SummarizationMiddleware(model=gpt("gpt-4o"), trigger=("messages", 4), keep=("messages", 1))
+
+
+class _LooksFirst(AgentMiddleware):
+    """A guard written as a middleware's own step."""
+
+    def before_agent(self, state, runtime):
+        (ChatPromptTemplate([("system", "Is it spam?"), ("human", "{q}")]) | gpt("gpt-4o")).invoke({"q": "Hello"})
+
+
+class _LooksAgain(AgentMiddleware):
+    def after_model(self, state, runtime):
+        create_agent(gpt("gpt-4o"), tools=[refund_order], system_prompt="You check answers.").invoke({"messages": [("user", "Hello")]})
+
+
+@pytest.mark.parametrize("middleware", [_sums_up, _LooksFirst, _LooksAgain])
+@pytest.mark.parametrize("tools", [[], [look_up_order]], ids=["no tools", "a tool"])
+def test_what_a_middleware_asks_a_model_is_not_the_agent(platform, middleware, tools):
+    agent = create_agent(gpt(), tools=tools, system_prompt=SYSTEM, middleware=[middleware()])
+    in_ci = platform.ci(agent)
+    talk = [("user", "one"), ("ai", "two"), ("user", "three"), ("ai", "four"), ("user", "five")]
+    platform.versions.clear()
+    new_process()
+    agent.invoke({"messages": talk}, config={"callbacks": [lc.CallbackHandler(agent_name="support-agent")]})
+    assert {body["model"] for body in ASKED} == {"gpt-4o", "gpt-4o-mini"}
+    assert [recorded(v) for v in platform.versions] == [recorded(in_ci)]
+    assert recorded(in_ci)["model"]["default"]["model"] == "gpt-4o-mini" and len(recorded(in_ci).get("tool", {})) == len(tools)
+
+
+def test_what_a_hook_of_create_react_agent_asks_is_not_the_agent(platform):
+    shorten = gpt("gpt-4o")
+    agent = create_react_agent(gpt(), [], prompt=SYSTEM, pre_model_hook=lambda state: {
+        "llm_input_messages": [shorten.invoke([("system", "Shorten it."), *state["messages"]]), *state["messages"]]})
+    in_ci, (in_production,) = platform.ci(agent), platform.production(agent)
+    assert {body["model"] for body in ASKED} == {"gpt-4o", "gpt-4o-mini"}
+    assert recorded(in_ci) == recorded(in_production)
+    assert recorded(in_ci)["model"]["default"]["model"] == "gpt-4o-mini"
+
+
+def test_a_saved_agent_asked_through_a_tool_does_not_take_the_run_over(platform):
+    """A run is filed under the agent that started it."""
+    researcher = _with_agent_config("researcher", "You research.", [refund_order], gpt("gpt-4o"))
+
+    @tool
+    def ask_researcher(question: str) -> str:
+        """Ask the researcher."""
+        return researcher.invoke({"messages": [{"role": "user", "content": question}]})["messages"][-1].text
+
+    agent = create_agent(gpt(), tools=[ask_researcher], system_prompt=SYSTEM)
+    in_ci = platform.ci(agent)
+    for one_process in (True, False):
+        versions = platform.production(agent, "CALL ask_researcher", "Hello", one_process=one_process)
+        assert {v.agent_name for v in versions} == {"support-agent"}
+        assert {v.manifest_hash for v in versions} == {in_ci.manifest_hash}
+
+
+def test_two_saved_agents_in_one_graph_keep_their_parts_apart(platform):
+    """The run is filed under the first. What the second is made of is versioned under its own name."""
+    graph = StateGraph(MessagesState)
+    graph.add_node("orders", _with_agent_config(tools=[look_up_order]))
+    graph.add_node("refunds", _with_agent_config("refunds-agent", "You refund orders.", [refund_order], gpt("gpt-4o")))
+    graph.add_edge(START, "orders")
+    graph.add_edge("orders", "refunds")
+    agent = graph.compile()
+    in_ci, (version,) = platform.ci(agent), platform.production(agent)
+    assert version.agent_name == "support-agent" and version.manifest_hash == in_ci.manifest_hash
+    assert sorted(recorded(version)["tool"]) == ["look_up_order"]
+    assert recorded(version)["prompt"]["system"]["content"] == SAVED
 
 
 def test_a_run_that_fails_before_the_model_is_asked_is_still_the_same_agent(platform):
