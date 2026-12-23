@@ -109,7 +109,6 @@ def platform(monkeypatch):
     monkeypatch.setattr(claude, "_manifest_tracker", ManifestTracker())
     monkeypatch.setattr(claude, "_manifest_ids", {})
     monkeypatch.setattr(claude, "_manifest_hashes", {})
-    monkeypatch.setattr(claude, "_pending_manifests", {})
     monkeypatch.setattr(binding, "_in_background", lambda fn, *args: fn(*args))
     fake = EvalPlatform()
     router = SkillRouter(api_key="dai_sk_test", base_url="http://evaluation.test", inject_body=False)

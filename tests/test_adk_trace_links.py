@@ -38,7 +38,7 @@ def client(monkeypatch):
     ))
     monkeypatch.setattr(cfg, "_client", mock)
     for name, value in (("_PluginClass", None), ("_manifest_ids", {}), ("_manifest_trackers", {}),
-                        ("_pending_manifests", {}), ("_live_runs", {})):
+                        ("_live_runs", {})):
         monkeypatch.setattr(adk, name, value)
     return mock
 
@@ -358,12 +358,13 @@ class TestRealAdkParentLink:
         import decimalai.adk as adk
         from decimalai.generic import start_trace
 
-        pending_submit = MagicMock(wraps=cfg.submit_trace_pending_manifest)
-        monkeypatch.setattr(cfg, "submit_trace_pending_manifest", pending_submit)
+        waited = MagicMock(wraps=cfg._ingest_when_stored)
+        monkeypatch.setattr(cfg, "_ingest_when_stored", waited)
         if failure == "extraction":
             # A failed CURRENT shape must not inherit or replay an OLD one.
-            adk._manifest_ids["parent_probe"] = "previous-manifest-id"
-            adk._pending_manifests["parent_probe"] = (MagicMock(), ConnectionError("previous refusal"))
+            old = adk.extract_from_config(agent_name="parent_probe", models={"default": {"name": "an older model"}})
+            adk._manifest_ids["parent_probe"] = cfg.version_refused(
+                old, ConnectionError("previous refusal"), adk._remember_version)
             original_extract = adk.extract_from_config
             calls = []
 
@@ -394,13 +395,13 @@ class TestRealAdkParentLink:
         if failure == "extraction":
             assert observed[0].manifest_id is sent[0].manifest_id is None
             assert sent[1].manifest_id == "test-manifest-id"
-            pending_submit.assert_not_called()
+            waited.assert_not_called()
             records = [r for r in caplog.records if "manifest preparation failed" in r.message]
             assert len(records) == 1 and "ValueError" in records[0].message
             assert records[0].exc_info is None
             assert "private metadata" not in caplog.text
         else:
-            pending_submit.assert_called_once()
+            waited.assert_called_once()
             assert [trace.manifest_id for trace in sent] == ["registered-manifest-id"] * 2
             # Handled, so one line and no traceback.
             refused = [r for r in caplog.records if "could not register" in r.getMessage()]

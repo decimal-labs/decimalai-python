@@ -110,7 +110,7 @@ logger = logging.getLogger("decimalai.claude_agent_sdk")
 # subagents) shape and reused across traces until that shape changes.
 _manifest_tracker = ManifestTracker()
 _manifest_id: Optional[str] = None
-_manifest_lock = threading.Lock()
+_manifest_lock = threading.RLock()
 
 # Per-agent manifest id + hash. `_manifest_id` alone is a single process-global
 # slot, and `ManifestTracker` is a single slot whose stored hash does NOT
@@ -123,34 +123,14 @@ _manifest_lock = threading.Lock()
 _manifest_ids: Dict[str, str] = {}
 _manifest_hashes: Dict[str, str] = {}
 
-#: agent -> (snapshot, refusing exception) for a registration the platform REFUSED.
-_pending_manifests: Dict[str, tuple] = {}
 
-
-def _reregister_refused(agent: str) -> Optional[str]:
-    """Re-attempt ONE agent's refused registration, on the sender's thread."""
-    # `_config` is imported per-function in this module, never at module level.
-    from . import _config
+def _remember_version(snapshot: Any, manifest_id: str) -> None:
+    """The platform stored this version: the agent's next trace doesn't register it again."""
+    global _manifest_id
 
     with _manifest_lock:
-        pending = _pending_manifests.get(agent)
-    if not pending:
-        return _manifest_ids.get(agent)
-    snapshot, exc = pending
-    if exc is not None and ("401" in str(exc) or "403" in str(exc)):
-        return None
-    try:
-        result = _config._get_client().register_manifest(snapshot)
-    except Exception:  # noqa: BLE001 — the sender retries; raising would drop it
-        return None
-    manifest_id = result.get("manifest_id")
-    if not manifest_id:
-        return None
-    with _manifest_lock:
-        _manifest_ids[agent] = manifest_id
-        _manifest_hashes[agent] = snapshot.manifest_hash
-        _pending_manifests.pop(agent, None)
-    return manifest_id
+        _manifest_ids[snapshot.agent_name] = _manifest_id = manifest_id
+        _manifest_hashes[snapshot.agent_name] = snapshot.manifest_hash
 
 
 # Set by instrument(); the fallback agent_name when a wrapped stream supplies none.
@@ -1015,7 +995,6 @@ def _maybe_register_manifest(state: _RunState) -> Optional[str]:
     the second agent registered nothing and its traces went out stamped with the
     FIRST agent's manifest id.
     """
-    global _manifest_id
     from . import _config
 
     agent = state.agent_name or "unknown"
@@ -1064,18 +1043,10 @@ def _maybe_register_manifest(state: _RunState) -> Optional[str]:
             )
             logger.debug("Claude Agent SDK manifest registration for %s failed", agent,
                          exc_info=True)
-            # Hand the send side something to retry WITH. Without it the trace goes
-            # out with no manifest_id at all and a strict backend answers 400
-            # "manifest_id is required" — the same loss the other adapters took under
-            # the other 400. The caller-thread attempt runs in front of the user's
-            # agent and cannot outlast a no-available-instance window, so the retry
-            # belongs on the background sender.
-            _pending_manifests[agent] = (snapshot, exc)
-            return _manifest_ids.get(agent)
-        _manifest_ids[agent] = manifest_id
-        _manifest_hashes[agent] = snapshot.manifest_hash
-        _pending_manifests.pop(agent, None)
-        _manifest_id = manifest_id
+            _manifest_hashes.pop(agent, None)
+            _manifest_ids[agent] = _config.version_refused(snapshot, exc, _remember_version)
+            return _manifest_ids[agent]
+        _remember_version(snapshot, manifest_id)
         logger.info(
             "Registered Claude Agent SDK manifest %s for %s (hash=%s, components=%d)",
             manifest_id, agent, snapshot.manifest_hash[:12], len(snapshot.components),
@@ -1169,14 +1140,7 @@ def _submit_trace(trace: RunTrace) -> None:
     from . import _config
 
     try:
-        client = _config._get_client()
-        _agent = trace.agent_name
-        if _agent in _pending_manifests:
-            _config.submit_trace_pending_manifest(
-                client, trace, lambda: _reregister_refused(_agent)
-            )
-        else:
-            _config._sender.submit(client.ingest_trace, trace)
+        _config.submit_trace(_config._get_client(), trace)
         logger.debug(
             "Queued Claude Agent SDK trace %s (%d spans, %d llm_calls, manifest=%s)",
             trace.id, len(trace.spans), len(trace.llm_calls), trace.manifest_id or "none",

@@ -119,10 +119,8 @@ class DecimalSpanHandler:
         # the first agent's manifest_id stamped on its traces.
         self._manifest_trackers: Dict[str, ManifestTracker] = {}
         self._manifest_ids: Dict[str, str] = {}
-        #: agent -> (snapshot, refusing exception) for a REFUSED registration.
-        self._pending_manifests: Dict[str, tuple] = {}
         self._manifest_id: Optional[str] = None  # last registration, any agent
-        self._manifest_lock = threading.Lock()
+        self._manifest_lock = threading.RLock()
         # agent → the model config seen on ANY of its trees so far. Sticky:
         # index construction and bare retrieval have no model, and letting the
         # manifest drop back to model-less between two query trees would churn
@@ -916,15 +914,7 @@ class DecimalSpanHandler:
             manifest_id=manifest_id,
         )
 
-        # Send via background sender — unless registration was refused, in which case
-        # hold the trace until a real manifest id exists (see _pending_manifests).
-        _agent = trace.agent_name
-        if _agent in self._pending_manifests:
-            _config.submit_trace_pending_manifest(
-                client, trace, lambda: self._reregister_refused(_agent)
-            )
-        else:
-            _config._sender.submit(client.ingest_trace, trace)
+        _config.submit_trace(client, trace)
         logger.debug(
             "LlamaIndex trace flushed: %s (%d spans, %d LLM calls)",
             str(trace.id)[:8], len(trace_spans), len(llm_calls),
@@ -1007,13 +997,8 @@ class DecimalSpanHandler:
                 return registered
             try:
                 client = _config._get_client()
-                result = client.register_manifest(snapshot)
-                manifest_id = result.get("manifest_id", snapshot.id)
-                tracker.registered_as(snapshot, manifest_id)
-                self._manifest_ids[agent_name] = manifest_id
-                self._pending_manifests.pop(agent_name, None)
-                self._manifest_confirmed.add(agent_name)
-                self._manifest_id = manifest_id
+                manifest_id = client.register_manifest(snapshot).get("manifest_id", snapshot.id)
+                self._remember_version(snapshot, manifest_id)
                 logger.info(
                     "Registered LlamaIndex manifest %s for %s (hash=%s)",
                     manifest_id, agent_name, snapshot.manifest_hash[:12],
@@ -1024,46 +1009,20 @@ class DecimalSpanHandler:
                     "Failed to register LlamaIndex manifest for %s, continuing",
                     agent_name, exc_info=True,
                 )
-                # Surface the real cause on export_status(), where the trace
-                # POST is about to fail with a confusingly different error
-                # ("manifest_id is required") against a strict backend.
-                try:
-                    _config._sender.record_manifest_error(exc)
-                except Exception:
-                    pass
                 # The tracker learns nothing, so the agent's next tree tries again.
-                self._manifest_ids[agent_name] = snapshot.id
-                self._manifest_id = snapshot.id
-                # Hand the send side something to retry WITH. Without it the trace
-                # ships under `snapshot.id`, an id the platform never stored, and
-                # ingest answers 400 "manifest_id ... does not exist" — the trace is
-                # lost. The caller-thread ladder cannot outlast a Cloud Run revision
-                # with no available instance, so the retry belongs on the sender.
-                self._pending_manifests[agent_name] = (snapshot, exc)
-                return snapshot.id
+                manifest_id = _config.version_refused(snapshot, exc, self._remember_version)
+                self._manifest_ids[agent_name] = self._manifest_id = manifest_id
+                return manifest_id
 
-    def _reregister_refused(self, agent_name: str) -> Optional[str]:
-        """Re-attempt ONE agent's refused registration, on the sender's thread."""
-        # `_config` is imported per-function in this module, never at module level.
-        from . import _config
+    def _remember_version(self, snapshot: Any, manifest_id: str) -> None:
+        """The platform stored this version: the agent's next tree doesn't register it again."""
+        from .schema.manifest import ManifestTracker
 
-        pending = self._pending_manifests.get(agent_name)
-        if not pending:
-            return self._manifest_ids.get(agent_name)
-        snapshot, exc = pending
-        if exc is not None and ("401" in str(exc) or "403" in str(exc)):
-            return None
-        try:
-            result = _config._get_client().register_manifest(snapshot)
-        except Exception:  # noqa: BLE001 — the sender retries; raising would drop it
-            return None
-        manifest_id = result.get("manifest_id")
-        if not manifest_id:
-            return None
-        self._manifest_ids[agent_name] = manifest_id
-        self._manifest_id = manifest_id
-        self._pending_manifests.pop(agent_name, None)
-        return manifest_id
+        with self._manifest_lock:
+            self._manifest_trackers.setdefault(
+                snapshot.agent_name, ManifestTracker()).registered_as(snapshot, manifest_id)
+            self._manifest_ids[snapshot.agent_name] = self._manifest_id = manifest_id
+            self._manifest_confirmed.add(snapshot.agent_name)
 
     def _adopt_existing_manifest(self, agent_name: str) -> Optional[str]:
         """Ride the agent's current manifest instead of declaring a new one.

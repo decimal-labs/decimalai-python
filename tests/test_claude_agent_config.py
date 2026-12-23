@@ -94,7 +94,6 @@ def platform(monkeypatch):
     monkeypatch.setattr(claude, "_manifest_tracker", ManifestTracker())
     monkeypatch.setattr(claude, "_manifest_ids", {})
     monkeypatch.setattr(claude, "_manifest_hashes", {})
-    monkeypatch.setattr(claude, "_pending_manifests", {})
     monkeypatch.setattr(claude, "_query_patched", False)
     monkeypatch.setattr(binding, "_in_background", lambda fn, *args: fn(*args))
     fake = FakePlatform()

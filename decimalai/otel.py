@@ -1061,7 +1061,7 @@ class _ManifestRegistry:
                 client = _config._get_client()
                 result = client.register_manifest(snapshot)
                 state.manifest_id = result.get("manifest_id", snapshot.id)
-                state.pending = None
+                state.refused = None
                 logger.info(
                     "Registered manifest %s from OTel spans (agent=%s, hash=%s, "
                     "components=%d)",
@@ -1089,16 +1089,17 @@ class _ManifestRegistry:
                 # cost exactly one trace per failed registration (a ReadTimeout on
                 # 2026-11-17, answered 400 "manifest_id ... does not exist").
                 state.tracker.reset()
-                state.pending = (snapshot, exc)
+                state.refused = _config._RefusedVersion(snapshot, exc, self._remember)
                 return None
             return state.manifest_id
 
     def reregister_refused(self, agent_name: str) -> Optional[str]:
-        """Re-attempt ``agent_name``'s failed registration; the stored id, or None.
+        """Ask for ``agent_name``'s refused version again: the id it is stored under, or None while it isn't.
 
         Runs on the background sender (`_config.submit_trace_pending_manifest`),
         once per step of its ladder. The network call is made OUTSIDE the lock:
-        the exporter thread takes it for every trace it finalizes.
+        the exporter thread takes it for every trace it finalizes. Raises when
+        waiting can't change the platform's answer.
         """
         from . import _config
 
@@ -1106,32 +1107,28 @@ class _ManifestRegistry:
             state = self._by_agent.get(agent_name)
             if state is None:
                 return None
-            if state.pending is None:
+            if state.refused is None:
                 # Registered since (by a later trace, or an earlier held one).
                 return state.manifest_id
-            snapshot, exc = state.pending
-        if exc is not None and ("401" in str(exc) or "403" in str(exc)):
-            return None  # a credential refusal does not change by waiting
-        try:
-            result = _config._get_client().register_manifest(snapshot)
-        except Exception:  # noqa: BLE001 — the sender retries; raising would drop it
-            return None
-        manifest_id = result.get("manifest_id")
-        if not manifest_id:
-            return None
+            version = state.refused
+        if _config._is_final(version.refusal):
+            raise version.given_up()
+        return version.ask_again()
+
+    def _remember(self, snapshot: Any, manifest_id: str) -> None:
+        """The platform took a version it had refused."""
         with self._lock:
+            state = self._by_agent[snapshot.agent_name]
             # Only if nothing newer replaced it while the request was out: a later
             # trace that grew the manifest owns the agent's id from then on.
-            if (state.pending is not None
-                    and state.pending[0].manifest_hash == snapshot.manifest_hash):
-                state.pending = None
+            if state.refused and state.refused.snapshot.manifest_hash == snapshot.manifest_hash:
+                state.refused = None
                 state.manifest_id = manifest_id
                 state.tracker.check_and_update(snapshot)
         logger.info(
             "Registered manifest %s from OTel spans on retry (agent=%s, hash=%s)",
-            manifest_id, agent_name, snapshot.manifest_hash[:12],
+            manifest_id, snapshot.agent_name, snapshot.manifest_hash[:12],
         )
-        return manifest_id
 
     def _adopt_active_manifest(self, agent_name: str) -> Optional[str]:
         """The id of ``agent_name``'s already-active manifest, if it has one."""
@@ -1161,15 +1158,15 @@ class _AgentManifestState:
     """One agent's cumulative manifest view inside a :class:`_ManifestRegistry`."""
 
     __slots__ = (
-        "tracker", "manifest_id", "pending", "tools", "model", "prompts", "adoption_checked",
+        "tracker", "manifest_id", "refused", "tools", "model", "prompts", "adoption_checked",
     )
 
     def __init__(self) -> None:
         self.tracker = ManifestTracker()
         self.manifest_id: Optional[str] = None
-        #: (snapshot, exception) of a registration that failed and has not landed
-        #: since; the traces it was for are held until it does.
-        self.pending: Optional[tuple] = None
+        #: The version the platform refused and has not stored since
+        #: (`_config._RefusedVersion`); the traces it was for are held until it does.
+        self.refused: Any = None
         self.tools: Dict[str, Dict[str, Dict[str, Any]]] = {"offered": {}, "called": {}}
         self.model: Optional[Dict[str, Any]] = None
         self.prompts: Dict[str, str] = {}

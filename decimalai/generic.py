@@ -147,10 +147,8 @@ class TraceContext:
         self._seen_tools: Dict[str, Dict[str, Any]] = {}  # tool_name -> {name, ...}
         self._active_skills: Dict[str, Optional[str]] = {}  # skill_name -> optional hash
         self._skills_registry: Optional[List[Dict[str, Any]]] = None
-        # The version this run is filed under, and what to call while the platform
-        # refuses to store that version (see `_reregister`).
+        # The version this run is filed under.
         self._manifest_id: Optional[str] = None
-        self._held: Optional[Callable[[], Optional[str]]] = None
         # SkillRouter: the `rt_<24-hex>` routing-decision id for this trace.
         # Stamped onto the RunTrace so the platform's
         # `routing_decision × trace_skill_activation` join (offered-vs-
@@ -504,9 +502,12 @@ class TraceContext:
         return trace
 
     def _version_known(self) -> Optional[str]:
-        """The version this agent's last run went under, for a trace that isn't being sent."""
-        with _manifest_lock:
-            return _known(self.agent_name or "unknown").manifest_id
+        """The version this agent's last run went under, for a trace that isn't being sent.
+
+        Read without the lock: a run of another agent holds it while the platform answers.
+        """
+        agent = _agents.get(self.agent_name or "unknown") if _manifest_tracker.last_hash else None
+        return agent.manifest_id if agent else None
 
     def _native_loads(self) -> Any:
         """This trace's :class:`decimalai._native.NativeLoads`, created on first use."""
@@ -532,16 +533,7 @@ class TraceContext:
         try:
             client = _config._get_client()
             trace = self.build_trace()
-            # Use background sender for non-blocking send. When registration
-            # was REFUSED, `trace.manifest_id` is the snapshot's synthetic id --
-            # one the platform never stored, which ingest answers 400
-            # "manifest_id ... does not exist", losing the trace. Hold it
-            # instead: the sender re-registers on its own thread (where waiting
-            # costs the customer's agent nothing) and stamps the real id first.
-            if self._held is not None:
-                _config.submit_trace_pending_manifest(client, trace, self._held)
-            else:
-                _config._sender.submit(client.ingest_trace, trace)
+            _config.submit_trace(client, trace)
             logger.debug(
                 "Queued trace %s (%d spans, %d llm_calls, %d active_skills, manifest=%s)",
                 trace.id,
@@ -658,27 +650,25 @@ class TraceContext:
                 return  # Same agent, same hash — already registered
 
             client = _config._get_client()
-            # Retry transient failures (network blip, brief backend
-            # restart) so a single hiccup doesn't poison every subsequent
-            # trace with a "manifest_id required" 400. We DO NOT retry
-            # 4xx auth errors since they'll never resolve on their own —
-            # falling through to the synthetic-id branch is the right
-            # behavior there, and the actual cause (401/403) is captured
-            # so export_status() can surface it. Nor a refusal (429,
-            # 502-504): the client has already been through its own retries
-            # for those, and another attempt here would re-run all of them
-            # (`_client._retry_is_futile`).
+            # Retry transient failures (network blip, brief backend restart)
+            # here, so a single hiccup doesn't hold the trace. Not an answer
+            # that another attempt can't change (`_config._is_final`), nor a
+            # refusal (429, 502-504): the client has already been through its
+            # own retries for those, and another attempt here would re-run all
+            # of them (`_client._retry_is_futile`).
             from ._client import _retry_is_futile
 
             _backoffs_s = (0.0, 0.1, 0.5)
             last_exc: Optional[BaseException] = None
-            registered = False
             for attempt, delay in enumerate(_backoffs_s):
                 if delay:
                     import time
                     time.sleep(delay)
                 try:
-                    self._manifest_id = agent.manifest_id = _stored_id(client.register_manifest(snapshot), snapshot)
+                    answer = client.register_manifest(snapshot)
+                    self._manifest_id = str(
+                        answer.get("manifest_id", snapshot.id) if isinstance(answer, dict) else snapshot.id)
+                    agent.manifest_id = self._manifest_id
                     agent.tracker.registered_as(snapshot, self._manifest_id)
                     logger.info(
                         "Registered manifest %s for %s from generic tracer (hash=%s, components=%d, attempt=%d)",
@@ -688,90 +678,32 @@ class TraceContext:
                         len(snapshot.components),
                         attempt + 1,
                     )
-                    registered = True
-                    break
+                    return
                 except Exception as exc:
                     last_exc = exc
-                    # Don't retry on permanent failures — 401/403 won't
-                    # come back to life and burning the retry budget
-                    # delays the trace POST that's about to surface the
-                    # real error to export_status().
-                    msg = str(exc)
-                    if "401" in msg or "403" in msg:
+                    if _config._is_final(exc) or _retry_is_futile(exc):
                         break
-                    if _retry_is_futile(exc):
-                        break
-            if not registered and last_exc is not None:
-                # Final fallback: synthetic id. The trace POST that
-                # follows will likely 400 with "manifest_id required"
-                # against a strict backend, but the underlying cause
-                # is now captured on the sender so export_status()
-                # surfaces "your manifest registration failed" instead
-                # of leaving the user with a confusing trace-side error.
-                logger.warning(
-                    "Failed to register manifest after %d attempt(s); "
-                    "trace will use synthetic id. Last error: %s: %s",
-                    len(_backoffs_s),
-                    type(last_exc).__name__,
-                    str(last_exc)[:200],
-                )
-                try:
-                    _config._sender.record_manifest_error(last_exc)
-                except Exception:
-                    pass
-                self._manifest_id = str(snapshot.id)
-                # Hand the send side something to retry WITH: `_send` holds the
-                # trace and re-runs this registration on the background thread
-                # rather than posting an id the platform never stored.
-                self._held = _reregister(agent_name, snapshot, last_exc)
-                # Nothing is remembered for this shape, so the agent's next run
-                # tries again: a transient first-trace failure must not poison
-                # every later one.
+            logger.warning(
+                "Failed to register manifest for %s after %d attempt(s); this trace is held "
+                "and retried in the background. Last error: %s: %s",
+                agent_name,
+                attempt + 1,
+                type(last_exc).__name__,
+                str(last_exc)[:200],
+            )
+            # Nothing is remembered for this shape, so the agent's next run
+            # tries again: a transient first-trace failure must not poison
+            # every later one.
+            self._manifest_id = _config.version_refused(snapshot, last_exc, _remember_version)
 
 
-def _stored_id(answer: Any, snapshot: ManifestSnapshot) -> str:
-    """The id the platform gave this version."""
-    return str(answer.get("manifest_id", snapshot.id) if isinstance(answer, dict) else snapshot.id)
-
-
-def _reregister(
-    agent_name: str, snapshot: ManifestSnapshot, refusal: BaseException
-) -> Callable[[], Optional[str]]:
-    """What re-attempts a REFUSED registration: it returns the stored id, or None.
-
-    Runs on the background sender (see `_config.submit_trace_pending_manifest`),
-    never on the caller's thread -- which is the point: the ladder in
-    `_maybe_register_manifest` is three attempts because it runs at trace end in
-    front of the user's agent, and that cannot outlast a Cloud Run revision with
-    no available instance.
-
-    It belongs to one trace and registers that trace's version. The agent may have
-    moved on to another version meanwhile, or another held trace may have got this
-    one stored.
-    """
-    def attempt() -> Optional[str]:
-        nonlocal refusal
-        from . import _config
-
-        with _manifest_lock:
-            stored = _known(agent_name).tracker.id_of(snapshot)
-        if stored:
-            return stored
-        if "401" in str(refusal) or "403" in str(refusal):
-            return None  # Will not come back to life; do not burn the ladder.
-        try:
-            stored = _stored_id(_config._get_client().register_manifest(snapshot), snapshot)
-        except Exception as exc:  # noqa: BLE001 -- the caller decides whether to retry
-            refusal = exc
-            return None
-        with _manifest_lock:
-            # So the NEXT trace with this shape dedupes instead of registering again.
-            agent = _known(agent_name)
-            agent.tracker.registered_as(snapshot, stored)
-            agent.manifest_id = agent.manifest_id or stored
-        return stored
-
-    return attempt
+def _remember_version(snapshot: ManifestSnapshot, manifest_id: str) -> None:
+    """The platform stored this version: the agent's next run doesn't register it again."""
+    with _manifest_lock:
+        agent = _known(snapshot.agent_name)
+        agent.tracker.registered_as(snapshot, manifest_id)
+        # It may have gone on to another version while this one waited.
+        agent.manifest_id = agent.manifest_id or manifest_id
 
 
 def _get_current_trace() -> Optional[TraceContext]:

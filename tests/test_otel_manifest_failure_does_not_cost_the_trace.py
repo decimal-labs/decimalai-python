@@ -230,7 +230,7 @@ def test_a_registration_that_never_recovers_never_posts_a_bad_id(prod, mode):
 
 def test_a_credential_refusal_is_not_retried(prod):
     """401 will not become a different answer by waiting: one registration, no
-    trace posted."""
+    trace posted, and the runs behind it don't wait a minute for nothing."""
     _MODE[0] = "unauthorized"
     _WINDOW[0] = 1e9
     _one_run(_tracer())
@@ -238,6 +238,7 @@ def test_a_credential_refusal_is_not_retried(prod):
 
     assert prod.rejected == [] and prod.accepted == []
     assert len(prod.registrations) == 1
+    assert _CLOCK[0] <= cfg._MANIFEST_RETRY_BACKOFFS_S[0]
 
 
 def test_a_healthy_platform_is_untouched(prod):

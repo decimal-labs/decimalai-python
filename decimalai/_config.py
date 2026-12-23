@@ -12,6 +12,7 @@ import os
 import queue
 import sys
 import threading
+from collections import OrderedDict
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
@@ -994,6 +995,115 @@ def _ingest_when_manifest_lands(
             getattr(trace, "id", "?"),
         )
     )
+
+
+# ---- versions the platform refused to store ------------------------------
+#
+# What waits is a run for ITS version. Until 2026-12-24 most adapters kept one
+# refused registration per AGENT, so an agent that went back and forth between two
+# versions (two models tried side by side) had the runs of its other version held
+# as well, and what had waited was filed under whichever version came last, or
+# given up together with it.
+
+def _is_final(refusal: Optional[BaseException]) -> bool:
+    """Whether waiting cannot change this answer: a wrong key, a used-up plan, a version the platform won't take.
+
+    There is one sender. While it waits a minute for nothing, every other run waits behind.
+    """
+    from ._client import DecimalQuotaExceededError
+
+    if isinstance(refusal, DecimalQuotaExceededError):
+        return True
+    status = getattr(getattr(refusal, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return 400 <= status < 500 and status not in (408, 409, 425, 429)
+    return "401" in str(refusal) or "403" in str(refusal)
+
+
+class _RefusedVersion:
+    """A version of an agent that the platform refused to store, shared by every run that waits for it."""
+
+    def __init__(
+        self, snapshot: Any, refusal: BaseException, remember: Callable[[Any, str], None]
+    ) -> None:
+        self.snapshot = snapshot
+        self.refusal = refusal
+        self.remember = remember
+        self.stored_id: Optional[str] = None
+
+    def ask_again(self) -> Optional[str]:
+        """Ask the platform once more: the id it stored the version under, or None while it can't."""
+        try:
+            answer = _get_client().register_manifest(self.snapshot)
+        except Exception as exc:  # noqa: BLE001 - whatever it is, the run goes on waiting
+            self.refusal = exc
+            if _is_final(exc):
+                raise self.given_up() from exc
+            return None
+        stored = answer.get("manifest_id") if isinstance(answer, dict) else None
+        if not stored:
+            return None
+        self.stored_id = str(stored)
+        self.remember(self.snapshot, self.stored_id)
+        return self.stored_id
+
+    def given_up(self) -> RuntimeError:
+        return RuntimeError(
+            "decimalai: the platform won't store this version of agent %r (%s: %s); its trace was NOT sent. "
+            "See decimalai.export_status()."
+            % (self.snapshot.agent_name, type(self.refusal).__name__, str(self.refusal)[:200])
+        )
+
+
+#: The id a run carries while its version is refused -> that version.
+_refused_versions: "OrderedDict[str, _RefusedVersion]" = OrderedDict()
+_refused_lock = threading.Lock()
+_MOST_REFUSED_VERSIONS = 1_000
+
+
+def version_refused(
+    snapshot: Any, refusal: BaseException, remember: Callable[[Any, str], None]
+) -> str:
+    """The platform refused to store this version. Returns the id its run carries until it is stored.
+
+    The platform doesn't know that id: send the run with :func:`submit_trace`, which holds it
+    and has the background sender ask again. ``remember(snapshot, manifest_id)`` runs there once
+    the version is stored, so that the agent's next run doesn't register it again.
+    """
+    _sender.record_manifest_error(refusal)
+    local_id = str(snapshot.id)
+    shape = (snapshot.agent_name, snapshot.manifest_hash)
+    with _refused_lock:
+        version = next((known for known in reversed(_refused_versions.values())
+                        if (known.snapshot.agent_name, known.snapshot.manifest_hash) == shape), None)
+        if version is None:
+            version = _RefusedVersion(snapshot, refusal, remember)
+        else:
+            version.refusal, version.remember, version.stored_id = refusal, remember, None
+        _refused_versions[local_id] = version
+        while len(_refused_versions) > _MOST_REFUSED_VERSIONS:
+            _refused_versions.popitem(last=False)
+    return local_id
+
+
+def submit_trace(client: Any, trace: Any) -> None:
+    """Queue one finished trace. It waits for its version when the platform refused to store that."""
+    with _refused_lock:
+        version = _refused_versions.get(str(trace.manifest_id))
+    if version is None:
+        _sender.submit(client.ingest_trace, trace)
+    else:
+        _sender.submit(_ingest_when_stored, client, trace, version)
+
+
+def _ingest_when_stored(client: Any, trace: Any, version: _RefusedVersion) -> Any:
+    if version.stored_id is None:
+        if _is_final(version.refusal):
+            raise version.given_up()
+        return _ingest_when_manifest_lands(client, trace, version.ask_again)
+    # A run that waited before this one got it stored.
+    trace.manifest_id = version.stored_id
+    return client.ingest_trace(trace)
 
 
 # ---- atexit summary ----------------------------------------------------

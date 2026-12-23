@@ -47,7 +47,7 @@ def platform(monkeypatch):
     monkeypatch.setattr(cfg, "_client", client)
     monkeypatch.setattr(binding, "_in_background", lambda fn, *args: fn(*args))
     for name, value in (("_PluginClass", None), ("_manifest_ids", {}), ("_manifest_trackers", {}),
-                        ("_pending_manifests", {}), ("_live_runs", {})):
+                        ("_live_runs", {})):
         monkeypatch.setattr(adk, name, value)
     fake = FakePlatform()
     router = SkillRouter(api_key="dai_sk_test", base_url=BASE, inject_body=False)

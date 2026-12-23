@@ -101,7 +101,7 @@ logger = logging.getLogger("decimalai.openai_agents")
 # ── Global manifest state ──────────────────────────────────
 _manifest_tracker = ManifestTracker()
 _manifest_id: Optional[str] = None  # Most recent successful registration
-_manifest_lock = threading.Lock()  # Thread safety for manifest registration
+_manifest_lock = threading.RLock()  # Thread safety for manifest registration
 
 # Per-agent manifest id. `_manifest_id` alone is a single process-global
 # slot, so in a process running two differently-named agents the second
@@ -112,32 +112,14 @@ _manifest_lock = threading.Lock()  # Thread safety for manifest registration
 _manifest_ids: Dict[str, str] = {}
 _manifest_hashes: Dict[str, str] = {}
 
-#: agent -> (snapshot, refusing exception) for a registration the platform REFUSED.
-_pending_manifests: Dict[str, tuple] = {}
 
+def _remember_version(snapshot: Any, manifest_id: str) -> None:
+    """The platform stored this version: the agent's next trace doesn't register it again."""
+    global _manifest_id
 
-def _reregister_refused(agent_name: str) -> Optional[str]:
-    """Re-attempt ONE agent's refused registration, on the sender's thread."""
-    # `_config` is imported per-function in this module, never at module level.
-    from . import _config
-
-    pending = _pending_manifests.get(agent_name)
-    if not pending:
-        return _manifest_ids.get(agent_name)
-    snapshot, exc = pending
-    if exc is not None and ("401" in str(exc) or "403" in str(exc)):
-        return None
-    try:
-        result = _config._get_client().register_manifest(snapshot)
-    except Exception:  # noqa: BLE001 — the sender retries; raising would drop it
-        return None
-    manifest_id = result.get("manifest_id")
-    if not manifest_id:
-        return None
-    _manifest_ids[agent_name] = manifest_id
-    _manifest_hashes[agent_name] = snapshot.manifest_hash
-    _pending_manifests.pop(agent_name, None)
-    return manifest_id
+    with _manifest_lock:
+        _manifest_ids[snapshot.agent_name] = _manifest_id = manifest_id
+        _manifest_hashes[snapshot.agent_name] = snapshot.manifest_hash
 
 
 # Everything this process has ever observed about an agent's structure,
@@ -2061,15 +2043,17 @@ def _adopt_existing_manifest(agent_name: str) -> Optional[str]:
     return None
 
 
-def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
-    """Register one snapshot, returning the manifest id (None on failure).
+def _register_snapshot(agent_name: str, snapshot: Any) -> str:
+    """Register one snapshot and return its manifest id.
+
+    When the platform refuses, the id is the one a trace of this version carries
+    until it is stored (`_config.version_refused`).
 
     Dedup is keyed by (agent, hash). ``ManifestTracker`` is a single slot
     and the hash it stores does NOT include the agent name, so two agents
     with the same structure in one process deduped against each other and
     the second one's traces came back with no manifest at all.
     """
-    global _manifest_id
     from . import _config
 
     with _manifest_lock:
@@ -2099,17 +2083,8 @@ def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
                 agent_name, type(exc).__name__, str(exc)[:200],
             )
             logger.debug("Manifest registration for %s failed", agent_name, exc_info=True)
-            # Hand the send side something to retry WITH. Returning None here ships the
-            # trace with no manifest_id, which a strict backend answers 400
-            # "manifest_id is required" — the trace is lost. The attempt above runs on
-            # the caller's thread in front of the user's agent and cannot outlast a
-            # no-available-instance window, so the retry belongs on the sender.
-            _pending_manifests[agent_name] = (snapshot, exc)
-            return None
-        _manifest_ids[agent_name] = manifest_id
-        _manifest_hashes[agent_name] = snapshot.manifest_hash
-        _pending_manifests.pop(agent_name, None)
-        _manifest_id = manifest_id
+            return _config.version_refused(snapshot, exc, _remember_version)
+        _remember_version(snapshot, manifest_id)
         logger.info(
             "Registered manifest %s for %s (hash=%s, components=%d)",
             manifest_id,
@@ -3294,12 +3269,7 @@ class DecimalTracingProcessor:
             subagents=declared["subagents"],
             skills=self._skills_registry or None,
         )
-        registered = _register_snapshot(agent_name, snapshot)
-        if registered:
-            return registered
-        # Registration failed (network blip, auth). Fall back to the last
-        # id we held for this agent so a hiccup doesn't drop the trace too.
-        return _manifest_ids.get(agent_name) or snapshot.id
+        return _register_snapshot(agent_name, snapshot)
 
 
 # ── Utilities ──────────────────────────────────────────────
@@ -3310,14 +3280,7 @@ def _submit_trace(trace: RunTrace) -> None:
     from . import _config
 
     try:
-        client = _config._get_client()
-        _agent = trace.agent_name
-        if _agent in _pending_manifests:
-            _config.submit_trace_pending_manifest(
-                client, trace, lambda: _reregister_refused(_agent)
-            )
-        else:
-            _config._sender.submit(client.ingest_trace, trace)
+        _config.submit_trace(_config._get_client(), trace)
         logger.debug(
             "Queued trace %s (%d spans, %d llm_calls, %d active_skills, manifest=%s) for agent %s",
             trace.id,

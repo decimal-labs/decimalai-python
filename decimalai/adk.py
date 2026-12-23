@@ -127,45 +127,15 @@ logger = logging.getLogger("decimalai.adk")
 # how the backend itself scopes manifest hashes.
 _manifest_trackers: Dict[str, ManifestTracker] = {}
 _manifest_ids: Dict[str, str] = {}
-_manifest_lock = threading.Lock()
-
-#: agent -> (snapshot, refusing exception) for a registration the platform REFUSED.
-#: Without it the trace ships under `snapshot.id` — an id the platform never stored —
-#: and ingest answers 400 "manifest_id ... does not exist", losing the trace. The
-#: caller-thread ladder cannot outlast a Cloud Run revision with no available
-#: instance, so the retry belongs on the background sender. Same shape as
-#: langchain.py and generic.py; ADK needed it too the moment `decimalai init
-#: --framework adk` started writing agents people run.
-_pending_manifests: Dict[str, tuple] = {}
+_manifest_lock = threading.RLock()
 
 
-def _reregister_refused(agent: str) -> Optional[str]:
-    """Re-attempt ONE agent's refused registration, on the sender's thread.
-
-    Returns the id the platform stored, or None to keep holding the trace.
-    """
-    # `_config` is imported per-function in this module, never at module level.
-    from . import _config
-
+def _remember_version(snapshot: Any, manifest_id: str) -> None:
+    """The platform stored this version: its next run doesn't register it again."""
     with _manifest_lock:
-        pending = _pending_manifests.get(agent)
-    if not pending:
-        return _manifest_ids.get(agent)
-    snapshot, exc = pending
-    # A credential refusal will not become a different answer by waiting.
-    if exc is not None and ("401" in str(exc) or "403" in str(exc)):
-        return None
-    try:
-        result = _config._get_client().register_manifest(snapshot)
-    except Exception:  # noqa: BLE001 — the sender retries; a raise here would drop it
-        return None
-    manifest_id = result.get("manifest_id")
-    if not manifest_id:
-        return None
-    with _manifest_lock:
-        _manifest_ids[agent] = manifest_id
-        _pending_manifests.pop(agent, None)
-    return manifest_id
+        _manifest_ids[snapshot.agent_name] = manifest_id
+        _manifest_trackers.setdefault(snapshot.agent_name, ManifestTracker()).registered_as(snapshot, manifest_id)
+
 
 # Cached plugin class (built lazily so importing this module never requires
 # google-adk to be installed).
@@ -1473,13 +1443,11 @@ def _plugin_class() -> Any:
                 loaded_hashes = dict(state.loaded_hashes)
                 prompts = {k: dict(v) for k, v in state.decimal_prompts.items()}
                 versions = sorted(state.skills_delivered_versions)
-            manifest_prepared = True
             try:
                 manifest_id = self._maybe_register_manifest(state)
             except Exception as exc:
                 # Manifest metadata is optional. A failed current extraction
                 # must neither lose a completed run nor attach an older shape.
-                manifest_prepared = False
                 manifest_id = None
                 logger.warning(
                     "ADK manifest preparation failed for trace %s (%s); exporting without manifest",
@@ -1538,14 +1506,7 @@ def _plugin_class() -> Any:
                         state.on_trace(trace.model_copy(deep=True))
                     except Exception:
                         logger.exception("ADK trace observer failed for %s", trace.id)
-                if manifest_prepared and state.agent_name in _pending_manifests:
-                    # Registration was refused: hold the trace, re-register on the
-                    # sender's thread, and stamp the real id before it ships.
-                    _config.submit_trace_pending_manifest(
-                        client, trace, lambda: _reregister_refused(state.agent_name)
-                    )
-                else:
-                    _config._sender.submit(client.ingest_trace, trace)
+                _config.submit_trace(client, trace)
                 logger.debug(
                     "Queued ADK trace %s (%d spans, %d llm_calls, manifest=%s)",
                     trace.id, len(trace.spans), len(trace.llm_calls),
@@ -1596,13 +1557,11 @@ def _plugin_class() -> Any:
                     return registered
                 try:
                     client = _config._get_client()
-                    result = client.register_manifest(snapshot)
-                    _manifest_ids[agent] = result.get("manifest_id", snapshot.id)
-                    tracker.registered_as(snapshot, _manifest_ids[agent])
-                    _pending_manifests.pop(agent, None)
+                    manifest_id = client.register_manifest(snapshot).get("manifest_id", snapshot.id)
+                    _remember_version(snapshot, manifest_id)
                     logger.info(
                         "Registered ADK manifest %s for %s (hash=%s, components=%d)",
-                        _manifest_ids[agent], agent, snapshot.manifest_hash[:12],
+                        manifest_id, agent, snapshot.manifest_hash[:12],
                         len(snapshot.components),
                     )
                 except Exception as exc:
@@ -1613,12 +1572,10 @@ def _plugin_class() -> Any:
                         agent, type(exc).__name__, str(exc)[:200],
                     )
                     logger.debug("ADK manifest registration for %s failed", agent, exc_info=True)
-                    _manifest_ids[agent] = snapshot.id
-                    # Hand the send side something to retry WITH, so the trace is held
-                    # rather than posted under an id the platform never stored.
                     # The tracker learns nothing, so the agent's next run tries again.
-                    _pending_manifests[agent] = (snapshot, exc)
-            return _manifest_ids.get(agent)
+                    manifest_id = _config.version_refused(snapshot, exc, _remember_version)
+                    _manifest_ids[agent] = manifest_id
+                return manifest_id
 
     _PluginClass = _DecimalAIPlugin
     return _PluginClass

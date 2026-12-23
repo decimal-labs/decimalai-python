@@ -293,7 +293,7 @@ class TestManifest:
         import decimalai._config as cfg
         cfg._client.register_manifest.side_effect = ConnectionError("[Errno 61] Connection refused")
         held = []  # the held trace's background retry ladder is not what this tests
-        monkeypatch.setattr(cfg, "submit_trace_pending_manifest", lambda *a: held.append(a))
+        monkeypatch.setattr(cfg, "_ingest_when_stored", lambda *a: held.append(a))
         opts = FakeOptions(model="claude-haiku-4-5", system_prompt="Be brief.", allowed_tools=["search"])
         with caplog.at_level(logging.DEBUG, logger="decimalai"):
             _drive(_full_run_messages(), agent_name="cas-offline", options=opts)

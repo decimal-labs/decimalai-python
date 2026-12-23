@@ -179,7 +179,7 @@ def adk_plugin(monkeypatch, router, client):
 
     monkeypatch.setattr(adk, "_skill_router_singleton", router)
     for name, value in (("_PluginClass", None), ("_manifest_ids", {}), ("_manifest_trackers", {}),
-                        ("_pending_manifests", {}), ("_live_runs", {})):
+                        ("_live_runs", {})):
         monkeypatch.setattr(adk, name, value)
     return adk.DecimalAIPlugin(agent_name="support")
 

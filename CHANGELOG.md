@@ -27,8 +27,10 @@ and patch releases are fixes.
   `@decimalai.tool` declares them from the start.
 - `start_trace()` with several agents in one program, such as a parent and its child: from the second
   round on, each agent's runs were filed under another agent's version.
-- If DecimalAI could not take an agent's new version for a moment, LangChain and `start_trace()` kept
-  the first of the waiting runs and lost the others. All of them arrive now.
+- If DecimalAI could not take an agent's new version for a moment, waiting runs could be lost, and the
+  runs of an agent that uses two models in turns could be filed under the wrong model's version. Each
+  run now waits for its own version. One that DecimalAI will never take, such as a version over the
+  plan's limit, no longer holds up every other run for up to a minute each.
 - Google ADK and LlamaIndex: when an agent went back to a model it had used before, its runs stayed
   filed under the other model's version.
 - `init(send_text=False)` still sent the wording of tools, skills, guardrails and answer formats with

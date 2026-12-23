@@ -113,20 +113,12 @@ _installed = False
 # Global manifest state — shared across all handler instances
 _manifest_tracker = ManifestTracker()
 _manifest_id: Optional[str] = None  # Most recent successful registration
-# Agents whose id in `_manifest_ids` is the snapshot's LOCAL id because the
-# platform refused the registration — see `_register_snapshot`. Such an id is
-# stamped on the trace that is about to ship (so `export_status()` can name
-# the registration failure as the cause of the 400 that follows) but it is
-# NOT a registration: nothing that decides "already registered" may read it
-# as one, or a single refused POST silences this agent for the whole process.
+# Agents whose id in `_manifest_ids` is a LOCAL one because the platform refused
+# the version (`_config.version_refused`). It is NOT a registration: nothing that
+# decides "already registered" may read it as one, or a single refused POST
+# silences this agent for the whole process.
 _unregistered_agents: set = set()
-# The snapshot whose registration was refused, and the exception that refused
-# it, kept per agent so the BACKGROUND sender can re-attempt the registration
-# before it ships the trace. Without them the send side has nothing to retry
-# WITH, which is why the trace went out under the local id and 400ed.
-_pending_snapshots: Dict[str, Any] = {}
-_last_registration_error: Dict[str, BaseException] = {}
-_manifest_lock = threading.Lock()  # Thread safety for manifest registration
+_manifest_lock = threading.RLock()  # Thread safety for manifest registration
 
 # Per-AGENT manifest state. `_manifest_id` alone is a single process-global
 # slot, and `_manifest_tracker` a single hash slot whose hash does NOT
@@ -276,8 +268,6 @@ def _forget_manifests_if_tracker_reset() -> None:
         _manifest_hashes.clear()
         _seen_agents.clear()
         _unregistered_agents.clear()
-        _pending_snapshots.clear()
-        _last_registration_error.clear()
 
 
 class _SeenAgent:
@@ -343,19 +333,18 @@ def _is_inside_a_tool(state: "_RunState", run_id: Optional[UUID]) -> bool:
 _REGISTER_BACKOFFS_S = (0.0, 0.1, 0.5)
 
 
-def _is_permanent_registration_failure(exc: BaseException) -> bool:
-    """401/403: the key is wrong or forbidden, and retrying cannot change that."""
-    status = getattr(getattr(exc, "response", None), "status_code", None)
-    if status in (401, 403):
-        return True
-    if status is not None:
-        return False
-    msg = str(exc)
-    return "401" in msg or "403" in msg
+def _remember_version(snapshot: Any, manifest_id: str) -> None:
+    """The platform stored this version: the agent's next run doesn't register it again."""
+    global _manifest_id
+
+    with _manifest_lock:
+        _manifest_ids[snapshot.agent_name] = _manifest_id = manifest_id
+        _manifest_hashes[snapshot.agent_name] = snapshot.manifest_hash
+        _unregistered_agents.discard(snapshot.agent_name)
 
 
-def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
-    """Register one agent's manifest snapshot, returning the id to stamp.
+def _register_snapshot(agent_name: str, snapshot: Any) -> str:
+    """Register one agent's manifest snapshot, returning the id its run carries.
 
     Dedup is keyed by (agent, hash), never by hash alone: two agents in one
     process routinely have the SAME structure (same model, same tools, a
@@ -387,9 +376,7 @@ def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
                 result = client.register_manifest(snapshot)
             except Exception as exc:
                 last_exc = exc
-                if _is_permanent_registration_failure(exc):
-                    break  # 401/403 will not come back to life; do not burn the budget.
-                if _retry_is_futile(exc):
+                if _config._is_final(exc) or _retry_is_futile(exc):
                     break  # The client already retried this, or no retry changes it.
                 continue
             manifest_id = _registered_manifest_id(result, snapshot)
@@ -412,72 +399,26 @@ def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
             # stamped every later trace from this agent with an id the platform
             # never stored, and ingest answered "manifest_id does not exist" for
             # the life of the process. Measured on prod 2026-09-03: 9% of the
-            # fleet's trace POSTs were that 400. The other adapters roll back on
-            # failure or remember nothing before it succeeds; this one did neither.
-            #
-            # The local id is still stamped on the trace about to ship — the
-            # platform's answer to it names the real cause, and
-            # `export_status().last_manifest_error` carries the exception —
-            # but it is recorded as UNREGISTERED, so the next trace from this
-            # agent re-attempts the registration.
+            # fleet's trace POSTs were that 400. So the hash goes, and the next
+            # trace from this agent re-attempts the registration; this one is
+            # held until the background sender gets its version stored.
             logger.warning(
-                "Failed to register manifest for %s after %d attempt(s); this trace "
-                "ships with a local id and the next trace retries. Last error: %s: %s",
+                "Failed to register manifest for %s after %d attempt(s); this trace is "
+                "held and retried in the background, and the next trace tries again. "
+                "Last error: %s: %s",
                 agent_name,
                 len(_REGISTER_BACKOFFS_S),
                 type(last_exc).__name__,
                 str(last_exc)[:200],
             )
-            if last_exc is not None:
-                try:
-                    _config._sender.record_manifest_error(last_exc)
-                except Exception:
-                    pass
-            manifest_id = str(snapshot.id)
-            _manifest_ids[agent_name] = manifest_id
+            manifest_id = _config.version_refused(snapshot, last_exc, _remember_version)
+            _manifest_ids[agent_name] = _manifest_id = manifest_id
             _manifest_hashes.pop(agent_name, None)
             _unregistered_agents.add(agent_name)
-            # Hand the send side something to retry WITH. `_auto_send` now
-            # holds the trace and re-runs this registration on the background
-            # thread rather than posting an id the platform never stored.
-            _pending_snapshots[agent_name] = snapshot
-            if last_exc is not None:
-                _last_registration_error[agent_name] = last_exc
-            _manifest_id = manifest_id
             return manifest_id
 
-        _manifest_ids[agent_name] = manifest_id
-        _manifest_hashes[agent_name] = snapshot.manifest_hash
-        _unregistered_agents.discard(agent_name)
-        _pending_snapshots.pop(agent_name, None)
-        _last_registration_error.pop(agent_name, None)
-        _manifest_id = manifest_id
+        _remember_version(snapshot, manifest_id)
         return manifest_id
-
-
-def _reregister_refused(agent_name: str) -> Optional[str]:
-    """Re-attempt one agent's REFUSED registration. Returns the stored id, or None.
-
-    Called from the background sender (see ``_config.submit_trace_pending_manifest``),
-    never from the caller's thread -- which is the whole point: the ladder in
-    ``_register_snapshot`` is 0.6 s because it runs at root-run end in front of
-    the user's agent, and 0.6 s cannot outlast a Cloud Run revision with no
-    available instance.
-    """
-    with _manifest_lock:
-        snapshot = _pending_snapshots.get(agent_name)
-        exc = _last_registration_error.get(agent_name)
-        if snapshot is None:
-            # Stored since, by an earlier held trace or a later run. Answering None here
-            # cost every held trace of an outage but the first.
-            return None if agent_name in _unregistered_agents else _manifest_ids.get(agent_name)
-    if exc is not None and _is_permanent_registration_failure(exc):
-        return None  # 401/403 will not come back to life; do not burn the ladder.
-    _register_snapshot(agent_name, snapshot)
-    with _manifest_lock:
-        if agent_name in _unregistered_agents:
-            return None
-        return _manifest_ids.get(agent_name)
 
 
 def _adopt_active_manifest(agent_name: str) -> Optional[str]:
@@ -1368,7 +1309,7 @@ class _RunState:
 
     __slots__ = (
         "root_run_id", "member_ids", "rail_scopes", "opened_at", "is_leaf_root",
-        "open_chains", "enclosing_trace_id", "agent_hint",
+        "open_chains", "enclosing_trace_id", "agent_hint", "manifest_id",
         "detected_agent_name", "trace_id", "spans", "llm_calls", "tool_calls",
         "tool_requests",
         "span_stack", "trace_started_at", "user_input_preview",
@@ -1445,6 +1386,8 @@ class _RunState:
         # not. Absent means "unlinked, exactly as before": never a wrong parent.
         self.enclosing_trace_id: Optional[str] = None
         self.agent_hint: Optional[str] = None
+        # The version this run is filed under, once it has registered it.
+        self.manifest_id: Optional[str] = None
         # The name auto-detected from THIS run's root chain. Per-run because
         # the detection used to be written back onto `handler.agent_name`,
         # where it stuck for the life of the process: `instrument()` publishes
@@ -2821,11 +2764,10 @@ class CallbackHandler(_CallbackBase):
             spans=self._spans_with_prompt_record(state),
             llm_calls=list(state.llm_calls.values()),
             active_skills=active_skills_list,
-            # THIS agent's manifest. A single process-global slot stamped
-            # whichever agent registered most recently onto everybody's
-            # traces, so the manifest a trace pointed at could belong to a
-            # different agent entirely.
-            manifest_id=_manifest_ids.get(agent_name),
+            # The version THIS run registered. The agent's latest is only for a
+            # trace that isn't being sent: another run of the agent, on another
+            # model say, may have ended while this one was put together.
+            manifest_id=state.manifest_id or _manifest_ids.get(agent_name),
             # SkillRouter: the routing_id this run was actually given, so the
             # offered-vs-activated join can close on the right decision.
             routing_id=routing_id,
@@ -2973,19 +2915,7 @@ class CallbackHandler(_CallbackBase):
                 except Exception:
                     logger.exception("Trace observer failed for %s", trace.id)
 
-            # Use background sender for non-blocking send. When THIS agent's
-            # registration was refused, `trace.manifest_id` is the snapshot's
-            # local id -- an id the platform never stored, which ingest answers
-            # 400 "manifest_id ... does not exist", losing the trace. Hold it
-            # instead: the sender re-registers on its own thread (where waiting
-            # is free) and stamps the real id before posting.
-            if trace.agent_name in _unregistered_agents:
-                agent = trace.agent_name
-                _config.submit_trace_pending_manifest(
-                    client, trace, lambda: _reregister_refused(agent)
-                )
-            else:
-                _config._sender.submit(client.ingest_trace, trace)
+            _config.submit_trace(client, trace)
             logger.debug(
                 "Queued trace %s (%d spans, %d llm_calls, %d eval_scores, manifest=%s)",
                 trace.id,
@@ -3212,7 +3142,7 @@ class CallbackHandler(_CallbackBase):
         )
 
         # Thread-safe, and keyed by (agent, hash) — see `_register_snapshot`.
-        _register_snapshot(agent_name, snapshot)
+        state.manifest_id = _register_snapshot(agent_name, snapshot)
 
     # ── Backwards compatibility ────────────────────────────
 

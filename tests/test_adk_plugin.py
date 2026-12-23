@@ -38,7 +38,7 @@ def client(monkeypatch):
     monkeypatch.setattr(decimalai, "_global_client", mock, raising=False)
     monkeypatch.delenv("DECIMAL_AGENT_NAME", raising=False)
     for name, value in (("_PluginClass", None), ("_manifest_ids", {}), ("_manifest_trackers", {}),
-                        ("_pending_manifests", {}), ("_skill_router_singleton", None), ("_live_runs", {})):
+                        ("_skill_router_singleton", None), ("_live_runs", {})):
         monkeypatch.setattr(adk, name, value)
     return mock
 
