@@ -39,6 +39,10 @@ TOOLS = [
 ]
 
 
+#: What a provider adds to the name of the model it was asked for when it names the build it ran.
+BUILD = ""
+
+
 def _wanted(question: str) -> List[str]:
     return re.findall(r"CALL (\w+)", question)
 
@@ -56,7 +60,7 @@ def _openai_chat(provider: Any, tools: List[Dict[str, Any]]) -> Callable[[str], 
             {"id": f"call_{i}", "type": "function", "function": {"name": name, "arguments": '{"order_id": "1"}'}}
             for i, name in enumerate(names)]} if names else {})}
         return httpx2.Response(200, json={
-            "id": "x", "object": "chat.completion", "created": 0, "model": "gpt-4o-mini",
+            "id": "x", "object": "chat.completion", "created": 0, "model": "gpt-4o-mini" + BUILD,
             "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if names else "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
 
@@ -78,7 +82,7 @@ def _openai_responses(provider: Any, tools: List[Dict[str, Any]]) -> Callable[[s
             {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
              "content": [{"type": "output_text", "text": "done", "annotations": []}]}]
         return httpx2.Response(200, json={
-            "id": "resp_1", "object": "response", "created_at": 0, "model": "gpt-4o-mini", "status": "completed",
+            "id": "resp_1", "object": "response", "created_at": 0, "model": "gpt-4o-mini" + BUILD, "status": "completed",
             "output": output, "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
             "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
                       "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}})
@@ -98,7 +102,7 @@ def _anthropic(provider: Any, tools: List[Dict[str, Any]]) -> Callable[[str], No
         content = [{"type": "tool_use", "id": f"toolu_{i}", "name": name, "input": {"order_id": "1"}}
                    for i, name in enumerate(names)] or [{"type": "text", "text": "done"}]
         return httpx2.Response(200, json={
-            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "content": content,
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5" + BUILD, "content": content,
             "stop_reason": "tool_use" if names else "end_turn", "stop_sequence": None,
             "usage": {"input_tokens": 1, "output_tokens": 1}})
 
@@ -119,6 +123,7 @@ def _gemini(provider: Any, tools: List[Dict[str, Any]]) -> Callable[[str], None]
         names = _wanted(json.loads(request.content)["contents"][-1]["parts"][0]["text"])
         parts = [{"functionCall": {"name": name, "args": {"order_id": "1"}}} for name in names] or [{"text": "done"}]
         return httpx.Response(200, json={
+            "modelVersion": "gemini-3.5-flash" + BUILD,
             "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
             "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2}})
 
@@ -188,6 +193,7 @@ def versions(monkeypatch):
 def _spans_of(client: str, question: str, tools: List[Dict[str, Any]] = TOOLS) -> List[Any]:
     """The spans one run of the agent leaves, as its instrumentor writes them."""
     kept, provider = InMemorySpanExporter(), TracerProvider()
+    provider.add_span_processor(otel._AgentNameStamper())  # as instrument() does
     provider.add_span_processor(SimpleSpanProcessor(kept))
     ask = CLIENTS[client](provider, tools)
     with provider.get_tracer("app").start_as_current_span("support-agent"):
@@ -227,6 +233,50 @@ def test_a_renamed_input_is_another_version(versions, client):
     before, after = (_tools(version) for version in versions)
     assert before["refund_order"] == after["refund_order"]
     assert list(after["look_up_order"]["parameters"]["properties"]) == ["order_number"]
+
+
+# ── its model ──────────────────────────────────────────────────────────────────────────────────────
+
+def _model(version: Any) -> Any:
+    (model,) = [part.schema_json["model"] for part in version.components if part.component_type == "model"]
+    return model
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_a_version_names_the_model_the_agent_asks_for(versions, monkeypatch, client):
+    """A provider answers with the build it ran: gpt-4o-mini-2024-07-18 for gpt-4o-mini. A pull request's
+    check only knows what the agent asks for, and the provider's next build is no change of the agent."""
+    for build in ("", "-2026-07-18", "-2026-11-02"):
+        monkeypatch.setitem(globals(), "BUILD", build)
+        _process(_spans_of(client, "Hello"))
+    asked = {"Anthropic": "claude-haiku-5-5", "Gemini": "gemini-3.5-flash"}.get(client, "gpt-4o-mini")
+    assert [_model(version) for version in versions] == [asked] * 3
+    assert len({version.manifest_hash for version in versions}) == 1
+
+
+@pytest.mark.parametrize("client", ["OpenAI chat", "OpenAI responses", "Gemini"])
+def test_a_run_names_the_build_that_answered(versions, monkeypatch, client):
+    runs: List[Any] = []
+    monkeypatch.setattr(otel.DecimalSpanExporter, "_send", lambda self, trace, *more, **named: runs.append(trace))
+    monkeypatch.setitem(globals(), "BUILD", "-2026-07-18")
+    _process(_spans_of(client, "Hello"))
+    assert [call.model_name for call in runs[0].llm_calls] == [_model(versions[0]) + "-2026-07-18"]
+
+
+@pytest.mark.parametrize("attributes, model", [
+    ({"llm__model_name": "gpt-4o-2024-08-06"}, "gpt-4o-2024-08-06"),
+    ({"llm__model_name": "gpt-4o-2024-08-06", "llm__invocation_parameters": '{"model": "gpt-4o"}'}, "gpt-4o"),
+    ({"llm__model_name": "gpt-4o-2024-08-06", "llm__request__model_name": "gpt-4o"}, "gpt-4o"),
+    ({"llm__model_name": "gpt-4o-2024-08-06", "gen_ai__request__model": "gpt-4o"}, "gpt-4o"),
+    ({"llm__model_name": "gpt-4o-2024-08-06", "llm__invocation_parameters": '{"temperature": 0.2}'}, "gpt-4o-2024-08-06"),
+    ({"llm__model_name": "gpt-4o-2024-08-06", "llm__invocation_parameters": '{"model": ["gpt-4o"]}'}, "gpt-4o-2024-08-06"),
+    ({"llm__model_name": "gpt-4o-2024-08-06", "llm__invocation_parameters": '["gpt-4o"]'}, "gpt-4o-2024-08-06"),
+    ({"llm__model_name": "gpt-4o-2024-08-06", "llm__invocation_parameters": '{"model": "gpt-'}, "gpt-4o-2024-08-06"),
+    ({"llm__model_name": "gpt-4o-2024-08-06", "llm__invocation_parameters": "__REDACTED__"}, "gpt-4o-2024-08-06"),
+], ids=lambda given: "+".join(sorted(given)) if isinstance(given, dict) else given)
+def test_the_asked_model_is_read_where_the_span_names_it(versions, attributes, model):
+    _process([ROOT, _Span("ChatCompletion", 2, 1, **attributes)])
+    assert _model(versions[0]) == model
 
 
 # ── what isn't the agent's ─────────────────────────────────────────────────────────────────────────
@@ -301,6 +351,18 @@ def test_tool_names_made_up_for_each_request_do_not_make_an_endless_version(vers
     for n in range(MOST_TOOLS + 20):
         exporter._finalize_trace(1, [ROOT, _call(2, 1, f"fetch_{n}")])
     assert len(versions) == len(_tools(versions[-1])) == MOST_TOOLS
+
+
+def test_an_agent_name_per_customer_does_not_fill_the_memory(versions, monkeypatch):
+    monkeypatch.setattr("decimalai.schema.manifest.MOST_AGENTS", 2)
+    registry = otel._ManifestRegistry()
+    tools = {"offered": {"look_up": {"name": "look_up"}}, "called": {}}
+    for customer in ("ann", "bob", "ann", "cem", "ann", "bob"):
+        registry.manifest_id_for(customer, tools=tools)
+    assert list(registry._by_agent) == ["ann", "bob"]  # the two seen last
+    assert [version.agent_name for version in versions] == ["ann", "bob", "cem", "bob"]  # a forgotten one starts afresh
+    with pytest.raises(RuntimeError, match="'cem' that a trace waited for is forgotten"):
+        registry.reregister_refused("cem")
 
 
 def test_an_agent_with_more_tools_than_that_is_recorded_whole(versions):

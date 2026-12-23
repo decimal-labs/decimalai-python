@@ -54,6 +54,7 @@ from .schema.manifest import (
     OWN_TOOLS,
     ManifestTracker,
     add_tools,
+    known_agent,
     tools_offered,
 )
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
@@ -76,6 +77,9 @@ _GENAI_FINISH_REASON = "gen_ai.response.finish_reasons"
 # OpenInference convention (Arize Phoenix instrumentations — CrewAI, LlamaIndex,
 # etc.); without it those spans carry no model and never become LLM calls.
 _ALT_MODEL_KEYS = ("llm.request.model", "llm.model", "llm.model_name", "model")
+#: The model a call asked for, kept by `_AgentNameStamper` when the call begins. OpenInference's
+#: Gemini instrumentor writes the build that answered over it.
+_DECIMAL_ASKED_MODEL = "decimal.asked_model"
 # `gen_ai.provider.name` is what current GenAI semconv calls the provider
 # (`gen_ai.system` is the older spelling); AG2 emits only the new one, so
 # without it every AG2 span fell through to guessing from the model id.
@@ -650,7 +654,7 @@ SESSION_ID_ATTRIBUTE = "decimal.session_id"
 
 
 class _AgentNameStamper:
-    """A span processor that records, at span START, whose agent the span is.
+    """A span processor that records, at span START, whose agent the span is, and the model it asks for.
 
     Start, not export: by export time the span is sitting on the
     ``BatchSpanProcessor`` worker thread, which has no idea which run produced
@@ -668,10 +672,13 @@ class _AgentNameStamper:
         _note_span_started(span)
         _note_run_trace(span)
         try:
+            existing = getattr(span, "attributes", None) or {}
+            asked = existing.get("llm.model_name")
+            if asked:
+                span.set_attribute(_DECIMAL_ASKED_MODEL, asked)
             name = _active_agent_name.get()
             if not name:
                 return
-            existing = getattr(span, "attributes", None) or {}
             if existing.get(_DECIMAL_AGENT_NAME):
                 return  # an explicit name on the span outranks the context
             span.set_attribute(_DECIMAL_AGENT_NAME, name)
@@ -998,10 +1005,7 @@ class _ManifestRegistry:
             return None
 
         with self._lock:
-            state = self._by_agent.get(agent_name)
-            if state is None:
-                state = _AgentManifestState()
-                self._by_agent[agent_name] = state
+            state = known_agent(self._by_agent, agent_name, _AgentManifestState)
 
             # Monotonic merge — first observation of each component wins, and
             # nothing is ever dropped. See the class docstring.
@@ -1109,8 +1113,8 @@ class _ManifestRegistry:
 
         with self._lock:
             state = self._by_agent.get(agent_name)
-            if state is None:
-                return None
+            if state is None:  # see `known_agent`: hundreds of other agents ran while this trace was held
+                raise RuntimeError(f"decimalai: the version of agent '{agent_name}' that a trace waited for is forgotten")
             if state.refused is None:
                 # Registered since (by a later trace, or an earlier held one).
                 return state.manifest_id
@@ -1122,10 +1126,10 @@ class _ManifestRegistry:
     def _remember(self, snapshot: Any, manifest_id: str) -> None:
         """The platform took a version it had refused."""
         with self._lock:
-            state = self._by_agent[snapshot.agent_name]
+            state = self._by_agent.get(snapshot.agent_name)
             # Only if nothing newer replaced it while the request was out: a later
             # trace that grew the manifest owns the agent's id from then on.
-            if state.refused and state.refused.snapshot.manifest_hash == snapshot.manifest_hash:
+            if state and state.refused and state.refused.snapshot.manifest_hash == snapshot.manifest_hash:
                 state.refused = None
                 state.manifest_id = manifest_id
                 state.tracker.registered_as(snapshot, manifest_id)
@@ -1797,7 +1801,7 @@ class DecimalSpanExporter:
                         provider = _infer_provider(model)
                     seen_model = {
                         "provider": provider,
-                        "model": model,
+                        "model": _asked_model(attrs) or model,
                         "temperature": _get_float(attrs, _GENAI_TEMPERATURE),
                         "max_tokens": _get_int(attrs, _GENAI_MAX_TOKENS),
                     }
@@ -2281,6 +2285,23 @@ def _get_first(attrs: Dict[str, Any], *keys: str) -> Optional[str]:
         if val is not None:
             return str(val)
     return None
+
+
+def _asked_model(attrs: Dict[str, Any]) -> Optional[str]:
+    """The model the agent asked for, where its span says so.
+
+    A provider answers with the build it ran, ``gpt-4o-mini-2024-07-18`` for ``gpt-4o-mini``. A run's call
+    keeps that name. The agent's version holds what its code says, as CI registers it: the provider's
+    next build is no change of the agent.
+    """
+    asked = _get_first(attrs, _GENAI_MODEL, "llm.request.model_name", _DECIMAL_ASKED_MODEL)
+    if asked:
+        return asked
+    try:
+        asked = json.loads(attrs.get("llm.invocation_parameters") or "{}").get("model")
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return asked if isinstance(asked, str) else None
 
 
 def _get_int(attrs: Dict[str, Any], *keys: str) -> Optional[int]:

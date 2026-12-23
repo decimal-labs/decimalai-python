@@ -26,6 +26,11 @@ and patch releases are fixes.
   AI, and `start_trace()`), so its history was full of changes nobody made. A version now holds the
   tools the model is offered. `start_trace()` only sees the tools a run calls: it adds them up, and
   `@decimalai.tool` declares them from the start.
+- OpenAI, Anthropic and Gemini clients, and CrewAI: a version names the model your code asks for
+  (`gpt-4o-mini`). It named the dated build the provider answered with (`gpt-4o-mini-2024-07-18`), so an
+  unchanged pull request read "model version bump", and a build the provider swapped looked like a change
+  of yours. A run still names the build that answered it. After upgrading you may see that change once;
+  an Azure deployment goes by its deployment name from then on.
 - LangGraph: a graph of several agents, such as a router and its specialists, got a new version each
   time another one of them answered. It settles on one version now, which holds the tools of all of
   them.
