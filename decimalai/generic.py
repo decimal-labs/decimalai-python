@@ -31,7 +31,6 @@ from .schema.manifest import (
     ManifestSnapshot,
     ManifestTracker,
     add_tools,
-    extract_from_config,
     known_agent,
 )
 from .schema.trace import LlmCallRecord, RunTrace, TraceSpan
@@ -637,8 +636,8 @@ class TraceContext:
             # The backend requires a manifest_id on ingest, so a trace with no
             # tools/models/skills/subagents still needs one — do not early-return
             # here when the accumulators are empty.
-            snapshot = extract_from_config(
-                agent_name=agent_name,
+            snapshot = _config.version_of(
+                agent_name,
                 tools=list(tools_dict.values()) or None,
                 models=agent.models_with(self._seen_models) or None,
                 subagents=self.subagents,

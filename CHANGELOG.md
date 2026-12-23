@@ -41,6 +41,12 @@ and patch releases are fixes.
   for another, or adding one, is a new version. The OpenAI Agents SDK's went by `hosted_mcp`, whichever
   server it was: with `instrument(agent=...)`, the first version after upgrading shows that one tool
   replaced by the server's name.
+- `register_manifest()`: a version you register is a contract, and runs that use a tool or a model it
+  doesn't list are flagged. No run ever was, because an agent's first run replaced the version you
+  registered with one of its own, and the sub-agents and tool fields you had declared went with it. The
+  agent's runs go under your version now. Each kind of part you pass counts as you passed it. What you
+  leave out is filled in from what the runs show, and nothing is held to that. Call it in the program
+  that runs the agent. `flush_manifest_for_ci()` includes what your app declares.
 - `start_trace()` with several agents in one program, such as a parent and its child: from the second
   round on, each agent's runs were filed under another agent's version.
 - If DecimalAI could not take an agent's new version for a moment, waiting runs could be lost, and the

@@ -94,7 +94,7 @@ from uuid import UUID, uuid4
 from . import _claude_skill_render as _render
 from ._native import Load, NativeLoads, record
 from .schema.common import CallRole, FinishReason, SourceType, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config
+from .schema.manifest import ManifestTracker
 from .schema.trace import (
     FINAL_OUTPUT_MAX_CHARS,
     LlmCallRecord,
@@ -1012,13 +1012,14 @@ def _maybe_register_manifest(state: _RunState) -> Optional[str]:
         return _manifest_ids.get(agent)
 
     man = _build_manifest(state)
-    if not (man.get("tools") or man.get("prompts") or man.get("model") or man.get("subagents")):
+    if not (man.get("tools") or man.get("prompts") or man.get("model") or man.get("subagents")
+            or _config.declared(agent)):
         # Nothing structural to declare — point at whatever this agent is
         # already registered under rather than at another agent's manifest.
         return _manifest_ids.get(agent)
 
-    snapshot = extract_from_config(
-        agent_name=agent,
+    snapshot = _config.version_of(
+        agent,
         tools=man.get("tools"),
         prompts=man.get("prompts"),
         models={"default": man["model"]} if man.get("model") else None,

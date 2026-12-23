@@ -80,9 +80,8 @@ class Platform:
                 self.lost.append(exc)
 
 
-@pytest.fixture
-def platform(monkeypatch, tmp_path) -> Platform:
-    here = Platform()
+def connected(here: Any, monkeypatch: Any, tmp_path: Any) -> Any:
+    """The SDK, set up to talk to this stand-in."""
     monkeypatch.chdir(tmp_path)  # no skill folders to discover
     monkeypatch.setattr(decorators, "_registered_tools", {})  # none left over from another test
     monkeypatch.setattr(cfg, "_config", cfg.DecimalConfig(
@@ -92,6 +91,11 @@ def platform(monkeypatch, tmp_path) -> Platform:
     monkeypatch.setattr("time.sleep", here.waited.append)
     monkeypatch.delenv("DECIMAL_AGENT_NAME", raising=False)
     return here
+
+
+@pytest.fixture
+def platform(monkeypatch, tmp_path) -> Platform:
+    return connected(Platform(), monkeypatch, tmp_path)
 
 
 # ── one run of the agent "support" with a given model, in every framework ──────────────────────────

@@ -362,19 +362,19 @@ class TestRealAdkParentLink:
         monkeypatch.setattr(cfg, "_ingest_when_stored", waited)
         if failure == "extraction":
             # A failed CURRENT shape must not inherit or replay an OLD one.
-            old = adk.extract_from_config(agent_name="parent_probe", models={"default": {"name": "an older model"}})
+            old = cfg.version_of("parent_probe", models={"default": {"name": "an older model"}})
             adk._manifest_ids["parent_probe"] = cfg.version_refused(
                 old, ConnectionError("previous refusal"), adk._remember_version)
-            original_extract = adk.extract_from_config
+            original_extract = cfg.version_of
             calls = []
 
-            def extract(**kwargs):
+            def extract(*args, **kwargs):
                 calls.append(None)
                 if len(calls) == 1:
                     raise ValueError("private metadata must not appear in logs")
-                return original_extract(**kwargs)
+                return original_extract(*args, **kwargs)
 
-            monkeypatch.setattr(adk, "extract_from_config", extract)
+            monkeypatch.setattr(cfg, "version_of", extract)
         else:
             cfg._client.register_manifest.side_effect = [
                 ConnectionError("offline refusal"),

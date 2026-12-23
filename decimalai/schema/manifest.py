@@ -80,6 +80,9 @@ class ManifestSnapshot(BaseModel):
     # manifests in descriptive mode (no violations fired). Set by the explicit
     # register_manifest() path (via contract_mode="closed", the default there).
     is_closed_world: bool = False
+    # What register_manifest() was called with. Only the person who wrote a version down
+    # can take back that it is a contract: a run that registers it says nothing here.
+    contract_mode: Optional[str] = None
 
     def to_a2a_card(self, *, url: Optional[str] = None) -> Dict[str, Any]:
         """Export as an A2A (Agent2Agent) Agent Card.

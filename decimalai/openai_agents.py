@@ -87,7 +87,7 @@ def _coerce_span_id(raw: Any) -> Optional[UUID]:
         return uuid5(NAMESPACE_OID, s)
 
 from .schema.common import FinishReason, SourceType, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config, tool_definition
+from .schema.manifest import ManifestTracker, tool_definition
 from .schema.trace import (
     FINAL_OUTPUT_MAX_CHARS,
     LlmCallRecord,
@@ -2126,8 +2126,8 @@ def _register_manifest_from_agent(
             from_agent=True,
         )
 
-        snapshot = extract_from_config(
-            agent_name=resolved_name,
+        snapshot = _config.version_of(
+            resolved_name,
             tools=declared["tools"],
             prompts=declared["prompts"],
             models=declared["models"],
@@ -3245,7 +3245,7 @@ class DecimalTracingProcessor:
 
         # Structural identity is tools + models (MANIFEST_VERSIONING §2.5);
         # a declaration with neither says nothing about the agent's contract.
-        if not declared["tools"] and not declared["models"]:
+        if not declared["tools"] and not declared["models"] and not _config.declared(agent_name):
             existing = _manifest_ids.get(agent_name)
             if existing:
                 return existing
@@ -3269,8 +3269,8 @@ class DecimalTracingProcessor:
                 agent_name,
             )
 
-        snapshot = extract_from_config(
-            agent_name=agent_name,
+        snapshot = _config.version_of(
+            agent_name,
             tools=declared["tools"],
             prompts=declared["prompts"],
             models=declared["models"],

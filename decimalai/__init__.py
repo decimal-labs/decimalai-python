@@ -1395,9 +1395,13 @@ def register_manifest(
 ) -> dict:
     """Register an agent manifest for version tracking.
 
-    Call this once at app startup to declare your agent's contract.
-    DecimalAI will hash the manifest and auto-detect changes across
-    deployments, triggering compatibility reports.
+    Call this once at startup, in the program that runs the agent, to declare
+    your agent's contract. DecimalAI will hash the manifest and auto-detect
+    changes across deployments, triggering compatibility reports.
+
+    The agent's runs then go under this version. Each kind of part you pass
+    (tools, models, prompts, ...) counts as you passed it, also when a run
+    uses another one. What you leave out is filled in from what the runs show.
 
     This is the **explicit** manifest registration method — for full
     control over what gets tracked. For automatic detection, use
@@ -1432,11 +1436,12 @@ def register_manifest(
         version_label: Human-readable version label (e.g., ``"v2.1"``).
         contract_mode: ``"closed"`` (default) or ``"descriptive"``.
 
-            * ``"closed"`` — the registered manifest is treated as a complete
-              contract. The backend flags production traces that exercise
-              components outside the manifest as contract violations
-              (undeclared tools, out-of-scope models, off-schema outputs,
-              undeclared context sources, missing/failed guardrails). This
+            * ``"closed"`` — each kind of part you pass is a complete
+              list, a contract the agent's runs are held to. The backend flags
+              production traces that exercise components outside the manifest
+              as contract violations (undeclared tools, out-of-scope models,
+              off-schema outputs, undeclared context sources, missing/failed
+              guardrails). A kind you leave out isn't checked. This
               is the default because explicit declaration IS the act of
               declaring a contract.
             * ``"descriptive"`` — the manifest records what the agent has,
@@ -1469,11 +1474,10 @@ def register_manifest(
             f"contract_mode must be 'closed' or 'descriptive', got {contract_mode!r}"
         )
 
-    from ._config import _get_client
+    from . import _config
     from .schema.manifest import extract_from_config
 
-    snapshot = extract_from_config(
-        agent_name=agent_name,
+    declared = dict(
         tools=tools,
         prompts=prompts,
         models=models,
@@ -1488,9 +1492,17 @@ def register_manifest(
         version_label=version_label,
         is_closed_world=(contract_mode == "closed"),
     )
+    snapshot = extract_from_config(agent_name=agent_name, **declared)
+    snapshot.contract_mode = contract_mode
 
-    client = _get_client()
-    return client.register_manifest(snapshot)
+    try:
+        response = _config._get_client().register_manifest(snapshot)
+    except Exception as exc:
+        if not _config._is_final(exc):  # else the agent's runs would wait for a version that never comes
+            _config.declare(agent_name, **declared)
+        raise
+    _config.declare(agent_name, **declared)
+    return response
 
 
 def export_manifest(
@@ -1637,7 +1649,11 @@ def flush_manifest_for_ci(
         tools, prompts, models, subagents, output_schema, guardrails,
         context_config, skills, workflow, behavioral_policy, environment,
         version_label: Same as register_manifest(). With ``chain``, each one
-            passed here is used instead of what ``chain`` shows.
+            passed here is used instead of what ``chain`` shows. What your app
+            passed to register_manifest() when it was imported counts too, so
+            CI describes the agent as production does. This call never makes a
+            contract: a pull request doesn't change what production's runs are
+            held to.
         output_path: Optional explicit file path to write the manifest_id.
             If not provided, falls back to $GITHUB_OUTPUT or
             ./decimal_manifest_id.txt.
@@ -1672,30 +1688,10 @@ def flush_manifest_for_ci(
         agent = create_agent("openai:gpt-4o", tools=[...], system_prompt="...")
         decimalai.flush_manifest_for_ci(agent_name="support-agent", chain=agent)
     """
-    from ._config import _get_client
+    from . import _config
     from .schema.manifest import extract_from_config
 
-    unread: list = []
-    if chain is not None:
-        from .integrations.langchain_introspect import read_agent
-
-        read = read_agent(chain, agent_name)
-        passed = {"tools": tools, "model": models, "prompt": prompts}
-        unread = [part for part in read.unread if not passed[part]]
-        tools = tools or read.tools
-        prompts = prompts or read.prompts
-        models = models or read.models
-        output_schema = output_schema or read.output_schema
-    if unread:
-        arguments = {"tools": "tools=", "model": "models=", "prompt": "prompts="}
-        logger.warning(
-            "chain= doesn't show this agent's %s, so the check can't tell when that changes. "
-            "Pass %s to flush_manifest_for_ci() as well to have it compared.",
-            " or ".join(unread), " and ".join(arguments[part] for part in unread),
-        )
-
-    snapshot = extract_from_config(
-        agent_name=agent_name,
+    passed = dict(
         tools=tools,
         prompts=prompts,
         models=models,
@@ -1708,14 +1704,33 @@ def flush_manifest_for_ci(
         behavioral_policy=behavioral_policy,
         environment=environment,
         version_label=version_label,
-        # A version somebody wrote down is a contract its runs are held to. One read from
-        # the agent isn't: it doesn't list what a sub-agent uses, or a model that only sums up.
-        is_closed_world=chain is None,
     )
+    # What this step was told, else what the app declares when it is imported, as in production.
+    parts = {**_config.declared(agent_name), **{name: part for name, part in passed.items() if part}}
+    unread: list = []
+    if chain is not None:
+        from .integrations.langchain_introspect import read_agent
+
+        read = read_agent(chain, agent_name)
+        told = {"tools": "tools", "model": "models", "prompt": "prompts"}
+        unread = [part for part in read.unread if told[part] not in parts]
+        parts = {"tools": read.tools, "prompts": read.prompts, "models": read.models,
+                 "output_schema": read.output_schema, **parts}
+    if unread:
+        arguments = {"tools": "tools=", "model": "models=", "prompt": "prompts="}
+        logger.warning(
+            "chain= doesn't show this agent's %s, so the check can't tell when that changes. "
+            "Pass %s to flush_manifest_for_ci() as well to have it compared.",
+            " or ".join(unread), " and ".join(arguments[part] for part in unread),
+        )
+
+    # Never a contract, whatever it was made of: a version is one and the same wherever it is
+    # registered, and a check on a pull request must not change what production's runs are held to.
+    snapshot = extract_from_config(agent_name=agent_name, **{**parts, "is_closed_world": False})
     if unread:
         # What isn't in this version hasn't gone from the agent.
         snapshot.component_summary_json = {**(snapshot.component_summary_json or {}), "not_recorded": unread}
-    response = _get_client().register_manifest(snapshot)
+    response = _config._get_client().register_manifest(snapshot)
 
     manifest_id = response.get("manifest_id")
     if not manifest_id:

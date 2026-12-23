@@ -54,7 +54,6 @@ from .schema.manifest import (
     OWN_TOOLS,
     ManifestTracker,
     add_tools,
-    extract_from_config,
     tools_offered,
 )
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
@@ -1020,6 +1019,7 @@ class _ManifestRegistry:
             declared_prompts = self._explicit_prompts or (state.prompts or None)
             undeclared = not (
                 declared_tools or declared_models or declared_prompts or self._skills
+                or _config.declared(agent_name)
             )
 
             if undeclared:
@@ -1040,8 +1040,8 @@ class _ManifestRegistry:
                         )
                         return adopted
 
-            snapshot = extract_from_config(
-                agent_name=agent_name,
+            snapshot = _config.version_of(
+                agent_name,
                 tools=declared_tools,
                 models=declared_models,
                 prompts=declared_prompts,
@@ -1055,12 +1055,16 @@ class _ManifestRegistry:
             )
 
             if not state.tracker.check_and_update(snapshot):
-                return state.manifest_id  # Same hash — already registered
+                # Already registered. Not always the latest one: what a person declared
+                # (`register_manifest()`) can go back to what it was.
+                state.manifest_id = state.tracker.id_of(snapshot) or state.manifest_id
+                return state.manifest_id
 
             try:
                 client = _config._get_client()
                 result = client.register_manifest(snapshot)
                 state.manifest_id = result.get("manifest_id", snapshot.id)
+                state.tracker.registered_as(snapshot, state.manifest_id)
                 state.refused = None
                 logger.info(
                     "Registered manifest %s from OTel spans (agent=%s, hash=%s, "
@@ -1124,7 +1128,7 @@ class _ManifestRegistry:
             if state.refused and state.refused.snapshot.manifest_hash == snapshot.manifest_hash:
                 state.refused = None
                 state.manifest_id = manifest_id
-                state.tracker.check_and_update(snapshot)
+                state.tracker.registered_as(snapshot, manifest_id)
         logger.info(
             "Registered manifest %s from OTel spans on retry (agent=%s, hash=%s)",
             manifest_id, snapshot.agent_name, snapshot.manifest_hash[:12],

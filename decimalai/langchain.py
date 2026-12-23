@@ -3166,12 +3166,12 @@ class CallbackHandler(_CallbackBase):
         # The forward transition (placeholder → first real declaration) is
         # left as a real version bump: it says a model was declared where
         # none had been, which is true, and it deletes nothing.
-        if not tools and not prompts and not models and not skills and not subagents:
+        if not (tools or prompts or models or skills or subagents or _config.declared(agent_name)):
             self._resolve_manifest_for_empty_run(agent_name)
             return
 
-        snapshot = extract_from_config(
-            agent_name=agent_name,
+        snapshot = _config.version_of(
+            agent_name,
             tools=tools,
             prompts=prompts,
             models=models,

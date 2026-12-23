@@ -969,14 +969,14 @@ class DecimalSpanHandler:
         if not _config._is_enabled():
             return None
 
-        from .schema.manifest import ManifestTracker, extract_from_config
+        from .schema.manifest import ManifestTracker
 
         with self._manifest_lock:
             if seen_model and seen_model.get("model"):
                 self._seen_models[agent_name] = seen_model
 
             known_model = self._seen_models.get(agent_name)
-            if known_model is None:
+            if known_model is None and not _config.declared(agent_name):
                 # Nothing to declare — reuse, never re-declare.
                 if agent_name in self._manifest_confirmed:
                     return self._manifest_ids.get(agent_name)
@@ -985,7 +985,7 @@ class DecimalSpanHandler:
                     return adopted
 
             models = {"default": known_model} if known_model else None
-            snapshot = extract_from_config(agent_name=agent_name, models=models)
+            snapshot = _config.version_of(agent_name, models=models)
             tracker = self._manifest_trackers.get(agent_name)
             if tracker is None:
                 tracker = self._manifest_trackers[agent_name] = ManifestTracker()

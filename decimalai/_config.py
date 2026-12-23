@@ -997,6 +997,42 @@ def _ingest_when_manifest_lands(
     )
 
 
+# ---- versions registered by hand ----------------------------------------
+
+#: What ``register_manifest()`` was told of each agent in this process.
+_declared: Dict[str, Dict[str, Any]] = {}
+
+
+def declare(agent_name: str, **parts: Any) -> None:
+    """From now on the agent's runs go under what a person wrote down of it, see :func:`version_of`."""
+    _declared[agent_name] = {name: part for name, part in parts.items() if part}
+
+
+def declared(agent_name: str) -> Dict[str, Any]:
+    """What a person wrote down of this agent, by the names of ``register_manifest()``'s arguments."""
+    return _declared.get(agent_name, {})
+
+
+def version_of(agent_name: str, **shown: Any) -> Any:
+    """The version of the agent that a run belongs to: what its runs show of it, unless somebody declared it.
+
+    A kind of part that ``register_manifest()`` was given counts as given, also when a run uses
+    another tool or model. That run breaks the contract; the agent is the same. The version used
+    to be what the run showed, so the first run replaced the contract and nothing was ever held
+    to it.
+    """
+    from .schema.manifest import extract_from_config
+
+    said = declared(agent_name)
+    version = extract_from_config(agent_name=agent_name, **{**shown, **said})
+    if version.is_closed_world:
+        by_hand = {part.component_type for part in extract_from_config(agent_name=agent_name, **said).components}
+        observed = {part.component_type for part in version.components} - by_hand
+        if observed:  # nobody promised these, so no run is held to them
+            version.component_summary_json = {**(version.component_summary_json or {}), "observed": sorted(observed)}
+    return version
+
+
 # ---- versions the platform refused to store ------------------------------
 #
 # What waits is a run for ITS version. Until 2026-12-24 most adapters kept one

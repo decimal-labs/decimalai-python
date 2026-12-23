@@ -983,11 +983,22 @@ def test_a_tool_whose_inputs_cannot_be_described_does_not_stop_the_check(platfor
     assert tools["look_up_order"]["parameters"]["required"] == ["order_id"]
 
 
-def test_only_a_version_written_down_by_hand_is_a_contract(platform):
-    """What an agent's object shows isn't all its runs may use: a sub-agent has tools of its own."""
+def test_what_the_app_declares_is_the_same_in_ci_and_in_production(platform):
+    """The app names its sub-agents when it is imported. LangChain shows the rest, on both sides."""
+    decimalai.register_manifest("support-agent", subagents=[{"name": "flights"}])
+    agent = create_agent(gpt(), tools=TOOLS, system_prompt=SYSTEM)
+    in_ci, (in_production,) = platform.ci(agent), platform.production(agent)
+    assert recorded(in_ci) == recorded(in_production) and in_ci.manifest_hash == in_production.manifest_hash
+    assert set(recorded(in_ci)) == {"subagent", "tool", "model", "prompt"}
+    assert in_production.is_closed_world and not in_ci.is_closed_world
+
+
+def test_a_pull_request_makes_no_contract(platform):
+    """It says what the agent is made of. What its runs are held to is said where the agent runs, with
+    register_manifest()."""
     assert platform.ci(AGENTS["OpenAI"]()).is_closed_world is False
     assert platform.ci(AGENTS["OpenAI"](), prompts={"system": SYSTEM}).is_closed_world is False
-    assert platform.ci(None, tools=[{"name": "look_up_order"}]).is_closed_world is True
+    assert platform.ci(None, tools=[{"name": "look_up_order"}]).is_closed_world is False
 
 
 def test_a_template_reads_as_the_model_sees_it(platform):

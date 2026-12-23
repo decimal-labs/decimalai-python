@@ -107,7 +107,7 @@ from ._native import Load, NativeLoads, record
 from ._skill_witness import copy_delivered_versions
 from ._usage import anthropic_cache_split
 from .schema.common import CallRole, FinishReason, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config
+from .schema.manifest import ManifestTracker
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
 
 logger = logging.getLogger("decimalai.adk")
@@ -1533,13 +1533,13 @@ def _plugin_class() -> Any:
             prompts = man.get("prompts")
             model = man.get("model")
             subagents = man.get("subagents")
-            if not (tools or prompts or model or subagents):
+            if not (tools or prompts or model or subagents or _config.declared(agent)):
                 # Nothing to declare — ride whatever THIS agent already has
                 # rather than re-declaring a shape we did not observe.
                 return _manifest_ids.get(agent)
 
-            snapshot = extract_from_config(
-                agent_name=agent,
+            snapshot = _config.version_of(
+                agent,
                 tools=tools,
                 prompts=prompts,
                 models={"default": model} if model else None,

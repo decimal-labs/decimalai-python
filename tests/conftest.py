@@ -329,6 +329,7 @@ def _restore_sdk_config():
         cfg = sys.modules.get("decimalai._config") if cfg is None else cfg
         if cfg is not None:
             cfg._config, cfg._client = saved[0], saved[1]
+            cfg._declared.clear()  # what register_manifest() was told of an agent holds for its runs
         if pkg is not None:
             pkg._global_client = saved[2]
 
