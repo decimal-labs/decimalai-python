@@ -22,6 +22,10 @@ and patch releases are fixes.
   prompt, and its runs recorded something else again. Both sides now describe the agent the same way.
   What can't be read from the agent, such as a prompt written while it runs, is left out, and the step
   says which argument to pass for it.
+- The pull-request check said "skill removed" about every pull request of an agent traced with
+  `start_trace()` or `decimalai.otel.instrument()` in a project that holds skill files. The step in CI
+  now says which kinds of parts it wasn't given, and the check calls none of those removed. Pass
+  `skills=decimalai.skills.discover_skills()` to have the skills compared too.
 - An unchanged agent got a new version each time a run called other tools (LangChain, OpenAI, Pydantic
   AI, and `start_trace()`), so its history was full of changes nobody made. A version now holds the
   tools the model is offered. `start_trace()` only sees the tools a run calls: it adds them up, and

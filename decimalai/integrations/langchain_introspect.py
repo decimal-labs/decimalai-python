@@ -44,7 +44,7 @@ class AgentOnPaper(NamedTuple):
     prompts: Dict[str, str]
     models: Dict[str, Dict[str, Any]]
     output_schema: Optional[Dict[str, Any]]
-    #: Which of "tools", "model" and "prompt" the above may not say, or not in full.
+    #: Which of "tools", "model", "prompt" and "output_schema" the above may not say, or not in full.
     unread: List[str]
 
 
@@ -89,11 +89,13 @@ def read_agent(chain: Any, agent_name: Optional[str] = None) -> AgentOnPaper:
         unread.append("model")
     if not prompts or not prompts[0] or set(prompts) != {prompts[0]}:
         unread.append("prompt")
+    if not formats or formats != formats[:1] * len(formats) or "output_schema" in decided_later:
+        unread.append("output_schema")
     return AgentOnPaper(
         tools=list(tools.values()),
         prompts={} if "prompt" in unread else {"system": prompts[0] or ""},
         models={} if "model" in unread else {"default": models[0] or {}},
-        output_schema=formats[0] if formats and formats == formats[:1] * len(formats) else None,
+        output_schema=None if "output_schema" in unread else formats[0],
         unread=unread,
     )
 
@@ -112,7 +114,7 @@ class _Ask(NamedTuple):
     #: The system prompt, when it is the same on every call. None also when there seems to
     #: be none: the question may bring one along.
     prompt: Optional[str] = None
-    #: What a middleware may set anew on each call: "tools", "model".
+    #: What a middleware may set anew on each call: "tools", "model", "output_schema".
     decided_later: Set[str] = set()
     #: The ``agent_config()`` agent whose call it is.
     agent: Optional[str] = None
@@ -273,11 +275,11 @@ def _middleware_in(handler: Any) -> List[Any]:
 
 #: What a middleware can set on a model call, and the part of a version it changes.
 _SETTINGS = {"system_message": "prompt", "system_prompt": "prompt", "tools": "tools", "model": "model",
-             "model_settings": "model", "messages": "", "tool_choice": "", "response_format": "", "state": ""}
+             "model_settings": "model", "response_format": "output_schema", "messages": "", "tool_choice": "", "state": ""}
 
 
 def _set_by(middleware: Any) -> Set[str]:
-    """What a middleware's code sets on a model call, of "prompt", "tools" and "model"."""
+    """What a middleware's code sets on a model call, of "prompt", "tools", "model" and "output_schema"."""
     sets: Set[str] = set()
     queue: List[Any] = [middleware.wrap_model_call, middleware.awrap_model_call]
     seen: Set[int] = set()
@@ -436,7 +438,7 @@ def _convert(tool: Any) -> Dict[str, Any]:
 
 def _read_attributes(chain: Any) -> AgentOnPaper:
     tools, prompts, models = _extract_tools(chain), _extract_prompts(chain), _extract_models(chain)
-    found = {"tools": tools, "model": models, "prompt": prompts}
+    found = {"tools": tools, "model": models, "prompt": prompts, "output_schema": None}
     return AgentOnPaper(tools, prompts, models, None, [part for part, value in found.items() if not value])
 
 

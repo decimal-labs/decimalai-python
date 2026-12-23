@@ -418,7 +418,7 @@ from langchain.agents.middleware import (  # noqa: E402
     AgentMiddleware, ContextEditingMiddleware, LLMToolSelectorMiddleware, ModelFallbackMiddleware, PIIMiddleware,
     SummarizationMiddleware, TodoListMiddleware, ToolRetryMiddleware, dynamic_prompt, wrap_model_call,
 )
-from langchain.agents.structured_output import ToolStrategy  # noqa: E402
+from langchain.agents.structured_output import ProviderStrategy, ToolStrategy  # noqa: E402
 from langchain.chat_models import init_chat_model  # noqa: E402
 from langchain_core.messages import SystemMessage  # noqa: E402
 from langchain_core.prompts import ChatPromptTemplate  # noqa: E402
@@ -649,6 +649,17 @@ def platform(monkeypatch, tmp_path):
     new_process()
 
 
+#: What CI can be told of an agent, and nothing in the agent itself shows: an argument of flush_manifest_for_ci().
+ONLY_TOLD = ["subagents", "guardrails", "context_config", "skills", "workflow", "behavioral_policy", "environment"]
+
+
+def unread(version: Any) -> List[str]:
+    """What CI says it couldn't read of a built agent, beside the kinds of parts that no agent shows."""
+    said = version.component_summary_json["not_recorded"]
+    assert [part for part in said if part in ONLY_TOLD] == ONLY_TOLD
+    return [part for part in said if part not in ONLY_TOLD]
+
+
 def recorded(version: Any) -> Dict[str, Any]:
     """{kind: {name: what the version keeps of it}}, without the prompt's preview."""
     kinds: Dict[str, Any] = {}
@@ -670,7 +681,7 @@ def test_ci_and_a_run_describe_the_same_agent(platform, kind):
     assert recorded(in_ci)["model"]["default"]["model"] in ("gpt-4o-mini", "claude-haiku-5-5")
     # An agent without a prompt may be given one with each question, so CI doesn't say it has none.
     assert ("prompt" in recorded(in_ci)) is ("no prompt" not in kind)
-    assert in_ci.component_summary_json.get("not_recorded") == (["prompt"] if "no prompt" in kind else None)
+    assert unread(in_ci) == (["prompt"] if "no prompt" in kind else [])
 
 
 @pytest.mark.parametrize("kind", ["OpenAI", "Claude", "agent_config", "create_react_agent", "a chain"])
@@ -812,6 +823,11 @@ def _changes_by_name(request, handler):
 
 
 @wrap_model_call
+def _in_a_shape(request, handler):
+    return handler(request.override(response_format=ProviderStrategy(Answer)))
+
+
+@wrap_model_call
 def _another_setting(request, handler):
     return handler(request.override(model_settings={"temperature": 0.9}))
 
@@ -875,7 +891,7 @@ BUILT = {
     "create_react_agent, a template": (lambda: create_react_agent(gpt(), TOOLS, prompt=CHAT), None),
     "create_react_agent, a shape": (lambda: create_react_agent(gpt(), TOOLS, prompt=SYSTEM, response_format=Answer), None),
     "create_react_agent, a model per question": (
-        lambda: create_react_agent(lambda state, runtime: gpt().bind_tools(TOOLS), TOOLS, prompt=SYSTEM), ["model", "prompt"]),
+        lambda: create_react_agent(lambda state, runtime: gpt().bind_tools(TOOLS), TOOLS, prompt=SYSTEM), ["model", "prompt", "output_schema"]),
     "two agents in a row": (_two_agents, None),
     "a step that is a method": (lambda: _graph(Desk().answer), ["prompt"]),
     "a step that is an object": (lambda: _graph(Assistant(CHAT | gpt().bind_tools([*TOOLS, Answer]))), None),
@@ -883,7 +899,7 @@ BUILT = {
     "a step with a shared model": (lambda: _graph(_asks_the_shops), ["prompt"]),
     "a step that binds the tools": (lambda: _graph(_binds_the_tools_itself), ["prompt"]),
     "a step that binds them, no tool step": (lambda: _graph(_binds_the_tools_itself, tools=False), ["tools", "prompt"]),
-    "a step that makes the model": (lambda: _graph(_makes_the_model_itself), ["model", "prompt"]),
+    "a step that makes the model": (lambda: _graph(_makes_the_model_itself), ["model", "prompt", "output_schema"]),
     "a step that picks a model": (lambda: _graph(_picks_a_model), ["model", "prompt"]),
     "a pipeline that calls its tool": (
         lambda: RunnableLambda(lambda x: {"messages": [("user", look_up_order.invoke({"order_id": "4312"}))]}) | CHAT | gpt(),
@@ -897,7 +913,7 @@ def test_what_ci_says_of_an_agent_is_what_its_runs_show(platform, kind):
     agent = build()
     version = platform.ci(agent)
     in_ci = recorded(version)
-    assert version.component_summary_json.get("not_recorded") == unknown
+    assert sorted(unread(version)) == sorted(unknown or [])
     question = agent.invoke if kind != "a model alone" else lambda x, **more: agent.invoke(x["messages"], **more)
     for said in platform.production(SimpleNamespace(invoke=question), "Hello", "CALL look_up_order"):
         shown = recorded(said)
@@ -905,9 +921,15 @@ def test_what_ci_says_of_an_agent_is_what_its_runs_show(platform, kind):
             assert in_ci.get(part) == shown.get(part), part
 
 
+def test_an_answer_format_set_by_a_middleware_is_said_to_be_unknown(platform):
+    agent = _an_agent_with(_in_a_shape)
+    assert unread(platform.ci(agent)) == ["output_schema"]
+    assert "output_schema" in recorded(platform.production(agent)[0])
+
+
 def test_a_prompt_that_comes_with_the_question_is_not_said_to_be_missing(platform):
     agent = AGENTS["no prompt"]()
-    assert platform.ci(agent).component_summary_json["not_recorded"] == ["prompt"]
+    assert unread(platform.ci(agent)) == ["prompt"]
     new_process()
     platform.versions.clear()
     agent.invoke({"messages": [("system", SYSTEM), ("user", "Hello")]}, config={"callbacks": [lc.CallbackHandler(agent_name="support-agent")]})
@@ -934,7 +956,7 @@ def test_a_prompt_written_while_the_agent_runs_is_said_to_be_unknown(platform, c
     with caplog.at_level(logging.WARNING):
         version = platform.ci(UNREADABLE_PROMPTS[kind]())
     assert "prompt" not in recorded(version)
-    assert version.component_summary_json["not_recorded"] == ["prompt"]
+    assert unread(version) == ["prompt"]
     assert recorded(version)["model"]["default"]["model"] == "gpt-4o-mini"
     (said,) = [r.getMessage() for r in caplog.records if "chain=" in r.getMessage()]
     assert "prompts=" in said and "models=" not in said and "tools=" not in said
@@ -954,7 +976,7 @@ def test_what_the_caller_passes_fills_the_gap(platform, caplog):
     with caplog.at_level(logging.WARNING):
         version = platform.ci(UNREADABLE_PROMPTS["a function writes it"](), prompts={"system": SYSTEM})
     assert recorded(version)["prompt"]["system"]["content"] == SYSTEM
-    assert "not_recorded" not in version.component_summary_json
+    assert unread(version) == []
     assert [r for r in caplog.records if "chain=" in r.getMessage()] == []
 
 
@@ -963,7 +985,7 @@ def test_an_agent_nobody_can_read_is_said_to_be_unknown(platform, caplog, nothin
     with caplog.at_level(logging.WARNING):
         version = platform.ci(nothing)
     assert version.components == []
-    assert version.component_summary_json["not_recorded"] == ["tools", "model", "prompt"]
+    assert sorted(unread(version)) == ["model", "output_schema", "prompt", "tools"]
     (said,) = [r.getMessage() for r in caplog.records if "chain=" in r.getMessage()]
     assert all(word in said for word in ("tools=", "models=", "prompts="))
 
@@ -991,6 +1013,46 @@ def test_what_the_app_declares_is_the_same_in_ci_and_in_production(platform):
     assert recorded(in_ci) == recorded(in_production) and in_ci.manifest_hash == in_production.manifest_hash
     assert set(recorded(in_ci)) == {"subagent", "tool", "model", "prompt"}
     assert in_production.is_closed_world and not in_ci.is_closed_world
+
+
+SHOWN = {"tools": [{"name": "look_up_order"}], "prompts": {"system": SYSTEM}, "models": {"default": {"provider": "openai", "model": "gpt-4o-mini"}}}
+TOLD = {
+    "subagents": [{"name": "flights"}],
+    "guardrails": [{"name": "no_pii", "kind": "pii"}],
+    "context_config": {"retrieval": {"source": "handbook"}},
+    "skills": [{"name": "refunds", "hash": "h1"}],
+    "workflow": {"graph_hash": "one"},
+    "behavioral_policy": {"policy_id": "refund-rules"},
+    "environment": {"region": "eu"},
+    "output_schema": {"type": "object", "properties": {"text": {"type": "string"}}},
+}
+
+
+def test_ci_names_what_it_was_not_told_of(platform, caplog):
+    """An agent traced with start_trace() lists the skills in the project's folders in every version its runs
+    register. Nothing CI is given shows them: left out in silence, they read as removed in every pull request."""
+    with caplog.at_level(logging.WARNING):
+        version = platform.ci(None, **SHOWN)
+    assert sorted(version.component_summary_json["not_recorded"]) == sorted(TOLD)
+    assert sorted(platform.ci(None).component_summary_json["not_recorded"]) == sorted(["tools", "model", "prompt", *TOLD])
+    assert caplog.records == [], "most agents have none of these: the check says so when one is missing"
+
+
+@pytest.mark.parametrize("how", ["passed", "there is none", "declared by the app"])
+@pytest.mark.parametrize("part", TOLD)
+def test_what_ci_was_told_of_is_known(platform, part, how):
+    if how == "declared by the app":
+        decimalai.register_manifest("support-agent", **{part: TOLD[part]})
+    told = {"passed": {part: TOLD[part]}, "there is none": {part: type(TOLD[part])()}}.get(how, {})
+    version = platform.ci(None, **SHOWN, **told)
+    assert sorted(version.component_summary_json["not_recorded"]) == sorted(set(TOLD) - {part})
+    kind = part.removesuffix("s") if part in ("subagents", "guardrails", "skills") else part
+    assert (kind in recorded(version)) is (how != "there is none")
+
+
+def test_ci_told_of_everything_leaves_nothing_open(platform):
+    assert "not_recorded" not in platform.ci(None, **SHOWN, **TOLD).component_summary_json
+    assert "not_recorded" not in platform.ci(AGENTS["OpenAI"](), **TOLD).component_summary_json
 
 
 def test_a_pull_request_makes_no_contract(platform):
@@ -1029,7 +1091,7 @@ def test_a_graph_built_by_hand_records_its_tools_and_model(platform):
     agent = _by_hand()
     in_ci, (in_production,) = recorded(platform.ci(agent)), platform.production(agent)
     assert in_ci["tool"] == recorded(in_production)["tool"] and in_ci["model"] == recorded(in_production)["model"]
-    assert platform.ci(agent).component_summary_json["not_recorded"] == ["prompt"]
+    assert unread(platform.ci(agent)) == ["prompt"]
 
 
 def test_a_sub_agent_asked_through_a_tool_is_not_the_agent(platform):

@@ -1651,9 +1651,13 @@ def flush_manifest_for_ci(
         version_label: Same as register_manifest(). With ``chain``, each one
             passed here is used instead of what ``chain`` shows. What your app
             passed to register_manifest() when it was imported counts too, so
-            CI describes the agent as production does. This call never makes a
-            contract: a pull request doesn't change what production's runs are
-            held to.
+            CI describes the agent as production does. A kind of part you leave
+            out is recorded as unknown, and an empty list says there are none.
+            Agents traced with start_trace() or decimalai.otel.instrument() list
+            the skills in the project's folders: pass
+            ``skills=decimalai.skills.discover_skills()`` to have those compared.
+            This call never makes a contract: a pull request doesn't change what
+            production's runs are held to.
         output_path: Optional explicit file path to write the manifest_id.
             If not provided, falls back to $GITHUB_OUTPUT or
             ./decimal_manifest_id.txt.
@@ -1707,28 +1711,31 @@ def flush_manifest_for_ci(
     )
     # What this step was told, else what the app declares when it is imported, as in production.
     parts = {**_config.declared(agent_name), **{name: part for name, part in passed.items() if part}}
-    unread: list = []
+    # A kind of part nobody told it of may well be there, such as the skills in the project's folders. It
+    # says which kinds, so that the check doesn't call them removed. An empty list says there are none.
+    unread = [{"prompts": "prompt", "models": "model"}.get(name, name) for name, part in passed.items()
+              if part is None and name not in parts and name != "version_label"]
     if chain is not None:
         from .integrations.langchain_introspect import read_agent
 
         read = read_agent(chain, agent_name)
-        told = {"tools": "tools", "model": "models", "prompt": "prompts"}
-        unread = [part for part in read.unread if told[part] not in parts]
         parts = {"tools": read.tools, "prompts": read.prompts, "models": read.models,
                  "output_schema": read.output_schema, **parts}
-    if unread:
+        shown = {"tools", "model", "prompt", "output_schema"}.difference(read.unread)
+        unread = [part for part in unread if part not in shown]
         arguments = {"tools": "tools=", "model": "models=", "prompt": "prompts="}
-        logger.warning(
-            "chain= doesn't show this agent's %s, so the check can't tell when that changes. "
-            "Pass %s to flush_manifest_for_ci() as well to have it compared.",
-            " or ".join(unread), " and ".join(arguments[part] for part in unread),
-        )
+        missing = [part for part in arguments if part in unread]
+        if missing:
+            logger.warning(
+                "chain= doesn't show this agent's %s, so the check can't tell when that changes. "
+                "Pass %s to flush_manifest_for_ci() as well to have it compared.",
+                " or ".join(missing), " and ".join(arguments[part] for part in missing),
+            )
 
     # Never a contract, whatever it was made of: a version is one and the same wherever it is
     # registered, and a check on a pull request must not change what production's runs are held to.
     snapshot = extract_from_config(agent_name=agent_name, **{**parts, "is_closed_world": False})
     if unread:
-        # What isn't in this version hasn't gone from the agent.
         snapshot.component_summary_json = {**(snapshot.component_summary_json or {}), "not_recorded": unread}
     response = _config._get_client().register_manifest(snapshot)
 
