@@ -357,7 +357,7 @@ run* — and is what C18 and C19 join traces against.
 | C2 `ingest_valid` | every trace passes the backend's own validation |
 | C3 `llm_calls` | model name present; token fields present and plausible |
 | C4 `content` | previews and `rendered_input` carry the real prompt/completion text, and every model call of a run (`main`, `nested`) is recorded with the question it was given, not only the first |
-| C5 `structure` | >1 span, ≥1 parent link, distinguishable names |
+| C5 `structure` | >1 span, ≥1 parent link, distinguishable names; a tool's step goes by the name the agent's version lists the tool under |
 | C6 `identity` | the trace names the agent asked for, carrying *that* agent's manifest |
 | C7 `manifest_stable` | the same agent run twice mints one manifest version |
 | C7b `manifest_no_fabrication` | a degenerate run fabricates no manifest change |

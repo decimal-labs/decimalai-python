@@ -334,6 +334,21 @@ def test_the_tools_of_a_version_are_the_agents_own(versions, export, spans, tool
     assert sorted(_tools(version)) == tools
 
 
+@pytest.mark.parametrize("ran", [
+    _tool_run(3, 1, "refund"),
+    _Span("refund.run", 3, 1, openinference__span__kind="TOOL", tool__name="refund"),
+    _Span("refund", 3, 1, openinference__span__kind="TOOL"),
+], ids=["OpenTelemetry", "CrewAI", "no other name"])
+def test_a_tools_step_goes_by_the_name_the_version_has(versions, monkeypatch, ran):
+    """The platform finds the runs that used a tool by it. A pull request that removed "refund" was told that no
+    run had used it, because the steps were called "execute_tool refund"."""
+    runs: List[Any] = []
+    monkeypatch.setattr(otel.DecimalSpanExporter, "_send", lambda self, trace, **more: runs.append(trace))
+    _process([ROOT, _call(2, 1), ran])
+    (version,), (run,) = versions, runs
+    assert [step.name for step in run.spans if step.span_type == "tool"] == ["refund"] == list(_tools(version))
+
+
 def test_a_definition_seen_once_stays(versions):
     """A tool described anew for each request would otherwise give a version per request."""
     def described(as_: str) -> List[_Span]:

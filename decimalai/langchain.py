@@ -1962,12 +1962,10 @@ class CallbackHandler(_CallbackBase):
 
         parent_id = parent_run_id if parent_run_id in state.spans else None
 
-        # Auto-detect span type
+        # Auto-detect span type. The step of a graph that runs the tools ("tools") isn't one
+        # itself: each call gets a step of its own from `on_tool_start`.
         span_type = SpanType.AGENT
-        name_lower = name.lower()
-        if "tool" in name_lower:
-            span_type = SpanType.TOOL
-        elif "prompt" in name_lower or "template" in name_lower:
+        if any(word in name.lower() for word in ("tool", "prompt", "template")):
             span_type = SpanType.OTHER
 
         span = TraceSpan(

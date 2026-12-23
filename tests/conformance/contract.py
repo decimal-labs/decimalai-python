@@ -20,7 +20,8 @@ C2          every trace passes the backend's own required-field validation
 C3          llm_calls carry a model name and plausible token counts
 C4          previews and rendered_input carry the real prompt/completion text,
             and every call of a run is recorded with the question it was given
-C5          a multi-step run has >1 span, a parent link, and distinct names
+C5          a multi-step run has >1 span, a parent link, and distinct names, and
+            a tool's step goes by the name the agent's version lists it under
 C6          agent_name is the one asked for, and the manifest belongs to it
 C7          the same agent run twice does not mint a second manifest version
 C7b         a degenerate run does not fabricate a manifest change
@@ -65,6 +66,8 @@ import hashlib
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from decimalai.schema.manifest import OWN_TOOLS
 
 from .delivery import (
     DEFAULT as DELIVERY_DEFAULT,
@@ -457,7 +460,9 @@ def c4_content(obs: Observation) -> Result:
 
 
 def c5_structure(obs: Observation) -> Result:
-    """A multi-step run produces >1 span, a parent link, and distinguishable names."""
+    """A multi-step run produces >1 span, a parent link, and distinguishable names. A tool's step is called what
+    the tool is: the platform finds the runs that used a tool by that name (a pull request that removed "refund"
+    was told that no run had used it, because the steps were called "execute_tool refund")."""
     item, title = "C5", "structure"
     traces = obs.phase("main").attempted
     if not traces:
@@ -480,6 +485,15 @@ def c5_structure(obs: Observation) -> Result:
     names = [s.get("name") for s in spans]
     if len({n for n in names if n}) < 2:
         return _fail(item, title, f"span names are indistinguishable: {names}")
+    listed = {part.get("component_name") for phase in _ran_phases(obs) for post in phase.manifest_posts
+              for part in (post.body or {}).get("components") or [] if part.get("component_type") == "tool"} | OWN_TOOLS
+    odd = sorted({s["name"] for t in obs.all_attempted for s in t.get("spans") or [] if s.get("span_type") == "tool"} - listed)
+    if odd:
+        return _fail(
+            item, title,
+            f"tool steps called {odd}, and the agent's versions list {sorted(listed)} — "
+            f"nobody can tell which runs used which tool",
+        )
     return _pass(
         item, title,
         f"{len(spans)} spans, {len(linked)} parent link(s), {len(set(names))} distinct names",

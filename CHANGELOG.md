@@ -30,6 +30,10 @@ and patch releases are fixes.
   AI, and `start_trace()`), so its history was full of changes nobody made. A version now holds the
   tools the model is offered. `start_trace()` only sees the tools a run calls: it adds them up, and
   `@decimalai.tool` declares them from the start.
+- OpenTelemetry, Pydantic AI, the Anthropic client's tool runner and CrewAI: a tool's step in a run goes by
+  the tool's own name (`refund`). It was called `execute_tool refund` or `refund.run`, so a pull request
+  that removed the tool could be told that no run had used it. LangGraph's own `tools` steps are no longer
+  listed as tools.
 - OpenAI, Anthropic and Gemini clients, and CrewAI: a version names the model your code asks for
   (`gpt-4o-mini`). It named the dated build the provider answered with (`gpt-4o-mini-2024-07-18`), so an
   unchanged pull request read "model version bump", and a build the provider swapped looked like a change

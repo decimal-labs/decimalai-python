@@ -350,7 +350,7 @@ def test_ag2_tool_span_carries_arguments_and_result():
         _MockSpan("execute_tool population_lookup", 0xC9, 0x02,
                   parent_span_id=0x01, attributes=_AG2_TOOL_ATTRS),
     ])
-    span = _span_named(rt, "execute_tool population_lookup")
+    span = _span_named(rt, "population_lookup")
     assert span.span_type.value == "tool"
     assert span.input_preview == '{"city":"Paris"}'
     assert span.output_preview == "Paris has a population of 2,148,000."

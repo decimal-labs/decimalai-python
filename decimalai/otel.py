@@ -1858,17 +1858,13 @@ class DecimalSpanExporter:
                     if "ERROR" in str(otel_status.status_code):
                         span_status = Status.ERROR
 
-                # Accumulate tools for manifest auto-detection. Prefer the
-                # declared tool name over the span name: AG2 names its tool
-                # spans "execute_tool <fn>", which would put the operation
-                # prefix into the manifest's tool registry and re-key every
-                # tool if the framework ever renames its spans.
+                # A tool's step goes by the tool's own name, and so does the tool in the
+                # version: that is how anybody can tell which runs used it. Spans are named
+                # after the operation: "execute_tool refund", "refund.run".
                 if span_type == SpanType.TOOL:
-                    tool_name = str(
-                        attrs.get("gen_ai.tool.name") or attrs.get("tool.name") or name
-                    )
+                    name = str(attrs.get("gen_ai.tool.name") or attrs.get("tool.name") or name)
                     if not inside_a_tool:
-                        seen_tools["called"].setdefault(tool_name, {"name": tool_name})
+                        seen_tools["called"].setdefault(name, {"name": name})
                     call_id = attrs.get("gen_ai.tool.call.id")
                     if call_id and "gen_ai.tool.call.result" in attrs:
                         tool_outcomes.append(

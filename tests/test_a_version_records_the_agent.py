@@ -558,7 +558,7 @@ def _with_agent_config(name="support-agent", prompt=SAVED, tools=TOOLS, model=No
     return create_agent(model or gpt(), tools=tools, middleware=[support.middleware])
 
 
-def _by_hand():
+def _by_hand(asks="chatbot"):
     """The graph LangGraph's own tutorials build."""
     model = gpt().bind_tools(TOOLS)
 
@@ -566,11 +566,11 @@ def _by_hand():
         return {"messages": [model.invoke([("system", SYSTEM), *state["messages"]])]}
 
     graph = StateGraph(MessagesState)
-    graph.add_node("chatbot", chatbot)
+    graph.add_node(asks, chatbot)
     graph.add_node("tools", ToolNode(TOOLS))
-    graph.add_edge(START, "chatbot")
-    graph.add_conditional_edges("chatbot", tools_condition)
-    graph.add_edge("tools", "chatbot")
+    graph.add_edge(START, asks)
+    graph.add_conditional_edges(asks, tools_condition)
+    graph.add_edge("tools", asks)
     return graph.compile()
 
 
@@ -693,6 +693,20 @@ def test_an_agent_keeps_one_version_whatever_its_runs_call(platform, kind):
     assert tools["look_up_order"]["description"] == "Look up an order by its number."
     assert tools["look_up_order"]["parameters"]["required"] == ["order_id"]
     assert sorted(tools["look_up_order"]["parameters"]["properties"]) == ["detailed", "order_id"]
+
+
+@pytest.mark.parametrize("kind", ["OpenAI", "create_react_agent", "a graph"])
+def test_only_a_call_of_a_tool_is_a_tools_step(platform, monkeypatch, kind):
+    """LangGraph's own steps around it ("tools", "tools_condition") and a model step that LangChain Academy calls
+    "tool_calling_llm" were listed as tools the run used."""
+    agent = AGENTS[kind]() if kind in AGENTS else _by_hand("tool_calling_llm")
+    runs: List[Any] = []
+    monkeypatch.setattr(cfg, "submit_trace", lambda client, trace: runs.append(trace))
+    platform.production(agent, "CALL look_up_order", "Hello")
+    used = [[step.name for step in run.spans if step.span_type == "tool"] for run in runs]
+    assert used == [["look_up_order"], []]
+    assert {"tools", "model" if kind == "OpenAI" else "agent" if kind in AGENTS else "tool_calling_llm"} <= {
+        step.name for step in runs[0].spans}
 
 
 def test_the_prompt_of_an_agent_config_is_the_saved_one(platform):

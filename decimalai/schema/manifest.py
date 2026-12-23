@@ -428,7 +428,7 @@ def _hash_content(content: Any) -> str:
 
 #: DecimalAI's own tool. An agent has it or not with the skills it is offered, and skills have versions of
 #: their own, so it is never part of the agent's version.
-OWN_TOOLS = frozenset({"load_skill"})
+OWN_TOOLS = frozenset({"load_skill", "mcp__decimalai__load_skill"})
 
 #: How many tools a version put together from several runs grows to.
 MOST_TOOLS = 256
