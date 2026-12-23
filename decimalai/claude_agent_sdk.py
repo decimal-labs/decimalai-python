@@ -957,8 +957,11 @@ def _ingest_result(state: _RunState, message: Any) -> None:
 # ── Manifest + finalize ─────────────────────────────────────────────
 
 def _build_manifest(state: _RunState) -> Dict[str, Any]:
-    """Manifest-relevant config from options (preferred) + the init message."""
-    info: Dict[str, Any] = {}
+    """Manifest-relevant config from options (preferred) + the init message.
+
+    ``shows`` names the kinds of parts this is all of, see ``_config.version_of``.
+    """
+    info: Dict[str, Any] = {"shows": []}
     opts = state.options
     init = state.init_data or {}
 
@@ -971,6 +974,8 @@ def _build_manifest(state: _RunState) -> Dict[str, Any]:
         system_prompt = state.config_run._manifest_prompt
     if isinstance(system_prompt, str) and system_prompt.strip():
         info["prompts"] = {"system": system_prompt.strip()}
+    elif not system_prompt and opts is not None:  # else it is Claude Code's own, with or without an addition
+        info["shows"].append("prompt")
 
     tools = _opt(opts, "allowed_tools") or init.get("tools")
     if isinstance(tools, (list, tuple)):
@@ -978,6 +983,7 @@ def _build_manifest(state: _RunState) -> Dict[str, Any]:
             state.config_run is not None and str(t) == "mcp__decimalai__load_skill")]
         if entries:
             info["tools"] = entries
+        info["shows"].append("tools")
 
     agents = _opt(opts, "agents")
     if isinstance(agents, dict) and agents:
@@ -1020,6 +1026,7 @@ def _maybe_register_manifest(state: _RunState) -> Optional[str]:
 
     snapshot = _config.version_of(
         agent,
+        shows=man["shows"],
         tools=man.get("tools"),
         prompts=man.get("prompts"),
         models={"default": man["model"]} if man.get("model") else None,

@@ -57,7 +57,7 @@ import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, NoReturn, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, NoReturn, Optional, Set, Tuple
 from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 
 from ._agent_binding import AgentBinding, attach_prompt_records, is_claude
@@ -266,7 +266,8 @@ def _rails_for(run_key: str) -> Dict[str, Any]:
                 "delivered": [],
                 "loaded": [],
                 "delivered_versions": [],
-                "agent": None,
+                # Agent `name=` -> the `agents.Agent` an agent config served on this run.
+                "agents": {},
                 "user_input": None,
                 # Every distinct string `Agent.get_system_prompt` resolved on
                 # this run, in turn order. The FALLBACK evidence for what the
@@ -324,7 +325,7 @@ def _record_run_rail(
             copy_delivered_versions(delivered_versions, names=_clean_names(delivered) + _clean_names(loaded)),
         )
         if agent is not None:
-            rail["agent"] = agent
+            rail["agents"][getattr(agent, "name", None)] = agent
         # First turn wins: it carries the run's original ask.
         if user_input and not rail.get("user_input"):
             rail["user_input"] = user_input
@@ -614,6 +615,18 @@ def _note_user_input(acc: Any, raw: Any) -> None:
         return
     if text:
         acc.user_input_preview = _preview(text)
+
+
+def _note_final_output(acc: Any, text: Optional[str]) -> None:
+    """Record what the agent's model said last as the run's answer.
+
+    Its text, not the repr of the message. A turn without any (one that only calls
+    tools) doesn't replace that of an earlier turn. The whole answer goes with the
+    200-character preview, which is all evals and the platform's judges used to see.
+    """
+    if text:
+        acc.final_output_preview = _preview(text)
+        acc.final_output = _preview(text, FINAL_OUTPUT_MAX_CHARS)
 
 
 def _handle_load_skill(name: str, *, agent_name: Optional[str] = None) -> str:
@@ -993,55 +1006,72 @@ def _agent_model_name(agent: Any) -> Optional[str]:
 _ANY_HOSTED_SERVER = "hosted_mcp"
 
 
+def _team(agent: Any) -> List[Any]:
+    """The agent, and every other one its conversation can be handed to, as far as they can be reached."""
+    team = [agent]
+    for member in team:  # grows on the way
+        for other in getattr(member, "handoffs", None) or []:
+            reference = getattr(other, "_agent_ref", None)  # what `handoff(agent)` made of the agent
+            other = reference() if callable(reference) else other
+            if hasattr(other, "handoffs") and not any(other is known for known in team):
+                team.append(other)
+    return team
+
+
 def _introspect_agent(agent: Any) -> Dict[str, Any]:
     """Introspect an OpenAI Agents SDK Agent object for manifest data.
 
-    Extracts tools (with full JSON schemas if available), model,
-    instructions, and handoffs from the Agent object.
+    A run can hand its conversation over to another agent, whose tools it then uses. So the tools
+    and hand-overs of all of them count, from the start: read off the runs alone, an unchanged
+    agent got another version each time one was handed over. The model and the instructions are
+    those of the agent a run starts with.
 
     Args:
         agent: An ``agents.Agent`` instance.
 
     Returns:
-        Dict with keys: tools, prompts, models, subagents.
+        Dict with keys: tools, prompts (empty when it has none, left out when that can't be read),
+        models, subagents, and ``whole``: the names of the agents whose tools and hand-overs
+        these are all of.
     """
     result: Dict[str, Any] = {}
+    team = _team(agent)
 
     # Extract tools with full schemas. load_skill is excluded: it is an SDK
     # affordance this adapter attaches, not part of the agent's declared
     # contract — including it would make the manifest (and therefore the
     # version history) differ purely on whether the skill loader was on.
-    agent_tools = getattr(agent, "tools", None) or []
-    if agent_tools:
-        tools_list = []
-        for t in agent_tools:
-            name = getattr(t, "name", None) or str(t)
-            if name in _SKILL_TOOL_NAMES:
-                continue
-            if name == _ANY_HOSTED_SERVER:
-                name = tool_definition(getattr(t, "tool_config", None)).get("name") or name
-            tool_entry: Dict[str, Any] = {"name": name}
-            # FunctionTool carries a description and params_json_schema; hosted tools
-            # carry neither.
-            description = getattr(t, "description", None)
-            if isinstance(description, str) and description:
-                tool_entry["description"] = description
-            schema = getattr(t, "params_json_schema", None)
-            if schema:
-                tool_entry["schema"] = schema
-            tools_list.append(tool_entry)
-        if tools_list:
-            result["tools"] = tools_list
+    tools: Dict[str, Dict[str, Any]] = {}
+    for t in (tool for member in team for tool in getattr(member, "tools", None) or []):
+        name = getattr(t, "name", None) or str(t)
+        if name in _SKILL_TOOL_NAMES:
+            continue
+        if name == _ANY_HOSTED_SERVER:
+            name = tool_definition(getattr(t, "tool_config", None)).get("name") or name
+        tool_entry: Dict[str, Any] = {"name": name}
+        # FunctionTool carries a description and params_json_schema; hosted tools
+        # carry neither.
+        description = getattr(t, "description", None)
+        if isinstance(description, str) and description:
+            tool_entry["description"] = description
+        schema = getattr(t, "params_json_schema", None)
+        if schema:
+            tool_entry["schema"] = schema
+        tools.setdefault(name, tool_entry)
+    if tools:
+        result["tools"] = list(tools.values())
+    # An MCP server's tools aren't on the agent. A run's spans name them.
+    result["whole"] = [member.name for member in team if hasattr(member, "name") and not getattr(member, "mcp_servers", None)]
 
     # Extract instructions as prompt. An agent config's instructions is
     # its bound method; declare the saved prompt TEMPLATE (variables unfilled),
     # which is what the dashboard versions.
     instructions = getattr(agent, "instructions", None)
-    if callable(instructions):
-        owner = getattr(instructions, "__self__", None)
-        instructions = owner._template() if isinstance(owner, OpenAIAgentConfig) else None
-    if instructions and isinstance(instructions, str):
-        result["prompts"] = {"system": instructions}
+    owner = getattr(instructions, "__self__", None)
+    if isinstance(owner, OpenAIAgentConfig):
+        instructions = owner._template()
+    if isinstance(instructions, str) or (instructions is None and getattr(agent, "prompt", None) is None):
+        result["prompts"] = {"system": instructions} if instructions else {}
 
     model_name = _agent_model_name(agent)
     if model_name:
@@ -1051,13 +1081,10 @@ def _introspect_agent(agent: Any) -> Dict[str, Any]:
         }}
 
     # Extract handoffs as subagents
-    handoffs = getattr(agent, "handoffs", None) or []
-    if handoffs:
-        subagents = []
-        for h in handoffs:
-            h_name = getattr(h, "name", None) or getattr(h, "agent_name", str(h))
-            subagents.append({"name": h_name})
-        result["subagents"] = subagents
+    names = [getattr(h, "name", None) or getattr(h, "agent_name", str(h))
+             for member in team for h in getattr(member, "handoffs", None) or []]
+    if names:
+        result["subagents"] = [{"name": name} for name in dict.fromkeys(names)]
 
     return result
 
@@ -1955,6 +1982,7 @@ def _declare(
     models: Optional[Dict[str, Dict[str, Any]]] = None,
     subagents: Optional[List[Dict[str, Any]]] = None,
     prompts: Optional[Dict[str, str]] = None,
+    whole: Iterable[str] = (),
     from_agent: bool = False,
 ) -> Dict[str, Any]:
     """Merge what one observation saw into the agent's running declaration.
@@ -1970,13 +1998,21 @@ def _declare(
     ``from_agent`` marks an observation taken off the ``Agent`` object
     itself — the author's declaration, as opposed to what a response
     happened to report.
+
+    ``whole`` names the agents whose tools and hand-overs this observation
+    has all of, and ``prompts`` is empty when there are none, None when it
+    can't say. The answer's ``shows`` is what that makes of the union, for
+    ``version_of()``: once everyone the conversation can go to has been
+    seen, a tool that isn't there doesn't exist.
     """
     with _manifest_lock:
         state = _declared.setdefault(
             agent_name,
             {"tools": {}, "models": {}, "subagents": {}, "prompts": {},
-             "models_declared": set()},
+             "models_declared": set(), "whole": set(), "shows_prompt": False},
         )
+        state["whole"].update(whole)
+        state["shows_prompt"] = state["shows_prompt"] or prompts is not None
         for tool in tools or ():
             name = tool.get("name")
             if not name:
@@ -2011,7 +2047,9 @@ def _declare(
         for key, text in (prompts or {}).items():
             if text:
                 state["prompts"][key] = text
+        seen_all = bool(state["whole"]) and state["whole"].issuperset(state["subagents"])
         return {
+            "shows": (("tools", "subagents") if seen_all else ()) + (("prompt",) if state["shows_prompt"] else ()),
             "tools": list(state["tools"].values()) or None,
             "models": dict(state["models"]) or None,
             "subagents": list(state["subagents"].values()) or None,
@@ -2126,17 +2164,11 @@ def _register_manifest_from_agent(
             models=data.get("models"),
             subagents=data.get("subagents"),
             prompts=data.get("prompts"),
+            whole=data["whole"],
             from_agent=True,
         )
 
-        snapshot = _config.version_of(
-            resolved_name,
-            tools=declared["tools"],
-            prompts=declared["prompts"],
-            models=declared["models"],
-            subagents=declared["subagents"],
-            skills=skills,
-        )
+        snapshot = _config.version_of(resolved_name, **declared, skills=skills)
         _register_snapshot(resolved_name, snapshot)
     except Exception:
         logger.warning("Failed to register manifest from Agent introspection", exc_info=True)
@@ -2164,6 +2196,8 @@ class _TraceAccumulator:
         self.spans: List[TraceSpan] = []
         self.llm_calls: List[LlmCallRecord] = []
         self.agent_name: Optional[str] = None
+        # Span id -> (its parent's id, its type), noted as each one starts.
+        self.within: Dict[Any, Tuple[Any, Optional[str]]] = {}
         self.user_input_preview: Optional[str] = None
         self.final_output_preview: Optional[str] = None
         self.final_output: Optional[str] = None
@@ -2173,6 +2207,7 @@ class _TraceAccumulator:
         self.seen_tools: Dict[str, Dict[str, Any]] = {}  # name -> {name, ...}
         self.seen_model: Optional[Dict[str, Any]] = None
         self.seen_handoffs: List[str] = []
+        self.seen_agents: List[str] = []  # those the conversation went to
         self.seen_guardrails: List[str] = []
         self.active_skills: Dict[str, Optional[str]] = {}
         # SkillRouter: routing decision that surfaced the skills for this
@@ -2210,9 +2245,25 @@ class _TraceAccumulator:
         # `running`: requested, outcome unseen.
         self.open_tool_calls: List[Tuple[ToolCallRecord, Set[str], str]] = []
 
+    def is_a_helpers(self, span: Any) -> bool:
+        """Whether this step is another agent's, one that the run's own agent asks on the way: an agent
+        behind a guardrail, or offered as a tool. Its name, model, tools, answer and failures aren't the run's.
+
+        An agent the conversation is handed over to is no such case: it goes on in the first one's place.
+        """
+        step, in_a_tool = getattr(span, "parent_id", None), False
+        for _ in range(1000):
+            step, kind = self.within.get(step, (None, None))
+            if kind == "guardrail" or (kind == "agent" and in_a_tool):
+                return True
+            in_a_tool = in_a_tool or kind == "function"
+            if step is None:
+                return False
+        return False
+
     @property
     def live_agent(self) -> Any:
-        """The `agents.Agent` object this run is executing, if we saw it.
+        """The `agents.Agent` object this run was given to, if we saw it.
 
         Recorded by an agent config's instructions, which the runner
         calls on every turn — including turns that go on to fail. It is the
@@ -2220,8 +2271,8 @@ class _TraceAccumulator:
         whose spans carry neither.
         """
         with _run_rails_lock:
-            rail = _run_rails.get(self.trace_id)
-            return rail.get("agent") if rail else None
+            seen = (_run_rails.get(self.trace_id) or {}).get("agents") or {}
+            return seen.get(self.agent_name) if self.agent_name else next(iter(seen.values()), None)
 
     @property
     def declared_model_name(self) -> Optional[str]:
@@ -2312,9 +2363,20 @@ class DecimalTracingProcessor:
         self._send_trace(acc)
 
     def on_span_start(self, span: Any) -> None:
-        """Called when a new span begins — we just note the start time."""
-        # Most data is available at span end, so this is a lightweight hook.
-        pass
+        """Called when a new span begins. Notes what is part of what, and which agent the run was given to.
+
+        The rest is read as each span ends. By then it is too late for these two: what a run asks on
+        the way ends before the run does.
+        """
+        with self._lock:
+            acc = self._traces.get(getattr(span, "trace_id", None))
+        if acc is None:
+            return
+        span_data = getattr(span, "span_data", None)
+        kind = getattr(span_data, "type", None)
+        acc.within[getattr(span, "span_id", None)] = (getattr(span, "parent_id", None), kind)
+        if kind == "agent" and acc.agent_name is None:
+            acc.agent_name = getattr(span_data, "name", None)
 
     def on_span_end(self, span: Any) -> None:
         """Called when a span completes — extract data based on span type."""
@@ -2331,7 +2393,8 @@ class DecimalTracingProcessor:
         span_data = getattr(span, "span_data", None)
         span_type = getattr(span_data, "type", None) if span_data else None
 
-        self._note_span_error(span, span_type, acc)
+        if not acc.is_a_helpers(span):
+            self._note_span_error(span, span_type, acc)
 
         if span_type == "generation":
             self._handle_generation(span, span_data, acc)
@@ -2368,7 +2431,8 @@ class DecimalTracingProcessor:
           error string by the SDK's default tool-error handler, and the agent
           routinely recovers and answers. The tool's own span and
           ``ToolCallRecord`` still carry ERROR (``_handle_function``); the run
-          does not.
+          does not. Nor for the steps of an agent offered as a tool. When the
+          failure does end the run, the agent's own span says so.
         * ``custom`` — ``custom_span(...).set_error()`` is the caller's own
           annotation, with the caller's own meaning. Reading it as "the run
           failed" would put this adapter's interpretation on their span.
@@ -2423,8 +2487,9 @@ class DecimalTracingProcessor:
         model_config = getattr(span_data, "model_config", None) or {}
         usage = getattr(span_data, "usage", None) or {}
 
+        own = not acc.is_a_helpers(span)
         # Accumulate model info for manifest auto-detection
-        if model and acc.seen_model is None:
+        if own and model and acc.seen_model is None:
             acc.seen_model = {
                 "provider": _infer_provider(model),
                 "model": model,
@@ -2436,7 +2501,9 @@ class DecimalTracingProcessor:
         raw_input = getattr(span_data, "input", None)
         raw_output = getattr(span_data, "output", None)
 
-        _note_user_input(acc, raw_input)
+        if own:
+            _note_user_input(acc, raw_input)
+            _note_final_output(acc, "".join(map(_item_text, raw_output)) if isinstance(raw_output, (list, tuple)) else None)
 
         # Convert input to rendered_input format
         rendered_input = None
@@ -2617,8 +2684,9 @@ class DecimalTracingProcessor:
 
         agent_span_name = getattr(span_data, "name", "agent")
 
-        # Auto-detect agent name from the first (root-ish) agent span
-        if acc.agent_name is None and agent_span_name:
+        own = not acc.is_a_helpers(span)
+        # The agent the run was given to, when no span told as it started
+        if own and acc.agent_name is None and agent_span_name:
             acc.agent_name = agent_span_name
 
         span_error = getattr(span, "error", None)
@@ -2631,7 +2699,9 @@ class DecimalTracingProcessor:
         # tool set — and therefore the manifest version — depend on whether
         # the skill loader happened to be on.
         span_tools = getattr(span_data, "tools", None) or []
-        for tool_name in span_tools:
+        if own and getattr(span_data, "tools", None) is not None:  # set once the runner has listed them
+            acc.seen_agents.append(agent_span_name)
+        for tool_name in span_tools if own else ():
             name_str = str(tool_name)
             if name_str in _SKILL_TOOL_NAMES:
                 continue
@@ -2640,7 +2710,7 @@ class DecimalTracingProcessor:
 
         # Accumulate handoffs as subagent references
         span_handoffs = getattr(span_data, "handoffs", None) or []
-        for h in span_handoffs:
+        for h in span_handoffs if own else ():
             h_name = str(h)
             if h_name not in acc.seen_handoffs:
                 acc.seen_handoffs.append(h_name)
@@ -2709,8 +2779,9 @@ class DecimalTracingProcessor:
                 output_tokens = _out if isinstance(_out, int) else None
                 cache_read_tokens = _span_usage_cached_tokens(usage_dict)
 
+        own = not acc.is_a_helpers(span)
         # Accumulate model info for manifest auto-detection
-        if model and acc.seen_model is None:
+        if own and model and acc.seen_model is None:
             acc.seen_model = {
                 "provider": _infer_provider(model),
                 "model": model,
@@ -2719,8 +2790,10 @@ class DecimalTracingProcessor:
             }
 
         raw_input = getattr(span_data, "input", None)
-        _note_user_input(acc, raw_input)
         output_text = _response_output_text(response_obj) if response_obj else None
+        if own:
+            _note_user_input(acc, raw_input)
+            _note_final_output(acc, output_text)
         # The tool calls the model asked for. A turn that calls a tool usually
         # has no text at all, so keeping only text recorded the turn that
         # decided to call `load_skill` as one that said nothing and stopped.
@@ -2821,15 +2894,6 @@ class DecimalTracingProcessor:
             attributes={"response_id": response_id} if response_id else {},
         )
         acc.spans.append(trace_span)
-
-        # Capture final output from the response — the extracted text, not the
-        # ResponseOutputMessage repr. Text-less turns (pure tool calls) don't
-        # overwrite a preview captured from an earlier turn. The whole answer
-        # goes with it: the 200-character preview is all evals and the
-        # platform's judges used to see.
-        if output_text:
-            acc.final_output_preview = _preview(output_text)
-            acc.final_output = _preview(output_text, FINAL_OUTPUT_MAX_CHARS)
 
     def _handle_handoff(
         self, span: Any, span_data: Any, acc: _TraceAccumulator
@@ -3234,6 +3298,7 @@ class DecimalTracingProcessor:
                     models=data.get("models"),
                     subagents=data.get("subagents"),
                     prompts=data.get("prompts"),
+                    whole=data["whole"],
                     from_agent=True,
                 )
             except Exception:
@@ -3244,6 +3309,7 @@ class DecimalTracingProcessor:
             tools=list(acc.seen_tools.values()) or None,
             models={"default": acc.seen_model} if acc.seen_model else None,
             subagents=[{"name": h} for h in acc.seen_handoffs] or None,
+            whole=acc.seen_agents,
         )
 
         # Structural identity is tools + models (MANIFEST_VERSIONING §2.5);
@@ -3272,14 +3338,7 @@ class DecimalTracingProcessor:
                 agent_name,
             )
 
-        snapshot = _config.version_of(
-            agent_name,
-            tools=declared["tools"],
-            prompts=declared["prompts"],
-            models=declared["models"],
-            subagents=declared["subagents"],
-            skills=self._skills_registry or None,
-        )
+        snapshot = _config.version_of(agent_name, **declared, skills=self._skills_registry or None)
         return _register_snapshot(agent_name, snapshot)
 
 

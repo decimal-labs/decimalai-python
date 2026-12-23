@@ -597,8 +597,12 @@ class _ModelToolCall:
 
 
 def _introspect_agent(agent: Any) -> Dict[str, Any]:
-    """Pull manifest-relevant config off an ADK agent (best-effort, never raises)."""
-    info: Dict[str, Any] = {}
+    """Pull manifest-relevant config off an ADK agent (best-effort, never raises).
+
+    ``shows`` names the kinds of parts this is all of, see ``_config.version_of``. The tools of
+    sub-agents, and those behind a toolset, are not on the agent.
+    """
+    info: Dict[str, Any] = {"shows": []}
     try:
         model = getattr(agent, "model", None)
         # ADK models can be a string id or a model object with a `.model` attr.
@@ -615,6 +619,8 @@ def _introspect_agent(agent: Any) -> Dict[str, Any]:
             instruction = owner._template() if isinstance(owner, ADKAgentConfig) else None
         if isinstance(instruction, str) and instruction.strip():
             info["prompts"] = {"system": instruction.strip()}
+        elif instruction == "" and not getattr(agent, "static_instruction", None):
+            info["shows"].append("prompt")
 
         tools = []
         for t in getattr(agent, "tools", None) or []:
@@ -636,6 +642,9 @@ def _introspect_agent(agent: Any) -> Dict[str, Any]:
                 subagents.append({"name": str(sub_name)})
         if subagents:
             info["subagents"] = subagents
+        elif len(tools) == len(getattr(agent, "tools", None) or ()) and hasattr(agent, "tools"):
+            info["shows"].append("tools")
+        info["shows"].append("subagents")
     except Exception:
         logger.debug("ADK agent introspection failed (non-fatal)", exc_info=True)
     return info
@@ -1540,6 +1549,7 @@ def _plugin_class() -> Any:
 
             snapshot = _config.version_of(
                 agent,
+                shows=man.get("shows", ()),
                 tools=tools,
                 prompts=prompts,
                 models={"default": model} if model else None,

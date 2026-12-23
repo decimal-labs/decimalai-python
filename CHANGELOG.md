@@ -56,6 +56,20 @@ and patch releases are fixes.
   in place of its own model and prompt.
 - LangChain and LangGraph: a run whose agent asks an `agent_config()` agent through a tool was filed
   under the agent it asked. It is filed under the agent that started it.
+- OpenAI Agents SDK: a run whose agent asks another one (`agent.as_tool()`, or a guardrail that is an
+  agent) was mixed up with it. Unless you had named the agent, the run was filed under the helper. A
+  guardrail's verdict could be stored as the answer your customer got, a helper's failure the agent got
+  over marked the run as failed, and the helper's tools were listed as the agent's own. A run now belongs
+  to the agent that started it, with that agent's question, answer, model and tools. An agent it hands
+  the conversation to still gives the answer. Runs stored before stay as they are.
+- OpenAI Agents SDK: an agent that can hand over to others lists their tools from its first run on. It got
+  a new version whenever a conversation was handed to another one of them.
+- An agent whose framework doesn't show everything was told that parts of it had been removed or added
+  though nobody had touched it. An agent traced by hand read "tool removed, traces will break" when it was
+  started again and called another tool first, and Pydantic AI's read "prompt added" on every pull
+  request. A version now says which kinds of parts its runs can't show in full, and DecimalAI compares
+  only what both versions would have shown. To have the rest compared, pass it to `register_manifest()`
+  where your agent starts.
 - LangChain and LangGraph: changing the answer's format (`response_format=`, `with_structured_output()`)
   makes a new version whichever way the model is asked for it. OpenAI's default way and Claude's went
   unnoticed.

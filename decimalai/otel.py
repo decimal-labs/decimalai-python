@@ -882,7 +882,7 @@ def instrument(
     if not resolved_skills:
         try:
             from .skills import discover_skills
-            resolved_skills = discover_skills(skill_dirs) or None
+            resolved_skills = discover_skills(skill_dirs)  # an empty list: there are none
         except Exception:
             logger.debug("Skill auto-discovery failed", exc_info=True)
 
@@ -1046,6 +1046,7 @@ class _ManifestRegistry:
 
             snapshot = _config.version_of(
                 agent_name,
+                shows=[*(["tools"] if state.tools["offered"] else []), *(["skills"] if self._skills is not None else [])],
                 tools=declared_tools,
                 models=declared_models,
                 prompts=declared_prompts,

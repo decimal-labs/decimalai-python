@@ -630,7 +630,11 @@ class TraceContext:
             add_tools(agent.tools, self._seen_tools)
             # Merge auto-detected tools with @decimalai.tool registry, whose
             # entries have the richer schema.
-            tools_dict = {**agent.tools, **{tool["name"]: tool for tool in get_registered_tools()}}
+            decorated = {tool["name"]: tool for tool in get_registered_tools()}
+            tools_dict = {**agent.tools, **decorated}
+            # Runs show the tools they call. An agent whose tools are all decorated has no others.
+            shows = {"tools": bool(decorated) and agent.tools.keys() <= decorated.keys(),
+                     "skills": self._skills_registry is not None}
 
             # Always register a manifest, even a minimal one (agent name only).
             # The backend requires a manifest_id on ingest, so a trace with no
@@ -638,6 +642,7 @@ class TraceContext:
             # here when the accumulators are empty.
             snapshot = _config.version_of(
                 agent_name,
+                shows=[kind for kind, shown in shows.items() if shown],
                 tools=list(tools_dict.values()) or None,
                 models=agent.models_with(self._seen_models) or None,
                 subagents=self.subagents,
@@ -771,7 +776,7 @@ def start_trace(
     if not resolved_skills:
         try:
             from .skills import discover_skills
-            resolved_skills = discover_skills(skill_dirs) or None
+            resolved_skills = discover_skills(skill_dirs)  # an empty list: there are none
         except Exception:
             logger.debug("Skill auto-discovery failed", exc_info=True)
     ctx._skills_registry = resolved_skills

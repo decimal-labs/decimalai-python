@@ -17,7 +17,7 @@ from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 logger = logging.getLogger("decimalai")
 
@@ -1013,23 +1013,41 @@ def declared(agent_name: str) -> Dict[str, Any]:
     return _declared.get(agent_name, {})
 
 
-def version_of(agent_name: str, **shown: Any) -> Any:
+#: The kinds of parts an agent can have, as a version names those it may not hold all of, and the type
+#: of such a part. ``flush_manifest_for_ci()`` names what it couldn't read by the same words.
+_KINDS = {
+    "tools": "tool", "model": "model", "prompt": "prompt", "subagents": "subagent", "skills": "skill", "guardrails": "guardrail",
+    **{kind: kind for kind in ("output_schema", "context_config", "workflow", "behavioral_policy", "environment")},
+}
+
+
+def version_of(agent_name: str, *, shows: Iterable[str] = (), **shown: Any) -> Any:
     """The version of the agent that a run belongs to: what its runs show of it, unless somebody declared it.
 
     A kind of part that ``register_manifest()`` was given counts as given, also when a run uses
     another tool or model. That run breaks the contract; the agent is the same. The version used
     to be what the run showed, so the first run replaced the contract and nothing was ever held
     to it.
+
+    Runs don't show everything. Traced by hand, they show the tools they called and never the prompt.
+    So the version says under ``not_shown`` which kinds it may not hold all of. Without that, an agent
+    nobody had touched was told that a tool was gone, each time it was started again and asked
+    something else first. ``shows`` names the kinds that these runs show whenever there are any: one
+    that isn't there doesn't exist. Any other kind counts as shown once there is one, except the
+    tools, which may be only those that were called.
     """
     from .schema.manifest import extract_from_config
 
     said = declared(agent_name)
     version = extract_from_config(agent_name=agent_name, **{**shown, **said})
-    if version.is_closed_world:
-        by_hand = {part.component_type for part in extract_from_config(agent_name=agent_name, **said).components}
-        observed = {part.component_type for part in version.components} - by_hand
-        if observed:  # nobody promised these, so no run is held to them
-            version.component_summary_json = {**(version.component_summary_json or {}), "observed": sorted(observed)}
+    by_hand = {part.component_type for part in extract_from_config(agent_name=agent_name, **said).components}
+    held = {part.component_type for part in version.components}
+    summary = {**(version.component_summary_json or {}), "not_shown": [
+        word for word, kind in _KINDS.items()
+        if word not in shows and kind not in by_hand and (kind == "tool" or kind not in held)]}
+    if version.is_closed_world and held - by_hand:  # nobody promised these, so no run is held to them
+        summary["observed"] = sorted(held - by_hand)
+    version.component_summary_json = summary
     return version
 
 

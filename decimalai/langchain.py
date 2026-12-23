@@ -66,7 +66,6 @@ from .schema.manifest import (
     OWN_TOOLS,
     ManifestTracker,
     add_tools,
-    extract_from_config,
     known_agent,
 )
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
@@ -285,8 +284,14 @@ class _SeenAgent:
         self.output_contract: Optional[Dict[str, Any]] = None
 
 
+#: Where an agent asks its model when it is all there is: outside of a graph, in the step that ``create_agent``
+#: makes, and in that of ``create_react_agent``. Any other graph may have more steps that ask one.
+_ONLY_STEP = ("", "model", "agent")
+
+
 def _made_of(agent_name: str, state: "_RunState") -> tuple:
-    """This agent's (tools, prompts, model, answer format), as far as its runs in this process have shown them.
+    """This agent's (tools, prompts, model, answer format), as far as its runs in this process have shown them,
+    and which of those they have shown for good: one of these kinds that isn't there doesn't exist.
 
     An agent has the tools its model is OFFERED. The ones a run happens to CALL are a
     slice of them: recorded from those, an unchanged agent got another version, "tool
@@ -316,7 +321,9 @@ def _made_of(agent_name: str, state: "_RunState") -> tuple:
             if step == seen.own_step:
                 seen.model, seen.prompts = state.seen_model, dict(state.seen_prompts)
                 seen.output_contract = state.seen_output_contract or seen.output_contract
-        return list((seen.offered or seen.called).values()), dict(seen.prompts), seen.model, seen.output_contract
+        known = seen.own_call >= 4 or (seen.own_call >= 2 and seen.own_step[1] in _ONLY_STEP)  # see `_note_call`
+        shows = ("prompt", "output_schema", *(("tools",) if seen.offered else ())) if known else ()
+        return list((seen.offered or seen.called).values()), dict(seen.prompts), seen.model, seen.output_contract, shows
 
 
 def _is_inside_a_tool(state: "_RunState", run_id: Optional[UUID]) -> bool:
@@ -3102,7 +3109,9 @@ class CallbackHandler(_CallbackBase):
         # components hash to a per-agent constant, so repeat
         # registrations dedup onto the same v1 instead of minting
         # versions.
-        _register_snapshot(agent_name, extract_from_config(agent_name=agent_name))
+        from . import _config
+
+        _register_snapshot(agent_name, _config.version_of(agent_name))
 
     def _maybe_register_manifest(self, state: Optional[_RunState] = None) -> None:
         """Extract and register this RUN's manifest if not already done.
@@ -3130,7 +3139,9 @@ class CallbackHandler(_CallbackBase):
         agent_name = self._agent_name_or_default(state)
 
         # Fall back to auto-detected values
-        seen_tools, seen_prompts, seen_model, output_contract = _made_of(agent_name, state)
+        seen_tools, seen_prompts, seen_model, output_contract, shows = _made_of(agent_name, state)
+        if tools:
+            shows += ("tools",)
         tools = tools or seen_tools
         prompts = prompts or seen_prompts
         if not models and seen_model:
@@ -3174,6 +3185,7 @@ class CallbackHandler(_CallbackBase):
 
         snapshot = _config.version_of(
             agent_name,
+            shows=shows,
             tools=tools,
             prompts=prompts,
             models=models,
