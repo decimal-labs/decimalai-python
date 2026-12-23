@@ -59,6 +59,20 @@ TRACE_SOURCE_TYPE_ALLOWED = frozenset({
 TRACE_TIMESTAMP_MAX_PAST_DAYS = 365 * 5
 TRACE_TIMESTAMP_MAX_FUTURE_DAYS = 1
 
+#: What a field of a run can't be (backend: ``_CANT_BE``). Anything else is taken, a number where text belongs too.
+_OBJECT, _LIST_OR_OBJECT, _NOT_TEXT = (dict,), (list, dict), (bool, int, float, list, dict)
+_NOT_A_LIST_OR_TEXT, _NOT_A_NUMBER = (bool, int, float, dict), (bool, list, dict)
+_CANT_BE: Dict[str, Dict[str, tuple]] = {
+    "": {**dict.fromkeys(("session_id", "routing_id", "error_code", "error_message"), _OBJECT),
+         "parent_trace_id": _NOT_TEXT, "user_input": _NOT_A_LIST_OR_TEXT, "user_input_preview": _NOT_A_LIST_OR_TEXT},
+    "spans": {**dict.fromkeys(("parent_span_id", "span_type", "name", "status"), _OBJECT),
+              **dict.fromkeys(("input_preview", "output_preview"), _NOT_A_LIST_OR_TEXT), "id": _NOT_TEXT},
+    "llm_calls": {**dict.fromkeys(("span_id", "call_role", "provider", "model_name", "status", "finish_reason"), _OBJECT),
+                  **dict.fromkeys(("input_tokens", "output_tokens", "latency_ms", "temperature"), _NOT_A_NUMBER),
+                  "agent_name": _LIST_OR_OBJECT, "id": _NOT_TEXT},
+    "eval_scores": {"name": _LIST_OR_OBJECT},
+}
+
 # ── Ported router vocabulary (the platform's skill service) ──────────────────
 
 #: The activation instruction the platform appends to every menu, verbatim.
@@ -87,19 +101,19 @@ ROUTER_RESPONSE_KEYS = {
     }),
 }
 
-# sha256 over the backend source of `validate_element_shapes` + `_validate_payload`
-# + the four allowlist/bound constants they read (see
+# sha256 over the backend source of `validate_element_shapes`, `_wrong_kinds` and
+# `_validate_payload` + the constants they read (see
 # test_conformance.py::test_backend_validator_has_not_drifted for the exact
 # recipe). Recorded 2026-08-15 against the platform's trace-ingest validator;
-# re-recorded 2026-10-06 after platform 61a203be added `hosted_trial` to
-# _TRACE_SOURCE_TYPE_ALLOWED (the only change inside the fingerprinted scope).
+# re-recorded 2026-12-24 after platform 34e6c781 refuses, in words, the fields
+# that can't be stored, where the run used to be lost to a 500.
 #
 # Scope caveat, stated plainly: the manifest-exists / trace-id-shape /
 # duplicate-id rules ported at the bottom of validate_trace_payload live inside
 # the 200-line `ingest_trace`, so they are NOT covered by this fingerprint —
 # hashing that whole function would churn on every unrelated edit. Re-read them
 # by hand when the guard fires.
-BACKEND_VALIDATOR_SHA256 = "9613295bccc04aac4a492f03783951d742b5773479b45df1861cc1b527901194"
+BACKEND_VALIDATOR_SHA256 = "354fa8d739b509906cd8610118f4f2e4bb132f70e3d89a4e8246cb2458b08e6a"
 
 
 def _parse_dt(value: Any) -> Optional[datetime]:
@@ -162,6 +176,15 @@ def validate_trace_payload(
                 )
     if errors:
         return errors
+
+    for where, fields in _CANT_BE.items():
+        rows, found = payload.get(where) if where else [payload], set()
+        for i, row in enumerate(rows if isinstance(rows, list) else []):
+            for name, kinds in fields.items():
+                if isinstance(row, dict) and isinstance(row.get(name), kinds) and name not in found:
+                    found.add(name)
+                    at = f"{where}[{i}].{name}" if where else name
+                    errors.append(f"'{at}' must be {'a number' if kinds is _NOT_A_NUMBER else 'text'}")
 
     if require_manifest and not payload.get("manifest_id"):
         errors.append(
