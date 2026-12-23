@@ -921,6 +921,18 @@ def test_what_ci_says_of_an_agent_is_what_its_runs_show(platform, kind):
             assert in_ci.get(part) == shown.get(part), part
 
 
+@pytest.mark.parametrize("shell", [False, True])
+def test_a_deep_agent_lists_the_tools_its_storage_can_serve(platform, tmp_path, shell):
+    """Deep Agents decides that on each call: without a shell it drops `execute`, and words `grep` anew."""
+    deepagents = pytest.importorskip("deepagents")
+    from deepagents.backends import LocalShellBackend, StateBackend
+
+    agent = deepagents.create_deep_agent(gpt(), tools=TOOLS, backend=LocalShellBackend(str(tmp_path)) if shell else StateBackend())
+    in_ci, (in_production,) = recorded(platform.ci(agent)), platform.production(agent)
+    assert in_ci["tool"] == recorded(in_production)["tool"]
+    assert ("execute" in in_ci["tool"]) is shell and {"grep", "task", "look_up_order"} <= set(in_ci["tool"])
+
+
 def test_an_answer_format_set_by_a_middleware_is_said_to_be_unknown(platform):
     agent = _an_agent_with(_in_a_shape)
     assert unread(platform.ci(agent)) == ["output_schema"]

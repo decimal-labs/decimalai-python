@@ -207,13 +207,19 @@ def _ask_of_create_agent(holds: Dict[str, Any], reading: _Reading) -> _Ask:
     """The call ``create_agent``'s model step makes, put together by LangChain as in a run."""
     from langchain.agents.middleware.types import ModelRequest
 
-    asked, _format = _closure_of(holds["_execute_model_sync"])["_get_bound_model"](ModelRequest(
+    request = ModelRequest(
         model=holds["model"], tools=holds["default_tools"], system_message=holds["system_message"],
-        response_format=holds["initial_response_format"], messages=[], tool_choice=None, state={"messages": []}, runtime=None))
+        response_format=holds["initial_response_format"], messages=[], tool_choice=None, state={"messages": []}, runtime=None)
+    wrapped_by = _middleware_in(holds.get("wrap_model_call_handler"))
+    for middleware in wrapped_by:
+        # Deep Agents': which of its file and shell tools the agent's storage can serve. It asks on every call.
+        served = getattr(middleware, "_filter_unsupported_tools_and_apply_prompt", None)
+        request = served(request) if callable(served) else request
+    asked, _format = _closure_of(holds["_execute_model_sync"])["_get_bound_model"](request)
     (ask,) = _asks(asked, reading)
     message = holds["system_message"]
     prompt, decided_later = extract_message_content(message) if message is not None else None, set()
-    for middleware in _middleware_in(holds.get("wrap_model_call_handler")):
+    for middleware in wrapped_by:
         ours = getattr(middleware, "agent_config", None)
         if hasattr(ours, "_template"):
             prompt, ask = ours._template(), ask._replace(agent=ours.name)      # the saved prompt, as a run records it
