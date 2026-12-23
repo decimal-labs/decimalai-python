@@ -940,9 +940,9 @@ def _upload(project: Any, router: Any, agent_name: str, own: Mapping[str, Dict[s
     if result.get("agent_not_found"):
         why = result.get("agent_problem") or "the agent could not be found"
         return {}, [], [f"{', '.join(sorted(own))} ({why})"], {}
-    failed_names = {f.get("name") for f in result.get("failures") or [] if isinstance(f, dict)}
+    refused = {f.get("name"): f.get("error") for f in result.get("failures") or [] if isinstance(f, dict)}
     actions = {a.get("name"): a for a in result.get("actions") or [] if isinstance(a, dict)}
-    off = set(kept_off_agent(result, [i["name"] for i in items if i["name"] not in failed_names]))
+    off = set(kept_off_agent(result, [i["name"] for i in items if i["name"] not in refused]))
     done: Dict[str, str] = {}
     labels: List[str] = []
     failed: List[str] = []
@@ -951,8 +951,8 @@ def _upload(project: Any, router: Any, agent_name: str, own: Mapping[str, Dict[s
         name = item["name"]
         folder = folder_of.get(name, name)
         action = actions.get(name) or {}
-        if name in failed_names or action.get("action") == "failed":
-            failed.append(f"{folder} (upload failed)")
+        if name in refused or action.get("action") == "failed":
+            failed.append(f"{folder} ({refused.get(name) or action.get('error') or 'upload failed'})")
             continue
         if name in off:
             failed.append(f"{folder} (uploaded, but DecimalAI did not add it to the agent: a "

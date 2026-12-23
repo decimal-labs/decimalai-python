@@ -80,6 +80,9 @@ and patch releases are fixes.
 - Setting `DECIMAL_API_KEY` in a project outside a git repository: the new agent is not given the
   skills `.decimal/skills.toml` lists (that needs a repository), and the first run now says so and
   how to add them. They used to vanish without a word.
+- When DecimalAI doesn't take a skill you wrote, the first run with a key says why. It said "upload
+  failed". And a skill deleted on DecimalAI can't be restored there: `decimalai skills add` now says
+  to create one with its name.
 - `decimalai skills install` no longer ends with "every skill matches the lock" after saying it
   left an edited one alone.
 

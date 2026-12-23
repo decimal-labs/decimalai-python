@@ -622,8 +622,9 @@ def _upload_to_agent(project: Any, router: Any, name: str, agent: str) -> None:
         raise SystemExit(int(ExitCode.PROBLEMS))
     if _keyless.kept_off_agent(result, [items[0]["name"]]):
         click.echo(f"  ✗ {name} was uploaded, but DecimalAI did not add it to agent {agent!r}: "
-                   f"a skill named {items[0]['name']} may be deleted there. Restore it on "
-                   "DecimalAI, or rename your skill's folder and name.", err=True)
+                   f"a skill named {items[0]['name']} may be deleted there. To start it again, "
+                   "create a skill with this name on DecimalAI. Or rename your skill's folder and "
+                   "name.", err=True)
         raise SystemExit(int(ExitCode.PROBLEMS))
     if action.get("action") == "pulled":
         body_hash = skillfmt.body_sha256(action.get("body_markdown") or "")

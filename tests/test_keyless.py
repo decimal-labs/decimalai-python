@@ -386,6 +386,8 @@ class Workspace:
         self.sync_refused = False
         #: skills deleted on DecimalAI: a sync finds them by name and leaves them off the agent
         self.deleted: set = set()
+        #: skill name -> why the sync doesn't take it (a deleted one, since 2026-12-24)
+        self.refused: dict = {}
 
     # the DecimalAIClient methods agent_config() calls
     def get_agent_prompt(self, agent_name, version=None, **kwargs):
@@ -439,14 +441,16 @@ class Workspace:
         actions = []
         for item in body["skills"]:
             theirs = self.changed_on_decimalai.get(item["name"])
-            if theirs is not None and body["conflict_policy"] == "remote_wins_on_conflict":
+            if item["name"] in self.refused:
+                actions.append({"name": item["name"], "action": "failed", "error": self.refused[item["name"]]})
+            elif theirs is not None and body["conflict_policy"] == "remote_wins_on_conflict":
                 actions.append({"name": item["name"], "action": "pulled", "body_markdown": theirs,
                                 "version_number": 2, "conflict": True})
             else:
                 actions.append({"name": item["name"], "action": "created", "new_version_number": 1})
-        names = [a["name"] for a in actions]
+        names = [a["name"] for a in actions if a["action"] != "failed"]
         return {"status": "ok", "created": len(names), "updated": 0, "unchanged": 0, "pulled": 0,
-                "failures": [], "actions": actions, "added_to_agent": body.get("agent_name"),
+                "failures": [{"name": n, "error": why} for n, why in self.refused.items()], "actions": actions, "added_to_agent": body.get("agent_name"),
                 "added": [n for n in names if n not in self.deleted], "kept_off": []}
 
 
@@ -681,6 +685,19 @@ def test_a_skill_you_wrote_that_is_deleted_on_decimalai_is_not_claimed_as_copied
     link = keyless.read_link(None)
     assert link["assigned"]["order-support"] == {}
     assert "uploaded" not in link
+
+
+def test_a_skill_decimalai_does_not_take_is_named_with_the_reason(world, monkeypatch, capsys):
+    """It said "upload failed", and DecimalAI's own words, which say what to do, were dropped."""
+    own(world)
+    capsys.readouterr()
+    workspace = Workspace()
+    workspace.refused["refund-tone"] = "It was deleted on DecimalAI, and a sync doesn't bring it back."
+    with_key(monkeypatch, workspace)
+    decimalai.agent_config("order-support")
+    assert ("could not copy refund-tone (It was deleted on DecimalAI, and a sync doesn't bring it back.) onto it"
+            in capsys.readouterr().err)
+    assert keyless.read_link(None)["assigned"]["order-support"] == {}
 
 
 def test_a_registry_skill_edited_on_disk_is_named_when_the_agent_connects(world, monkeypatch, capsys):

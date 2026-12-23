@@ -179,6 +179,8 @@ def test_a_skill_you_wrote_that_decimalai_keeps_off_the_agent_is_an_error(projec
     assert result.exit_code == 1
     assert "refund-tone was uploaded, but DecimalAI did not add it to agent 'order-support'" \
         in result.output
+    assert "To start it again, create a skill with this name on DecimalAI" in result.output, \
+        "a deleted skill can't be restored: there is no such button"
     assert "assigned" not in (_keyless.read_link(project) or {}), "nothing recorded as given"
 
 
