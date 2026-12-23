@@ -26,6 +26,10 @@ and patch releases are fixes.
   `start_trace()` or `decimalai.otel.instrument()` in a project that holds skill files. The step in CI
   now says which kinds of parts it wasn't given, and the check calls none of those removed. Pass
   `skills=decimalai.skills.discover_skills()` to have the skills compared too.
+- When DecimalAI was down, the pull-request check failed the job at `flush_manifest_for_ci()`, before the
+  Action could say "check did not run" and pass, which is what it does unless you set `on-error: fail`.
+  The step now tries for about a minute, then logs an error and lets the job go on to the check. A wrong
+  key or a used-up plan still fails it at once.
 - An unchanged agent got a new version each time a run called other tools (LangChain, OpenAI, Pydantic
   AI, and `start_trace()`), so its history was full of changes nobody made. A version now holds the
   tools the model is offered. `start_trace()` only sees the tools a run calls: it adds them up, and

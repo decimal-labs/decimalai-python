@@ -33,6 +33,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
@@ -1670,6 +1671,9 @@ def flush_manifest_for_ci(
 
     Raises:
         DecimalConfigError: if SDK is not initialized.
+        DecimalAPIError: if DecimalAI refuses the version, for example because of a wrong key.
+            While DecimalAI can't be reached it tries for about a minute, then logs an error and
+            returns the id anyway, so that the check can say that it did not run.
 
     Example::
 
@@ -1737,7 +1741,7 @@ def flush_manifest_for_ci(
     snapshot = extract_from_config(agent_name=agent_name, **{**parts, "is_closed_world": False})
     if unread:
         snapshot.component_summary_json = {**(snapshot.component_summary_json or {}), "not_recorded": unread}
-    response = _config._get_client().register_manifest(snapshot)
+    response = _register_for_ci(snapshot)
 
     manifest_id = response.get("manifest_id")
     if not manifest_id:
@@ -1761,6 +1765,36 @@ def flush_manifest_for_ci(
         "output_path": written_to,
         "registration_response": response,
     }
+
+
+def _register_for_ci(snapshot: Any) -> dict:
+    """Register a pull request's version, or let the job go on without it while DecimalAI is down.
+
+    An outage of ours isn't a fault of the pull request. The check itself says so ("check did not run")
+    and passes, or fails the job if the workflow sets ``on-error: fail``. This step comes before it, so
+    after a minute it hands on the id the version would have had, for the check to come to that.
+    """
+    import httpx
+
+    from . import _config
+    from ._client import DecimalRateLimitError, _one_attempt_per_request
+
+    for pause in (*_config._MANIFEST_RETRY_BACKOFFS_S, None):
+        try:
+            with _one_attempt_per_request():
+                return _config._get_client().register_manifest(snapshot)
+        except (httpx.HTTPError, DecimalRateLimitError) as refusal:
+            if isinstance(refusal, httpx.HTTPStatusError) and refusal.response.status_code < 500:
+                raise  # a wrong key, a plan's limit, a version it won't take: waiting changes nothing
+            if pause is None:
+                logger.error(
+                    "DecimalAI can't be reached (%s: %s), so this version isn't registered and the check "
+                    "can't run. This is not your change: run the job again later.", type(refusal).__name__, refusal,
+                )
+                return {"manifest_id": str(snapshot.id), "action": "unreachable"}
+            logger.warning("DecimalAI can't take this version right now (%s). Trying again in %.0fs.", refusal, pause)
+            time.sleep(pause)
+    raise AssertionError("unreachable")
 
 
 def _read_github_pr_context() -> dict:

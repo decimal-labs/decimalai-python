@@ -6,11 +6,17 @@ import os
 import tempfile
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 import decimalai
 import decimalai._config as _cfg
+from decimalai._client import DecimalAPIError, DecimalQuotaExceededError, DecimalRateLimitError
 from decimalai._config import _is_manifest_only
+
+
+def _refusal(status):
+    return DecimalAPIError(httpx.Response(status, json={"detail": "no"}, request=httpx.Request("POST", "http://platform.test/api/v1/manifests")))
 
 
 @pytest.fixture(autouse=True)
@@ -402,6 +408,64 @@ class TestFlushManifestForCi:
                 agent_name="support-agent",
                 tools=[{"name": "x"}],
             )
+
+    OUTAGES = {
+        "refused": lambda: httpx.ConnectError("[Errno 61] Connection refused"),
+        "no answer": lambda: httpx.ReadTimeout("timed out"),
+        "500": lambda: _refusal(500), "502": lambda: _refusal(502), "503": lambda: _refusal(503), "504": lambda: _refusal(504),
+        "busy": lambda: DecimalRateLimitError(retry_after=1),
+    }
+
+    def _step(self, clean_env, tmp_path, monkeypatch, *answers):
+        """The CI step against these answers, the last one for good: what it returns, how long it slept, what the next step reads."""
+        clean_env.setenv("DECIMAL_API_KEY", "dai_sk_test")
+        clean_env.setenv("DECIMALAI_MODE", "manifest_only")
+        output = tmp_path / "github_output"
+        output.write_text("")
+        clean_env.setenv("GITHUB_OUTPUT", str(output))
+        decimalai.init()
+        slept = []
+        monkeypatch.setattr("time.sleep", slept.append)
+        asked = iter(answers)
+        last = [None]
+
+        def register(snapshot):
+            last[0] = next(asked, last[0])
+            answer = last[0]() if callable(last[0]) else last[0]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        _cfg._client = MagicMock()
+        _cfg._client.register_manifest.side_effect = register
+        try:
+            return decimalai.flush_manifest_for_ci(agent_name="support-agent", tools=[{"name": "search"}]), sum(slept), output.read_text()
+        finally:
+            self.slept, self.wrote = sum(slept), output.read_text()
+
+    @pytest.mark.parametrize("outage", OUTAGES)
+    def test_an_outage_does_not_fail_the_pull_request(self, clean_env, tmp_path, monkeypatch, caplog, outage):
+        """The guide promises that when DecimalAI is down the check says so and the job passes. The check never got to
+        say it: this step comes before it, and failed the job."""
+        result, slept, wrote = self._step(clean_env, tmp_path, monkeypatch, self.OUTAGES[outage])
+        assert f"decimal_manifest_id={result['manifest_id']}\n" in wrote and len(result["manifest_id"]) == 36
+        assert 45 <= slept <= 75, "it waits about a minute for DecimalAI to come back"
+        assert "can't be reached" in caplog.text and "not your change" in caplog.text
+
+    @pytest.mark.parametrize("outage", OUTAGES)
+    def test_a_short_outage_is_waited_out(self, clean_env, tmp_path, monkeypatch, caplog, outage):
+        down = self.OUTAGES[outage]
+        result, slept, wrote = self._step(clean_env, tmp_path, monkeypatch, down, down, {"manifest_id": "mfst_xyz"})
+        assert result["manifest_id"] == "mfst_xyz" and "decimal_manifest_id=mfst_xyz\n" in wrote
+        assert 0 < slept < 10 and "can't be reached" not in caplog.text
+
+    @pytest.mark.parametrize("answer", [400, 401, 402, 403, 404, 422, "quota", "a fault of ours"])
+    def test_what_waiting_cannot_change_still_fails_the_step(self, clean_env, tmp_path, monkeypatch, answer):
+        refusal = _refusal(answer) if isinstance(answer, int) else (
+            DecimalQuotaExceededError("agents") if answer == "quota" else TypeError("a bug"))
+        with pytest.raises(type(refusal)):
+            self._step(clean_env, tmp_path, monkeypatch, refusal)
+        assert (self.slept, self.wrote) == (0, "")
 
     def test_works_outside_github_context(self, clean_env, tmp_path, monkeypatch):
         """If not running under GitHub Actions, falls back to local file."""
