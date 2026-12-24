@@ -9,19 +9,30 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 import click
+import httpx
 
 from .. import __version__
 from . import skills_pm
+from ._errors import CALL_FAILED, in_words
 
 logger = logging.getLogger("decimalai")
 
 
 class _SkillsFirst(click.Group):
     """`decimalai --help` lists `skills` first, the first thing a reader needs; the
-    other commands stay in Click's A to Z."""
+    other commands stay in Click's A to Z.
+
+    A call to DecimalAI that fails is a sentence and exit code 1, whichever command made it."""
 
     def list_commands(self, ctx):
         return sorted(super().list_commands(ctx), key=lambda name: name != "skills")
+
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except CALL_FAILED as exc:
+            could_not = "Could not reach DecimalAI: " if isinstance(exc, httpx.TransportError) else ""
+            raise click.ClickException(could_not + in_words(exc)) from exc
 
 
 # Epilog rides every help render — including the bare `decimalai` invocation
@@ -167,7 +178,12 @@ def _http_die(exc, base_url):
 
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
-        if status in (401, 403):
+        refused = _error_body(exc).get("message") if status == 403 else None
+        if refused:
+            # A key that works but may not do this: one that only reads, or one that was revoked.
+            click.echo(f"  ✗ {refused}", err=True)
+            click.echo(f"    Your keys are at {_dashboard_url(base_url)}/settings")
+        elif status in (401, 403):
             click.echo("  ✗ Invalid API key — the server rejected it.", err=True)
             click.echo(f"    Get a valid key at {_dashboard_url(base_url)}/settings")
         else:
@@ -1741,7 +1757,7 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
     except SystemExit:
         raise
     except Exception as e:
-        click.echo(f"  ✗ Sync failed: {e}", err=True)
+        click.echo(f"  ✗ Sync failed: {in_words(e)}", err=True)
         raise SystemExit(1)
     finally:
         client.close()
@@ -1991,9 +2007,9 @@ def _authored_status(skills_dir, api_key, base_url, *, project_root=None,
         result = resp.json() or {}
     except Exception as e:
         if combined:
-            click.echo(f"  ⚠ The authored check failed: {e}", err=True)
+            click.echo(f"  ⚠ The authored check failed: {in_words(e)}", err=True)
             return None
-        click.echo(f"  ✗ Status check failed: {e}", err=True)
+        click.echo(f"  ✗ Status check failed: {in_words(e)}", err=True)
         raise SystemExit(1)
     finally:
         client.close()
@@ -2135,7 +2151,7 @@ def skills_review(skill_name, api_key, base_url):
         resp.raise_for_status()
         r = resp.json() or {}
     except Exception as e:
-        click.echo(f"  ✗ Deep review failed: {e}", err=True)
+        click.echo(f"  ✗ Deep review failed: {in_words(e)}", err=True)
         raise SystemExit(1)
     finally:
         client.close()
@@ -2444,7 +2460,7 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
             sync_resp = client._http.post("/api/v1/skills/sync", json=payload)
             sync_resp.raise_for_status()
         except Exception as e:
-            click.echo(f"  ⚠ sync failed (continuing with existing remote version): {e}")
+            click.echo(f"  ⚠ sync failed (continuing with existing remote version): {in_words(e)}")
 
         # 2. Trigger the benchmark. --runs is a run-level query param on the
         #    hosted endpoint (it does not depend on the synced eval.yaml).
@@ -2476,6 +2492,8 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
                     detail = (run_resp.json() or {}).get("detail") or {}
                 except ValueError:
                     pass
+                if not isinstance(detail, dict):
+                    run_resp.raise_for_status()  # too many requests, not a plan's limit: the server says it in a sentence
                 feature = detail.get("feature", "benchmark quota")
                 click.echo(
                     f"  ✗ {feature} limit reached "
@@ -2499,7 +2517,7 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
             # The request reached DecimalAI and the run may well be going: not a failure yet.
             cut_off = str(e) or type(e).__name__
         except Exception as e:
-            click.echo(f"  ✗ Benchmark failed: {e}", err=True)
+            click.echo(f"  ✗ Benchmark failed: {in_words(e)}", err=True)
             raise SystemExit(1)
         if cut_off is not None:
             run = _wait_for_benchmark_run(client, name, runs_before, base_url, cut_off, sent_at)
@@ -3172,7 +3190,7 @@ def compat_check(agent_name, fmt, recompute, api_key, base_url):
     try:
         data = client.compat_check(agent_name, recompute=recompute)
     except Exception as e:
-        click.echo(f"  ✗ Failed to check compatibility: {e}", err=True)
+        click.echo(f"  ✗ Failed to check compatibility: {in_words(e)}", err=True)
         client.close()
         raise SystemExit(1)
     finally:
@@ -3287,7 +3305,7 @@ def repair_preview_cmd(old_manifest_id, new_manifest_id, sample_size, fmt, api_k
     try:
         data = client.repair_preview(old_manifest_id, new_manifest_id, sample_size=sample_size)
     except Exception as e:
-        click.echo(f"  ✗ Repair preview failed: {e}", err=True)
+        click.echo(f"  ✗ Repair preview failed: {in_words(e)}", err=True)
         client.close()
         raise SystemExit(1)
     finally:
@@ -3327,7 +3345,7 @@ def repair_apply_cmd(old_manifest_id, new_manifest_id, rule_indices, fmt, api_ke
     try:
         data = client.repair_apply(old_manifest_id, new_manifest_id, approved_rule_indices=indices)
     except Exception as e:
-        click.echo(f"  ✗ Repair apply failed: {e}", err=True)
+        click.echo(f"  ✗ Repair apply failed: {in_words(e)}", err=True)
         client.close()
         raise SystemExit(1)
     finally:
@@ -3449,7 +3467,7 @@ def regression_check(
             source="cli",
         )
     except Exception as e:
-        click.echo(f"  ✗ Regression check failed: {e}", err=True)
+        click.echo(f"  ✗ Regression check failed: {in_words(e)}", err=True)
         raise SystemExit(2)
     finally:
         client.close()
@@ -3741,7 +3759,7 @@ def demo_regression(reset, web, api_key, base_url):
     except SystemExit:
         raise
     except Exception as e:
-        click.echo(f"  ✗ Demo regression seed failed: {e}", err=True)
+        click.echo(f"  ✗ Demo regression seed failed: {in_words(e)}", err=True)
         client.close()
         raise SystemExit(1)
     finally:
@@ -3792,7 +3810,7 @@ def demo_skills(reset, web, api_key, base_url):
         resp.raise_for_status()
         seed = resp.json()
     except Exception as e:
-        click.echo(f"  ✗ Demo skills seed failed: {e}", err=True)
+        click.echo(f"  ✗ Demo skills seed failed: {in_words(e)}", err=True)
         client.close()
         raise SystemExit(1)
     finally:
@@ -3846,7 +3864,7 @@ def demo_reset(api_key, base_url):
         resp.raise_for_status()
         result = resp.json()
     except Exception as e:
-        click.echo(f"  ✗ Demo cleanup failed: {e}", err=True)
+        click.echo(f"  ✗ Demo cleanup failed: {in_words(e)}", err=True)
         client.close()
         raise SystemExit(1)
     finally:

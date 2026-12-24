@@ -406,6 +406,12 @@ class DecimalAPIError(httpx.HTTPStatusError):
             suffix.append(f"request_id={self.request_id}")
         if suffix:
             message += f" ({', '.join(suffix)})"
+        if self.status_code == 401:
+            # The program usually holds two keys, and "Invalid API key" fits both.
+            message += (
+                "\nThis is your DecimalAI key (DECIMAL_API_KEY), not your model provider's. Copy it again, or make a "
+                "new one, at https://app.decimal.ai/settings (Settings → API keys)."
+            )
 
         super().__init__(message, request=response.request, response=response)
 
@@ -674,8 +680,9 @@ class DecimalAIClient:
                 raise DecimalRateLimitError(
                     retry_after=retry_after,
                     message=(
-                        f"Rate limit exceeded after {attempt} retries. "
-                        f"Server says retry after {retry_after}s."
+                        # Its own reason: "Too many failed authentication attempts" is a mistyped key, not a busy agent.
+                        f"{DecimalAPIError(resp).server_detail or 'Rate limit exceeded'} "
+                        f"(after {attempt} retries; the server says to wait {retry_after:g} s)"
                     ),
                 )
 

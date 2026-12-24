@@ -37,6 +37,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import click
 
 from ..skillpkg.errors import EXIT_CODE_MEANINGS, ExitCode, SkillpkgError
+from ._errors import in_words
 
 __all__ = ["register"]
 
@@ -772,7 +773,7 @@ def skills_search(query, limit, as_json, base_url):
         data = resp.json()
         items = [i for i in data.get("items") or [] if isinstance(i, dict)]
     except (httpx.HTTPError, ValueError, AttributeError) as exc:
-        click.echo(f"  ✗ could not search the registry at {base_url}: {exc}", err=True)
+        click.echo(f"  ✗ could not search the registry at {base_url}: {in_words(exc)}", err=True)
         raise SystemExit(int(ExitCode.NETWORK))
 
     if as_json:
