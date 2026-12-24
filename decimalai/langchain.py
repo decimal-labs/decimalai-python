@@ -2072,7 +2072,7 @@ class CallbackHandler(_CallbackBase):
             return
 
         span_id = run_id
-        output = _preview(outputs, FINAL_OUTPUT_MAX_CHARS)
+        output = _preview(_filled_in(outputs), FINAL_OUTPUT_MAX_CHARS)
         if span_id and span_id in state.spans:
             span = state.spans[span_id]
             span.status = Status.SUCCESS
@@ -3399,6 +3399,14 @@ def _given(inputs: Any) -> Optional[str]:
     if isinstance(inputs, dict) and list(inputs) == ["input"] and isinstance(inputs["input"], str) and not inputs["input"]:
         return None
     return _preview(inputs)
+
+
+def _filled_in(outputs: Any) -> Any:
+    """What an agent asked for a fixed format returned, when it ended on LangChain's own note about it."""
+    talk = outputs.get("messages") if isinstance(outputs, dict) else None
+    if talk and isinstance(talk, list) and getattr(talk[-1], "type", None) == "tool":
+        return outputs if outputs.get("structured_response") is None else outputs["structured_response"]
+    return outputs
 
 
 def _preview(obj: Any, max_len: int = _PREVIEW_MAX) -> str:

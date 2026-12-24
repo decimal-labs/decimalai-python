@@ -752,6 +752,25 @@ def test_a_long_or_typed_answer_is_kept_whole(platform, monkeypatch):
     assert typed.final_output.startswith(typed.final_output_preview)
 
 
+@pytest.mark.parametrize("way", [AT_ONCE, ASKS])
+@pytest.mark.parametrize("called", [None, "give_verdict"])
+def test_the_form_of_a_typed_answer_is_no_tool_of_the_agents(platform, monkeypatch, called, way):
+    """Pydantic AI has the model hand a typed answer over by calling a tool made up for it. The version named it, so
+    a pull request, which doesn't, was told that a tool had been removed."""
+    run = _pydantic_ai(monkeypatch)
+    from pydantic import BaseModel
+    from pydantic_ai import ToolOutput
+
+    class Verdict(BaseModel):
+        fine: bool
+
+    run(way, {"fine": True}, output_type=ToolOutput(Verdict, name=called) if called else Verdict)
+    (ran,) = platform.runs_of()
+    assert json.loads(ran.final_output) == {"fine": True}
+    parts = platform.versions[ran.manifest_id].components
+    assert [part.component_name for part in parts if part.component_type == "tool"] == ([CALLS[way]] if way in CALLS else [])
+
+
 @pytest.mark.parametrize("message", [("user", ASKED), ["user", ASKED], ASKED], ids=["a pair", "a list", "a text"])
 def test_a_question_langchain_takes_in_short_form(platform, monkeypatch, message):
     run = _langchain(monkeypatch)
@@ -814,6 +833,38 @@ def test_one_plain_call_of_a_langchain_model(platform, monkeypatch):
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="asyncio.TaskGroup is new in 3.11")
+@pytest.mark.parametrize("how", ["invoke", "stream"])
+def test_a_langchain_agent_that_fills_in_a_form_answered_with_the_form(platform, monkeypatch, how):
+    """Asked for a fixed format, LangChain has most models hand it over by calling a tool, and ends on that tool's
+    message: "Returning structured response: order_id='4312' late=False". That was the run's answer."""
+    harness._langchain(monkeypatch)
+    pytest.importorskip("langchain.agents")
+    from langchain.agents import create_agent
+    from langchain.agents.structured_output import ToolStrategy
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from pydantic import BaseModel
+
+    import decimalai.langchain as lc
+
+    class Order(BaseModel):
+        order_id: str
+        late: bool
+
+    class Model(GenericFakeChatModel):
+        def bind_tools(self, tools: Any, **_: Any) -> Any:
+            return self
+
+    filled = {"order_id": "4312", "late": False}
+    asks = AIMessage("", tool_calls=[{"name": "Order", "args": filled, "id": "c1"}])
+    agent = create_agent(Model(messages=iter([asks])), tools=[], response_format=ToolStrategy(Order))
+    given, config = {"messages": [("user", ASKED)]}, {"callbacks": [lc.CallbackHandler(agent_name="support")]}
+    agent.invoke(given, config=config) if how == "invoke" else list(agent.stream(given, config=config))
+    (run,) = platform.runs_of()
+    assert (run.user_input_preview, json.loads(run.final_output)) == (ASKED, filled)
+    assert run.final_output_preview == run.final_output
+
+
 def test_agents_adk_runs_side_by_side_know_who_asked(platform, monkeypatch):
     """One server, two customers at once, and the same agent offered as a tool to both."""
     import decimalai.adk as adk

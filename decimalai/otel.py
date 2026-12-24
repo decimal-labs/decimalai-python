@@ -1783,8 +1783,10 @@ class DecimalSpanExporter:
                 # inline tool calls in the LLM span (OpenInference — CrewAI,
                 # LlamaIndex, …) emit no dedicated tool spans, so the tools
                 # actually invoked live here.
+                for_the_answer = _made_up_for_the_answer(attrs)
                 for tc in llm_call.tool_calls if not inside_a_tool else ():
-                    seen_tools["called"].setdefault(tc.tool_name, {"name": tc.tool_name})
+                    if tc.tool_name not in for_the_answer:
+                        seen_tools["called"].setdefault(tc.tool_name, {"name": tc.tool_name})
                 for tc, (part_name, call_id) in zip(
                     llm_call.tool_calls, _semconv_tool_call_ids(attrs)
                 ):
@@ -2485,7 +2487,15 @@ def _tools_offered(attrs: Dict[str, Any]) -> List[Dict[str, Any]]:
     listed = _from_json(attrs.get("gen_ai.tool.definitions"))
     if isinstance(listed, (list, tuple)):
         definitions += [_from_json(tool) for tool in listed]
-    return tools_offered(definitions)
+    for_the_answer = _made_up_for_the_answer(attrs)
+    return [tool for tool in tools_offered(definitions) if tool["name"] not in for_the_answer]
+
+
+def _made_up_for_the_answer(attrs: Dict[str, Any]) -> List[Any]:
+    """The tools that aren't the agent's: Pydantic AI has its model hand a typed answer over by calling one."""
+    asked = _from_json(attrs.get("model_request_parameters"))
+    made_up = asked.get("output_tools") if isinstance(asked, dict) else None
+    return [tool.get("name") for tool in made_up if isinstance(tool, dict)] if isinstance(made_up, list) else []
 
 
 def _from_json(value: Any) -> Any:
