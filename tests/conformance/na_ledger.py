@@ -97,6 +97,8 @@ DECLARED_NA: Dict[str, str] = {
     # takes on_trace, so the observer and the parent link are graded.
     "openai-agents:C15": "has_invocation_observer",
     "openai-agents:C16": "has_invocation_observer",
+    # The Agents SDK writes a request's input down once it is answered.
+    "openai-agents:C10b": "failed_call_holds_its_input",
     "llamaindex:C15": "has_invocation_observer",
     "llamaindex:C16": "has_invocation_observer",
     "generic-otel:C15": "has_invocation_observer",
@@ -134,7 +136,9 @@ DECLARED_NA: Dict[str, str] = {
 # DecimalAI's own root.
 # Lowered 29 -> 23: Claude config now routes, delivers bodies through MCP and
 # keeps conversation turns routed; the six old no-rail exemptions are removed.
-NA_BUDGET = 23
+# Raised 23 -> 24 on 2026-12-24 by a new ITEM: C10b, a failing run says what it was asked.
+# Eleven drivers are graded on it.
+NA_BUDGET = 24
 
 # ── delivery-axis N/As ───────────────────────────────────────────────────────
 

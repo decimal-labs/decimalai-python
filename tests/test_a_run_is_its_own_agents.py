@@ -1,0 +1,794 @@
+"""A run is its agent's own: what it was asked, what it answered, its model, and whether it failed.
+
+An agent rarely works alone. A tool asks another agent, a callback has one check the answer, a tool breaks and
+the model is told. Each integration watches all of that go by, and some of it ended up as the run's: a checker's
+verdict as what the customer was told, a helper's question as what the customer asked, and a run that answered
+counted as failed because a tool had failed on the way. Failed runs are never training data, and they are the
+error rate that alarms go by.
+
+Every framework here is the real one. Only the model is scripted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Dict, List
+
+import pytest
+
+import tests.test_a_run_goes_under_the_version_it_ran as harness
+from decimalai._text_free import trace_without_text
+
+ASKED, ANSWERED = "Where is order 4312?", "It left on Monday."
+DIG, FOUND, VERDICT = "Dig for order 4312.", "The digger found it.", "The checker says it is fine."
+
+AT_ONCE, TOOL_FAILS = "it answers at once", "a tool fails, and the model is told"
+ASKS, ASKED_FAILS = "a tool asks another agent", "that agent fails, and the tool gets over it"
+CHECKED_BEFORE, CHECKED_AFTER = "another agent checks the question", "another agent checks the answer"
+CHECK_FAILS = "that check fails, and nobody minds"
+#: What can happen on the way in each framework. The agent answers every time.
+ON_THE_WAY = {
+    "Pydantic AI": [AT_ONCE, TOOL_FAILS, ASKS, ASKED_FAILS, CHECKED_BEFORE, CHECKED_AFTER, CHECK_FAILS],
+    "LangChain": [AT_ONCE, TOOL_FAILS, ASKS, ASKED_FAILS, CHECKED_BEFORE, CHECKED_AFTER, CHECK_FAILS],
+    "Google ADK": [AT_ONCE, TOOL_FAILS, ASKS, ASKED_FAILS],
+    "Claude Agent SDK": [AT_ONCE, TOOL_FAILS, ASKS, ASKED_FAILS],
+    "LlamaIndex": [AT_ONCE, TOOL_FAILS, ASKS, ASKED_FAILS],
+    "CrewAI": [AT_ONCE, TOOL_FAILS, ASKS, CHECKED_AFTER],
+}
+MODEL_DOWN, TOOL_ENDS_IT = "its model is down", "a tool fails, and nothing catches it"
+#: What ends a run there without an answer.
+IT_FAILS = {
+    "Pydantic AI": [MODEL_DOWN, TOOL_ENDS_IT],
+    "LangChain": [MODEL_DOWN, TOOL_ENDS_IT],
+    "Google ADK": [MODEL_DOWN, TOOL_ENDS_IT],
+    "Claude Agent SDK": [MODEL_DOWN],
+    "LlamaIndex": [MODEL_DOWN],
+    "CrewAI": [MODEL_DOWN],
+}
+#: The tool the agent's model asks for first, if any.
+CALLS = {TOOL_FAILS: "look_up_order", TOOL_ENDS_IT: "look_up_order", ASKS: "digger", ASKED_FAILS: "digger"}
+
+
+class Platform(harness.Platform):
+    def __init__(self) -> None:
+        super().__init__()
+        self.versions: Dict[str, Any] = {}
+        self.sent: List[Any] = []
+
+    def register_manifest(self, snapshot: Any) -> Dict[str, Any]:
+        version = f"{snapshot.agent_name}@{snapshot.manifest_hash[:12]}"
+        self.versions[version] = snapshot
+        return {"manifest_id": version, "status": "ok"}
+
+    def ingest_trace(self, run: Any) -> Dict[str, Any]:
+        self.sent.append(run)
+        return {"id": str(run.id)}
+
+    def runs_of(self, of: str = "support") -> List[Any]:
+        self.send()
+        assert self.lost == []
+        return [run for run in self.sent if run.agent_name == of]
+
+    def models(self, run: Any) -> List[str]:
+        """The models of the version a run is filed under."""
+        return [part.schema_json.get("model") or part.schema_json.get("name")
+                for part in self.versions[run.manifest_id].components if part.component_type == "model"]
+
+
+@pytest.fixture
+def platform(monkeypatch, tmp_path) -> Platform:
+    return harness.connected(Platform(), monkeypatch, tmp_path)
+
+
+# ── the agent "support" of each framework, and what happens on its way ─────────────────────────────
+
+
+def _watched_by_opentelemetry() -> Any:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+
+    from decimalai.otel import DecimalSpanExporter
+
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(DecimalSpanExporter(agent_name="support")))
+    return provider
+
+
+def _pydantic_ai(monkeypatch: Any) -> Callable[..., Any]:
+    pytest.importorskip("pydantic_ai")
+    from pydantic_ai import Agent, ModelRetry
+    from pydantic_ai.capabilities import Instrumentation
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.models.instrumented import InstrumentationSettings
+
+    watched = [Instrumentation(settings=InstrumentationSettings(tracer_provider=_watched_by_opentelemetry()))]
+
+    def agent(name: str, says: Any, calls: Any = None, down: bool = False, **more: Any) -> Any:
+        def model(messages: Any, info: Any) -> Any:
+            if down:
+                raise RuntimeError("no such model")
+            if calls and len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(calls, {})])
+            if info.output_tools:
+                return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, says)])
+            return ModelResponse(parts=[TextPart(says)])
+
+        return Agent(FunctionModel(model, model_name=f"{name}-model"), name=name, capabilities=watched, **more)
+
+    def run(way: str, says: Any = ANSWERED, **more: Any) -> Any:
+        support = agent("support", says, CALLS.get(way), way == MODEL_DOWN, instructions="You help.", **more)
+        digger = agent("digger", FOUND, down=way == ASKED_FAILS)
+        checker = agent("checker", VERDICT, down=way == CHECK_FAILS, instructions="You check.")
+
+        def look_up_order() -> str:
+            raise (RuntimeError if way == TOOL_ENDS_IT else ModelRetry)("no such order")
+
+        async def ask_the_digger() -> str:
+            try:
+                return (await digger.run(DIG)).output
+            except Exception:
+                return "nothing found"
+
+        async def check(answer: Any) -> Any:
+            with contextlib.suppress(RuntimeError):
+                await checker.run(f"Is this fine? {answer}")
+            return answer
+
+        async def after_checking() -> str:
+            await checker.run(f"Is this allowed? {ASKED}")
+            return "Be kind."
+
+        if way in CALLS:
+            support.tool_plain(name=CALLS[way])(look_up_order if "look" in CALLS[way] else ask_the_digger)
+        if way in (CHECKED_AFTER, CHECK_FAILS):
+            support.output_validator(check)
+        if way == CHECKED_BEFORE:
+            support.instructions(after_checking)
+        return support.run_sync(ASKED).output
+
+    return run
+
+
+def _langchain(monkeypatch: Any) -> Callable[..., Any]:
+    harness._langchain(monkeypatch)  # which starts the integration afresh
+    pytest.importorskip("langchain.agents")
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import AgentMiddleware, ToolRetryMiddleware
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langchain_core.tools import tool
+
+    import decimalai.langchain as lc
+
+    class Model(BaseChatModel):
+        model: str
+        says: str
+        calls: Any = None
+        down: bool = False
+
+        @property
+        def _llm_type(self) -> str:
+            return "scripted"
+
+        @property
+        def _identifying_params(self) -> Dict[str, Any]:
+            return {"model": self.model}
+
+        def bind_tools(self, tools: Any, **_: Any) -> Any:
+            return self.bind(tools=[{"type": "function", "function": {
+                "name": each.name, "description": "", "parameters": {}}} for each in tools])
+
+        def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **_: Any) -> Any:
+            if self.down:
+                raise RuntimeError("no such model")
+            asks = self.calls and not isinstance(messages[-1], ToolMessage)
+            message = AIMessage("", tool_calls=[{"name": self.calls, "args": {}, "id": "c1"}]) if asks \
+                else AIMessage(self.says)
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+    def run(way: str, messages: Any = None) -> Any:
+        digger = create_agent(Model(model="digger-model", says=FOUND, down=way == ASKED_FAILS), name="digger")
+        checker = create_agent(Model(model="checker-model", says=VERDICT, down=way == CHECK_FAILS), name="checker")
+
+        @tool("look_up_order")
+        def look_up_order() -> str:
+            """Look up an order."""
+            raise RuntimeError("no such order")
+
+        @tool("digger")
+        def ask_the_digger() -> str:
+            """Ask the digger."""
+            try:
+                return digger.invoke({"messages": [("user", DIG)]})["messages"][-1].content
+            except Exception:
+                return "nothing found"
+
+        class Checks(AgentMiddleware):
+            def before_agent(self, state: Any, runtime: Any) -> None:
+                if way == CHECKED_BEFORE:
+                    checker.invoke({"messages": [("user", "Is this allowed?")]})
+
+            def after_agent(self, state: Any, runtime: Any) -> None:
+                if way in (CHECKED_AFTER, CHECK_FAILS):
+                    with contextlib.suppress(RuntimeError):
+                        checker.invoke({"messages": [("user", "Is this fine?")]})
+
+        middleware = [Checks()] if way in (CHECKED_BEFORE, CHECKED_AFTER, CHECK_FAILS) else []
+        if way == TOOL_FAILS:
+            middleware = [ToolRetryMiddleware(max_retries=1, initial_delay=0, on_failure="continue")]
+        support = create_agent(
+            Model(model="support-model", says=ANSWERED, calls=CALLS.get(way), down=way == MODEL_DOWN), name="support",
+            tools=[each for each in (look_up_order, ask_the_digger) if each.name == CALLS.get(way)],
+            system_prompt="You help.", middleware=middleware)
+        return support.invoke({"messages": messages or [{"role": "user", "content": ASKED}]},
+                              config={"callbacks": [lc.CallbackHandler(agent_name="support")]})
+
+    return run
+
+
+def _adk(monkeypatch: Any) -> Callable[..., Any]:
+    harness._adk(monkeypatch)  # which starts the integration afresh
+    from google.adk.agents import LlmAgent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.plugins import ReflectAndRetryToolPlugin
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+    from google.adk.tools.agent_tool import AgentTool
+    from google.genai import types
+
+    import decimalai.adk as adk
+
+    class Model(BaseLlm):
+        says: str = ""
+        calls: str = ""
+        down: bool = False
+
+        async def generate_content_async(self, llm_request: Any, stream: bool = False) -> Any:
+            if self.down:
+                raise RuntimeError("no such model")
+            last = llm_request.contents[-1].parts[-1]
+            asks = self.calls and not last.function_response
+            args = {"request": DIG} if self.calls == "digger" else {}
+            part = types.Part(function_call=types.FunctionCall(name=self.calls, args=args, id="c1")) if asks \
+                else types.Part(text=self.says)
+            yield LlmResponse(content=types.Content(role="model", parts=[part]))
+
+    def look_up_order() -> str:
+        """Look up an order."""
+        raise RuntimeError("no such order")
+
+    def run(way: str, plugin: Any = None) -> None:
+        digger = LlmAgent(name="digger", description="Digs.", instruction="You dig.",
+                          model=Model(model="digger-model", says=FOUND, down=way == ASKED_FAILS))
+        support = LlmAgent(
+            name="support", instruction="You help.",
+            model=Model(model="support-model", says=ANSWERED, calls=CALLS.get(way, ""), down=way == MODEL_DOWN),
+            tools=[AgentTool(digger) if CALLS[way] == "digger" else look_up_order] if way in CALLS else [])
+        plugins = [plugin or adk.DecimalAIPlugin(agent_name="support")]
+        if way in (TOOL_FAILS, ASKED_FAILS):
+            plugins.append(ReflectAndRetryToolPlugin(max_retries=2))
+        runner = Runner(app_name="shop", agent=support, session_service=InMemorySessionService(), plugins=plugins)
+
+        async def turn() -> None:
+            session = await runner.session_service.create_session(app_name="shop", user_id="u")
+            async for _ in runner.run_async(user_id="u", session_id=session.id, new_message=types.Content(
+                    role="user", parts=[types.Part(text=ASKED)])):
+                pass
+
+        asyncio.run(turn())
+
+    return run
+
+
+def _claude_agent_sdk(monkeypatch: Any) -> Callable[..., Any]:
+    pytest.importorskip("claude_agent_sdk")
+    harness._claude_agent_sdk(monkeypatch)  # which starts the integration afresh
+    from claude_agent_sdk import (
+        AgentDefinition,
+        AssistantMessage,
+        ClaudeAgentOptions,
+        ResultMessage,
+        SystemMessage,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    import decimalai.claude_agent_sdk as cas
+
+    options = ClaudeAgentOptions(system_prompt="You help.", model="support-model", agents={
+        "digger": AgentDefinition(description="Digs.", prompt="You dig.", model="digger-model")})
+
+    def says(*blocks: Any, model: str = "support-model", **more: Any) -> Any:
+        return AssistantMessage(content=list(blocks), model=model, **more)
+
+    def told(call: str, text: str, is_error: bool = False, **more: Any) -> Any:
+        return UserMessage(content=[ToolResultBlock(call, text, is_error=is_error)], **more)
+
+    def stream(way: str) -> List[Any]:
+        digger = {"model": "digger-model", "parent_tool_use_id": "c1"}
+        ask = says(ToolUseBlock("c1", "Agent", {"subagent_type": "digger", "description": "dig", "prompt": DIG}))
+        dug = [ask, says(ToolUseBlock("c2", "Grep", {"pattern": "4312"}), **digger),
+               told("c2", "line 12", parent_tool_use_id="c1"), says(TextBlock(FOUND), **digger)]
+        before = {
+            TOOL_FAILS: [says(ToolUseBlock("c1", "Read", {"file": "orders"})), told("c1", "no such file", True)],
+            ASKS: [*dug, told("c1", FOUND)],
+            ASKED_FAILS: [*dug[:-1], told("c1", "the agent stopped", True)],
+        }.get(way, [])
+        down = way == MODEL_DOWN
+        return [SystemMessage(subtype="init", data={"session_id": "s"}), *before,
+                *([] if down else [says(TextBlock(ANSWERED))]),
+                ResultMessage(subtype="error_during_execution" if down else "success", duration_ms=1, duration_api_ms=1,
+                              is_error=down, num_turns=1, session_id="s", result=None if down else ANSWERED,
+                              errors=["no such model"] if down else None)]
+
+    def run(way: str, messages: Any = None) -> None:
+        async def arriving() -> Any:
+            for message in messages or stream(way):
+                yield message
+
+        async def turn() -> None:
+            async for _ in cas.trace_stream(arriving(), agent_name="support", user_input=ASKED, options=options):
+                pass
+
+        asyncio.run(turn())
+
+    run.stream = stream  # type: ignore[attr-defined]
+    return run
+
+
+def _llamaindex(monkeypatch: Any) -> Callable[..., Any]:
+    pytest.importorskip("llama_index.core")
+    from llama_index.core.agent.workflow import FunctionAgent
+    from llama_index.core.instrumentation import get_dispatcher
+    from llama_index.core.llms import ChatMessage, ChatResponse, CompletionResponse, LLMMetadata
+    from llama_index.core.llms.function_calling import FunctionCallingLLM
+    from llama_index.core.llms.llm import ToolSelection
+
+    from decimalai.llamaindex import instrument
+
+    root = get_dispatcher()
+    monkeypatch.setattr(root, "span_handlers", list(root.span_handlers))
+    monkeypatch.setattr(root, "event_handlers", list(root.event_handlers))
+    instrument(agent_name="support")
+
+    class Model(FunctionCallingLLM):
+        model: str
+        says: str
+        calls: Any = None
+        down: bool = False
+
+        @property
+        def metadata(self) -> Any:
+            return LLMMetadata(model_name=self.model, is_function_calling_model=True, is_chat_model=True)
+
+        def _prepare_chat_with_tools(self, tools: Any, user_msg: Any = None, chat_history: Any = None, **_: Any) -> Any:
+            return {"messages": list(chat_history or []), "tools": tools}
+
+        def get_tool_calls_from_response(self, response: Any, error_on_no_tool_call: bool = True, **_: Any) -> Any:
+            return [ToolSelection(tool_id="c1", tool_name=name, tool_kwargs={})
+                    for name in response.message.additional_kwargs.get("asks for", [])]
+
+        def chat(self, messages: Any, **_: Any) -> Any:
+            if self.down:
+                raise RuntimeError("no such model")
+            if self.calls and messages[-1].role.value != "tool":
+                return ChatResponse(message=ChatMessage("", role="assistant",
+                                                        additional_kwargs={"asks for": [self.calls]}))
+            return ChatResponse(message=ChatMessage(self.says, role="assistant"))
+
+        async def achat(self, messages: Any, **_: Any) -> Any:
+            return self.chat.__wrapped__(messages)  # one call, so one step
+
+        async def astream_chat(self, messages: Any, **_: Any) -> Any:
+            answer = self.chat.__wrapped__(messages)
+
+            async def arriving() -> Any:
+                yield answer
+
+            return arriving()
+
+        def complete(self, prompt: Any, **_: Any) -> Any:
+            return CompletionResponse(text=self.says)
+
+        async def acomplete(self, prompt: Any, **_: Any) -> Any:
+            return CompletionResponse(text=self.says)
+
+        def stream_chat(self, *_: Any, **__: Any) -> Any:
+            raise NotImplementedError
+
+        stream_complete = astream_complete = stream_chat
+
+    def agent(name: str, says: str, tools: Any = (), **model: Any) -> Any:
+        return FunctionAgent(name=name, description=name, system_prompt=f"You are {name}.", tools=list(tools),
+                             llm=Model(model=f"{name}-model", says=says, **model))
+
+    def run(way: str) -> str:
+        digger = agent("digger", FOUND, down=way == ASKED_FAILS)
+
+        def look_up_order() -> str:
+            """Look up an order."""
+            raise RuntimeError("no such order")
+
+        async def ask_the_digger() -> str:
+            """Ask the digger."""
+            try:
+                return str(await digger.run(DIG))
+            except Exception:
+                return "nothing found"
+
+        ask_the_digger.__name__ = "digger"
+        tools = [look_up_order if CALLS[way] == "look_up_order" else ask_the_digger] if way in CALLS else []
+        support = agent("support", ANSWERED, tools, calls=CALLS.get(way), down=way == MODEL_DOWN)
+
+        async def turn() -> str:
+            return str(await support.run(ASKED))
+
+        return asyncio.run(turn())
+
+    run.agent, run.Model = agent, Model  # type: ignore[attr-defined]
+    return run
+
+
+def _crewai(monkeypatch: Any) -> Callable[..., Any]:
+    pytest.importorskip("crewai")
+    pytest.importorskip("openinference.instrumentation.crewai")
+    from crewai import LLM, Agent, Crew, Task
+    from crewai.tools import tool
+    from openinference.instrumentation.crewai import CrewAIInstrumentor
+    from openinference.instrumentation.openai import OpenAIInstrumentor
+
+    provider = _watched_by_opentelemetry()
+
+    class OpenAI(BaseHTTPRequestHandler):
+        def log_message(self, *_: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            said, tools = body["messages"], [each["function"]["name"] for each in body.get("tools") or []]
+            message: Dict[str, Any] = {"role": "assistant", "content": {
+                "support-model": ANSWERED, "digger-model": FOUND}.get(body["model"], "")}
+            if "guardrail" in json.dumps(said).lower():
+                message["content"] = json.dumps({"valid": True, "feedback": None})
+            elif body["model"] == "support-model" and tools and not any(m["role"] == "tool" for m in said):
+                args = {"task": DIG, "context": "none", "coworker": "digger"} if "elegate" in tools[0] else {}
+                message = {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": tools[0], "arguments": json.dumps(args)}}]}
+            down = body["model"] == "no-model"
+            answer = json.dumps({"error": {"message": "no such model"}} if down else {
+                "id": "x", "object": "chat.completion", "created": 1, "model": body["model"],
+                "choices": [{"index": 0, "message": message,
+                             "finish_reason": "tool_calls" if message.get("tool_calls") else "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10}}).encode()
+            self.send_response(404 if down else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), OpenAI)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    @tool("look_up_order")
+    def look_up_order() -> str:
+        """Look up an order."""
+        raise RuntimeError("no such order")
+
+    def agent(name: str, model: str = "", **more: Any) -> Any:
+        return Agent(role=name, goal="Help", backstory=f"You are {name}.", verbose=False, **more, llm=LLM(
+            model=f"openai/{model or name + '-model'}", api_key="x", temperature=0.0,
+            base_url=f"http://127.0.0.1:{server.server_port}/v1"))
+
+    def run(way: str) -> str:
+        support = agent("support", "no-model" if way == MODEL_DOWN else "", allow_delegation=way == ASKS,
+                        tools=[look_up_order] if way == TOOL_FAILS else [])
+        task = Task(description=ASKED, expected_output="An answer", agent=support,
+                    **({"guardrail": "The answer is polite (guardrail)"} if way == CHECKED_AFTER else {}))
+        crew = Crew(agents=[support, agent("digger")] if way == ASKS else [support], tasks=[task], verbose=False, memory=False)
+        watching = [CrewAIInstrumentor(), OpenAIInstrumentor()]
+        for each in watching:
+            each.instrument(tracer_provider=provider)
+        try:
+            return str(crew.kickoff())
+        finally:
+            for each in watching:
+                each.uninstrument()
+
+    return run
+
+
+FRAMEWORKS: Dict[str, Callable[[Any], Callable[..., Any]]] = {
+    "Pydantic AI": _pydantic_ai, "LangChain": _langchain, "Google ADK": _adk, "Claude Agent SDK": _claude_agent_sdk,
+    "LlamaIndex": _llamaindex, "CrewAI": _crewai,
+}
+
+
+# ── the tests ──────────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("framework, way", [(framework, way) for framework, ways in ON_THE_WAY.items() for way in ways])
+def test_a_run_that_answers_is_its_agents(platform, monkeypatch, framework, way):
+    FRAMEWORKS[framework](monkeypatch)(way)
+    (run,) = platform.runs_of()
+    assert ASKED in run.user_input_preview and DIG not in run.user_input_preview
+    assert (run.final_output_preview, run.final_output or ANSWERED) == (ANSWERED, ANSWERED)
+    assert platform.models(run) == ["support-model"]
+    assert run.status.value == "success", "a failure the agent got over failed its run"
+
+
+@pytest.mark.parametrize("framework, way", [(framework, way) for framework, ways in IT_FAILS.items() for way in ways])
+def test_a_run_that_does_not_answer_failed(platform, monkeypatch, framework, way):
+    run = FRAMEWORKS[framework](monkeypatch)
+    with contextlib.suppress(Exception):
+        run(way)
+    (sent,) = platform.runs_of()
+    assert sent.status.value == "error"
+    assert ASKED in sent.user_input_preview and not sent.final_output and not sent.final_output_preview
+    why = "no such order" if way == TOOL_ENDS_IT else "no such model"
+    assert why in sent.error_message
+    payload = sent.model_dump(mode="json")
+    assert why in json.dumps(payload) and why not in json.dumps(trace_without_text(payload))  # send_text=False
+
+
+# ── no framework: one call of a provider's own client ───────────────────────────────────────────────
+
+#: Longer than what a run keeps of its question.
+SYSTEM = "You are the support agent of a shop that sells kettles. " * 8
+CLIENTS = {"OpenAI chat": "gpt-4o-mini", "OpenAI responses": "gpt-4o-mini", "Anthropic": "claude-haiku-5-5",
+           "Gemini": "gemini-3.5-flash"}
+
+
+@pytest.fixture
+def ask(request: Any) -> Callable[..., None]:
+    """A chat's second question to a client, which answers unless its provider is down."""
+    def ask(client: str, down: bool) -> None:
+        said, model = [("user", "Hi"), ("assistant", "Hello!"), ("user", ASKED)], CLIENTS[client]
+        usage = {"input_tokens": 9, "output_tokens": 4, "total_tokens": 13}
+
+        def over(http: Any, answer: Any) -> Any:
+            refused = {"error": {"type": "api_error", "code": 503, "message": "overloaded", "status": "UNAVAILABLE"}}
+            return http.Client(transport=http.MockTransport(
+                lambda sent: http.Response(503 if down else 200, json=refused if down else answer)))
+
+        def watch(instrumentor: Any) -> None:
+            instrumentor.instrument(tracer_provider=_watched_by_opentelemetry())
+            request.addfinalizer(instrumentor.uninstrument)
+
+        if client.startswith("OpenAI"):
+            openai, http = pytest.importorskip("openai"), pytest.importorskip("httpx2")
+            from openinference.instrumentation.openai import OpenAIInstrumentor
+
+            watch(OpenAIInstrumentor())
+            turns = [{"role": role, "content": text} for role, text in said]
+            if client == "OpenAI chat":
+                openai.OpenAI(api_key="x", max_retries=0, http_client=over(http, {
+                    "id": "x", "object": "chat.completion", "created": 0, "model": model,
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": ANSWERED}}],
+                    "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13},
+                })).chat.completions.create(model=model, messages=[{"role": "system", "content": SYSTEM}, *turns])
+            else:
+                openai.OpenAI(api_key="x", max_retries=0, http_client=over(http, {
+                    "id": "x", "object": "response", "created_at": 0, "model": model, "status": "completed",
+                    "output": [{"type": "message", "id": "m", "role": "assistant", "status": "completed",
+                                "content": [{"type": "output_text", "text": ANSWERED, "annotations": []}]}],
+                    "parallel_tool_calls": True, "tool_choice": "auto", "tools": [], "usage": {
+                        **usage, "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}},
+                })).responses.create(model=model, instructions=SYSTEM, input=turns)
+        elif client == "Anthropic":
+            anthropic, http = pytest.importorskip("anthropic"), pytest.importorskip("httpx2")
+            from openinference.instrumentation.anthropic import AnthropicInstrumentor
+
+            watch(AnthropicInstrumentor())
+            anthropic.Anthropic(api_key="x", max_retries=0, timeout=30, http_client=over(http, {
+                "id": "x", "type": "message", "role": "assistant", "model": model, "stop_reason": "end_turn",
+                "stop_sequence": None, "content": [{"type": "text", "text": ANSWERED}],
+                "usage": {"input_tokens": 9, "output_tokens": 4},
+            })).messages.create(model=model, max_tokens=64, system=SYSTEM,
+                                messages=[{"role": role, "content": text} for role, text in said])
+        else:
+            genai, http = pytest.importorskip("google.genai"), pytest.importorskip("httpx")
+            instrumentation = pytest.importorskip("openinference.instrumentation.google_genai")
+            from google.genai import types
+
+            watch(instrumentation.GoogleGenAIInstrumentor())
+            gemini = genai.Client(api_key="x", http_options=types.HttpOptions(httpx_client=over(http, {
+                "modelVersion": model, "candidates": [
+                    {"content": {"role": "model", "parts": [{"text": ANSWERED}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 4, "totalTokenCount": 13}})))
+            gemini.models.generate_content(
+                model=model, config=types.GenerateContentConfig(system_instruction=SYSTEM), contents=[
+                    {"role": "model" if role == "assistant" else role, "parts": [{"text": text}]} for role, text in said])
+
+    return ask
+
+
+@pytest.mark.parametrize("down", [False, True], ids=["it answers", "its provider is down"])
+@pytest.mark.parametrize("client", CLIENTS)
+def test_one_call_of_a_providers_client_is_a_whole_run(platform, ask, client, down):
+    """Its question is what the customer asked last: not the prompt that goes before it, nor how the chat began."""
+    with pytest.raises(Exception, match="overloaded") if down else contextlib.nullcontext():
+        ask(client, down)
+    (run,) = platform.runs_of()
+    (call,) = run.llm_calls
+    assert (run.user_input_preview, platform.models(run)) == (ASKED, [CLIENTS[client]])
+    assert (run.status.value, call.status.value, run.final_output) == (("error",) * 2 + (None,) if down
+                                                                      else ("success",) * 2 + (ANSWERED,))
+    assert "overloaded" in run.error_message if down else run.error_message is None
+    assert "prompt" in [part.component_type for part in platform.versions[run.manifest_id].components]
+
+
+# ── what each framework has of its own ─────────────────────────────────────────────────────────────
+
+
+def test_an_agent_adk_runs_as_a_tool_has_a_run_of_its_own(platform, monkeypatch):
+    import decimalai.adk as adk
+
+    _adk(monkeypatch)(ASKS)
+    (support,), (digger,) = platform.runs_of(), platform.runs_of("digger")
+    assert (digger.user_input_preview, digger.final_output_preview) == (DIG, FOUND)
+    assert digger.parent_trace_id == str(support.id), "nothing says who asked"
+    assert platform.models(digger) == ["digger-model"]
+
+    # The one that asks can itself be another run's child, and what runs after a tool is nobody's helper.
+    platform.sent.clear()
+    _adk(monkeypatch)(ASKS, adk.DecimalAIPlugin(agent_name="support", parent_trace_id="the caller's"))
+    _adk(monkeypatch)(AT_ONCE)
+    first, second = platform.runs_of()
+    assert first.parent_trace_id == "the caller's" and second.parent_trace_id is None
+    assert platform.runs_of("digger")[-1].parent_trace_id == str(first.id)
+
+
+def test_an_unfinished_claude_run_does_not_answer_with_a_sub_agents_words(platform, monkeypatch):
+    run = _claude_agent_sdk(monkeypatch)
+    run(ASKS, run.stream(ASKS)[:5])  # the process stopped reading while the sub-agent was at work
+    assert [sent.final_output for sent in platform.runs_of()] == [None]
+
+
+@pytest.mark.parametrize("way, calls", [(AT_ONCE, 1), (TOOL_FAILS, 2), (ASKS, 3)])
+def test_a_llamaindex_agent_asks_its_model_as_often_as_it_does(platform, monkeypatch, caplog, way, calls):
+    with caplog.at_level(logging.WARNING):
+        _llamaindex(monkeypatch)(way)
+    (run,) = platform.runs_of()
+    assert len(run.llm_calls) == calls
+    assert all(call.output or call.rendered_input[-1]["content"] for call in run.llm_calls)
+    assert "propagation context" not in caplog.text, "every run of an agent warns, with a traceback"
+
+
+def test_what_a_llamaindex_program_was_asked(platform, monkeypatch):
+    agents = _llamaindex(monkeypatch)
+    from llama_index.core.llms import ChatMessage
+    from llama_index.core.workflow import StartEvent, StopEvent, Workflow, step
+
+    class Typed(StartEvent):
+        tries: int
+        question: str
+
+    class Program(Workflow):
+        @step
+        async def answer(self, ev: StartEvent) -> StopEvent:
+            return StopEvent(result=(await model.acomplete("Answer.")).text)
+
+    class TypedProgram(Workflow):
+        @step
+        async def answer(self, ev: Typed) -> StopEvent:
+            return StopEvent(result=(await model.acomplete("Answer.")).text)
+
+    model = agents.Model(model="support-model", says=ANSWERED)
+    earlier = [ChatMessage("Hi", role="user"), ChatMessage("Hello!", role="assistant")]
+    asked = [ChatMessage(ASKED, role="user")]
+
+    async def turns() -> None:
+        support = agents.agent("support", ANSWERED)
+        await support.run(user_msg=asked[0], chat_history=earlier)
+        await support.run(chat_history=earlier + asked)
+        await Program().run(question=ASKED, tries=3)
+        await TypedProgram().run(start_event=Typed(tries=3, question=ASKED))
+
+    asyncio.run(turns())
+    model.chat([ChatMessage("You help.", role="system"), *earlier, *asked])
+    assert [(run.user_input_preview, run.final_output_preview) for run in platform.runs_of()] == [(ASKED, ANSWERED)] * 5
+
+
+def test_a_long_or_typed_answer_is_kept_whole(platform, monkeypatch):
+    run = _pydantic_ai(monkeypatch)
+    from pydantic import BaseModel
+
+    class Verdict(BaseModel):
+        fine: bool
+        why: str
+
+    long = "It left on Monday. " * 40
+    run(AT_ONCE, long)
+    run(AT_ONCE, {"fine": True, "why": long}, output_type=Verdict)
+    text, typed = platform.runs_of()
+    assert text.final_output == long and long.startswith(text.final_output_preview)
+    assert json.loads(typed.final_output) == {"fine": True, "why": long}
+    assert typed.final_output.startswith(typed.final_output_preview)
+
+
+@pytest.mark.parametrize("message", [("user", ASKED), ["user", ASKED], ASKED], ids=["a pair", "a list", "a text"])
+def test_a_question_langchain_takes_in_short_form(platform, monkeypatch, message):
+    run = _langchain(monkeypatch)
+    run(AT_ONCE, [message])
+    run(AT_ONCE, message if isinstance(message, (str, tuple)) else [message])
+    assert [sent.user_input_preview for sent in platform.runs_of()] == [ASKED, ASKED]
+
+
+CHAINS = ["prompt | model", "prompt | model | parser", "model | parser", "model | parser, given messages", "looked up first",
+          "two at once", "a function", "named"]
+
+
+@pytest.mark.parametrize("how", ["invoke", "stream"])
+@pytest.mark.parametrize("shape", CHAINS)
+def test_what_a_langchain_chain_was_asked_and_answered(platform, monkeypatch, shape, how):
+    """A chain that is no agent. Its outermost step has no name of its own unless it's given one, and was left
+    out as noise. With it went the question: `model | parser` was asked what the model had answered."""
+    harness._langchain(monkeypatch)
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.output_parsers import StrOutputParser
+    from langchain_core.prompts import ChatPromptTemplate
+    from langchain_core.runnables import RunnableLambda, RunnableParallel, RunnablePassthrough
+
+    import decimalai.langchain as lc
+
+    asked, answered = 'Is "4312" on its way?\nI need it today.', 'Yes.\nIt is "on its way".'
+    model, parser = GenericFakeChatModel(messages=iter([AIMessage(answered)] * 2)), StrOutputParser()
+    prompt = ChatPromptTemplate.from_messages([("system", "You help."), ("user", "{question} {context}")])
+    variables = {"question": asked, "context": "none"}
+    looked_up = {"context": RunnableLambda(lambda _: "A page of the shop's rules. " * 20), "question": RunnablePassthrough()}
+    chain, given = {
+        "prompt | model": (prompt | model, variables),
+        "prompt | model | parser": (prompt | model | parser, variables),
+        "model | parser": (model | parser, asked),
+        "model | parser, given messages": (model | parser, [HumanMessage("Hello"), HumanMessage(asked)]),
+        "looked up first": (looked_up | prompt | model | parser, asked),
+        "two at once": (RunnableParallel(a=model | parser, b=model | parser), asked),
+        "a function": (RunnableLambda(lambda text: model.invoke(text).content), asked),
+        "named": ((model | parser).with_config(run_name="shop"), asked),
+    }[shape]
+    config = {"callbacks": [lc.CallbackHandler(agent_name="support")]}
+    chain.invoke(given, config=config) if how == "invoke" else list(chain.stream(given, config=config))
+    (run,) = platform.runs_of()
+    assert run.user_input_preview == (asked if given is not variables else json.dumps(variables))
+    assert run.final_output == (answered if shape != "two at once" else json.dumps({"a": answered, "b": answered}))
+    assert run.final_output_preview == run.final_output
+    assert run.started_at <= min(call.started_at for call in run.llm_calls)
+
+
+def test_one_plain_call_of_a_langchain_model(platform, monkeypatch):
+    harness._langchain(monkeypatch)
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    import decimalai.langchain as lc
+
+    GenericFakeChatModel(messages=iter([AIMessage(ANSWERED)])).invoke(ASKED, config={"callbacks": [lc.CallbackHandler(agent_name="support")]})
+    assert [run.user_input_preview for run in platform.runs_of()] == [ASKED]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="asyncio.TaskGroup is new in 3.11")
+def test_agents_adk_runs_side_by_side_know_who_asked(platform, monkeypatch):
+    """One server, two customers at once, and the same agent offered as a tool to both."""
+    import decimalai.adk as adk
+
+    run = _adk(monkeypatch)
+    plugin = adk.DecimalAIPlugin(agent_name="support")
+    turns = [threading.Thread(target=run, args=(ASKS, plugin)) for _ in range(4)]
+    for turn in turns:
+        turn.start()
+    for turn in turns:
+        turn.join()
+    askers = [str(sent.id) for sent in platform.runs_of()]
+    assert sorted(sent.parent_trace_id for sent in platform.runs_of("digger")) == sorted(askers) and len(askers) == 4

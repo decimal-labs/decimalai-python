@@ -712,6 +712,11 @@ _live_runs_lock = threading.Lock()
 _PENDING_ROUTING_WAIT_S = 3.0
 
 
+#: The invocation whose tool is running in this context. An agent offered as a tool (ADK's
+#: `AgentTool`) runs in an invocation of its own, with the plugins of the one that asks.
+_ASKED_BY: "ContextVar[Optional[str]]" = ContextVar("decimalai_adk_asked_by", default=None)
+
+
 def _live_run(run_key: Optional[str]) -> Optional["_RunState"]:
     if not run_key:
         return None
@@ -936,6 +941,15 @@ def _plugin_class() -> Any:
             if output and span.output_preview is None:
                 span.output_preview = output[:500]
 
+        @staticmethod
+        def _note_failure(state: _RunState, error: BaseException) -> None:
+            """A model or an agent failed, which fails the run, unless a tool is running:
+            then it is a helper's, and what the tool says of it is up to the agent."""
+            if state.pending_tools:
+                return
+            state.status = Status.ERROR
+            state.error_message = exception_message(error)
+
         def _close_open_spans(self, state: _RunState) -> None:
             """Ship the spans of an invocation that ended abnormally.
 
@@ -968,15 +982,27 @@ def _plugin_class() -> Any:
             if not _config._is_enabled():
                 return None
             agent = getattr(invocation_context, "agent", None)
+            own_name = getattr(agent, "name", None)
+            asked_by = _live_run(_ASKED_BY.get())
+            if asked_by is not None and not asked_by.pending_tools:
+                asked_by = None
             # The DecimalAI agent the trace is filed under, unless an agent config
             # names it during the run: this plugin's label, else the agent
             # init() named (or DECIMAL_AGENT_NAME), else ADK's own agent name (a
-            # constrained Python identifier).
+            # constrained Python identifier). Those names are the asking agent's
+            # when this one runs as its tool: then it goes under its own, as a run
+            # of its own linked to the one that asked.
             from ._config import default_agent_name
-            agent_name = self.agent_name or default_agent_name(None) or getattr(agent, "name", None)
+            if asked_by is None:
+                agent_name = self.agent_name or default_agent_name(None) or own_name
+                parent_trace_id = self.parent_trace_id
+            else:
+                own_plugin = self._get_run(_ASKED_BY.get()) is None
+                agent_name = (self.agent_name if own_plugin else None) or own_name
+                parent_trace_id = (self.parent_trace_id if own_plugin else None) or str(asked_by.trace_id)
             state = _RunState(agent_name=agent_name, started_at=_now())
             state.on_trace = self.on_trace
-            state.parent_trace_id = self.parent_trace_id
+            state.parent_trace_id = parent_trace_id
             if not state.parent_trace_id:
                 # The caller's enclosing generic trace, read from the context
                 # this callback runs in. That holds for the sync entry point
@@ -987,7 +1013,7 @@ def _plugin_class() -> Any:
                 enclosing = _get_current_trace()
                 if enclosing is not None:
                     state.parent_trace_id = enclosing.get_trace_id()
-            state.root_agent_name = getattr(agent, "name", None)
+            state.root_agent_name = own_name
             state.user_input_preview = _content_to_text(
                 getattr(invocation_context, "user_content", None)
             ) or None
@@ -1095,9 +1121,7 @@ def _plugin_class() -> Any:
             if state is None:
                 return None
             self._close_agent_span(state, agent, error=error)
-            state.status = Status.ERROR
-            if not state.error_message:
-                state.error_message = exception_message(error)
+            self._note_failure(state, error)
             return None
 
         async def after_run_callback(self, *, invocation_context: Any):  # noqa: ANN001
@@ -1121,8 +1145,8 @@ def _plugin_class() -> Any:
             if state is None:
                 return None
             state.status = Status.ERROR
-            if not state.error_message:
-                state.error_message = exception_message(error)
+            state.error_message = exception_message(error)
+            state.final_output_preview = None  # what it said on the way is not an answer
             await self._complete(inv_id)
             return None
 
@@ -1266,8 +1290,7 @@ def _plugin_class() -> Any:
                 state.llm_calls.append(rec)
                 self._close_span(span, output=exception_message(error), error=True)
                 state.spans.append(span)
-            state.status = Status.ERROR
-            state.error_message = exception_message(error)
+            self._note_failure(state, error)
             return None
 
         # ── tool boundary ──────────────────────────────────
@@ -1279,6 +1302,7 @@ def _plugin_class() -> Any:
             state = self._get_run(getattr(tool_context, "invocation_id", None))
             if state is None:
                 return None
+            _ASKED_BY.set(getattr(tool_context, "invocation_id", None))
             started = _now()
             tool_name = getattr(tool, "name", None) or "tool"
             rec = ToolCallRecord(
@@ -1412,8 +1436,8 @@ def _plugin_class() -> Any:
                     "DecimalAI ADK: could not record the error of tool %r; the trace "
                     "will not carry it", getattr(tool, "name", None), exc_info=True,
                 )
-            state.status = Status.ERROR
-            state.error_message = exception_message(error)
+            # Not the run's failure: another plugin or the agent may answer for the tool,
+            # and a failure nobody answers ends the run (`on_run_error_callback`).
             return None
 
         # ── finalize (runs in executor thread) ─────────────

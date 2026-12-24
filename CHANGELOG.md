@@ -64,6 +64,37 @@ and patch releases are fixes.
   the conversation to still gives the answer. Runs stored before stay as they are.
 - OpenAI Agents SDK: an agent that can hand over to others lists their tools from its first run on. It got
   a new version whenever a conversation was handed to another one of them.
+- A run counted as failed when a tool had failed on the way, though the agent got over it and answered
+  (OpenTelemetry, with Pydantic AI and CrewAI; LangChain; LlamaIndex; Google ADK). Such runs raised the error
+  rate and never became training data. A run now fails when it ends without an answer. A failure of the
+  agent's own model still counts, also when the model was asked again.
+- A run that failed says what it was asked and why it failed, and has no answer. Depending on the framework,
+  one of these was missing, or the error text or an earlier step's output stood as the answer. A call to
+  OpenAI that failed wasn't recorded at all, so its run went under a version without a model. One gap is left:
+  the OpenAI Agents SDK with tracing only, whose Responses model doesn't record what a failed call was asked.
+- Pydantic AI, CrewAI and LlamaIndex: when the agent has another one check the question or the answer, that
+  one's question, verdict and model could be stored as the run's.
+- Google ADK: an agent offered as a tool (`AgentTool`) has a run of its own. It was filed under the agent that
+  asked when the plugin had a name, and not linked to that agent's run when it had none. It goes by its own
+  name now, as a child of the run that asked.
+- Claude Agent SDK: a run whose agent leaves something running in the background, as Claude Code does with a
+  sub-agent unless told to wait, was stored with what the agent said meanwhile ("I have asked, one moment.")
+  and without its later answer. Such a run is sent when its stream ends, with the last answer. A sub-agent's
+  calls go under the sub-agent's name, with the conversation it had, and what it wrote counts in the run's
+  tokens. A request the API refused was stored as a good answer by a model called `<synthetic>`; it is a
+  failed call.
+- Claude Agent SDK: with `init(claude_agent_sdk=True)`, a `query()` you also give to `trace_stream()`, or start
+  with `traced_query()`, was sent as two runs. It is one, under the name you give.
+- LlamaIndex agents: a run holds what the agent was asked. It held the workflow's own state. Each model call is
+  counted once, an answer over 300 characters is kept whole, and a run no longer logs two warnings.
+- LangChain chains that are no agent, such as `prompt | model`: the answer was stored as the raw message, and
+  one of plain text in quotes, with each line break as `\n`. The question of `model | parser` was what the model
+  had answered, that of a streamed chain `{"input": ""}`, and such a run began only after the model had
+  answered. A run now says what the chain was called with, when, and what it returned as text. A question given
+  as `("user", "...")` or as a plain text is stored as its text.
+- CrewAI: the answer was the start of the crew's whole result as JSON. It is what the crew answered, in full.
+- `init(openai=True)`, `init(anthropic=True)` and `init(google=True)`: a run that is one call to the model shows
+  what the person asked. It showed the start of your system prompt.
 - An agent whose framework doesn't show everything was told that parts of it had been removed or added
   though nobody had touched it. An agent traced by hand read "tool removed, traces will break" when it was
   started again and called another tool first, and Pydantic AI's read "prompt added" on every pull

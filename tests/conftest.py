@@ -109,6 +109,7 @@ OPENAI2_UNIT_TESTS = (
     "unit/test_llm_evals.py",    # litellm, through decimalai.evals
     "unit/test_prebuilt_evals.py",
     "test_llamaindex_*.py",      # llama-index-core beside llama-index-llms-openai
+    "test_a_run_is_its_own_agents.py",  # its CrewAI cases
     "test_version_floors_phase1.py",  # the extras admit what THIS environment runs
     # The native skill loaders: CrewAI and Strands are graded here, the other six in
     # openai3 (tests/conformance/environments.py:LOADER_ENVS).

@@ -77,6 +77,8 @@ import logging
 import os
 import re
 import threading
+import weakref
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import (
     Any,
@@ -87,6 +89,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Optional,
+    Set,
     Tuple,
 )
 from uuid import UUID, uuid4
@@ -136,6 +139,9 @@ def _remember_version(snapshot: Any, manifest_id: str) -> None:
 # Set by instrument(); the fallback agent_name when a wrapped stream supplies none.
 _install_agent_name: Optional[str] = None
 _query_patched = False
+# The streams a patched `query()` gave out, each with the one it reads and what it was told. Somebody
+# who passes one to `trace_stream()` traces the run themselves, so it isn't traced a second time.
+_traced_by_itself: "weakref.WeakKeyDictionary[Any, Dict[str, Any]]" = weakref.WeakKeyDictionary()
 
 
 def _now() -> datetime:
@@ -307,14 +313,64 @@ def _extract_usage(usage: Any) -> _Usage:
     )
 
 
+#: The tool an agent starts a sub-agent with, and the kind Claude Code starts when the call names none.
+_STARTS_A_SUB_AGENT = ("Agent", "Task")
+_SUB_AGENT_BY_DEFAULT = "general-purpose"
+#: The model named on a message Claude Code wrote itself: a refused request's error, a command's output.
+_NO_MODEL = "<synthetic>"
+
+
+#: What each sub-agent still at work was given, by the call that started it. In a conversation it can go
+#: on while the next question is answered, and that answer's stream then holds its turns.
+_still_at_work: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+#: Output tokens by model that a session had counted by its last result here. Claude Code counts
+#: them over the whole session: its earlier turns, in whichever process they ran.
+_session_output: "OrderedDict[str, Dict[str, int]]" = OrderedDict()
+_MOST_REMEMBERED = 1_000
+
+
+def _remember(kept: "OrderedDict[str, Any]", key: str, value: Any) -> None:
+    kept.pop(key, None)
+    kept[key] = value  # the newest is last
+    while len(kept) > _MOST_REMEMBERED:
+        kept.popitem(last=False)
+
+
+class _Conversation:
+    """What one agent of the run was told and said: the agent itself, or a sub-agent it started."""
+
+    __slots__ = ("agent_name", "model", "under", "messages", "reports")
+
+    def __init__(
+        self, agent_name: str, under: UUID, *,
+        model: Optional[str] = None, system: Any = None, asked: Any = None,
+    ):
+        self.agent_name = agent_name
+        self.model = model  # the one it was last seen on, for a request that is refused
+        self.under = under  # the step its turns hang off: the run's, or the call that started it
+        # The conversation AS RENDERED to the model, grown message by message.
+        # Snapshotted onto each LlmCallRecord.rendered_input, so a trace carries
+        # the prompt the turn actually saw rather than nothing at all.
+        self.messages: List[Dict[str, Any]] = [
+            {"role": role, "content": text} for role, text in (("system", system), ("user", asked))
+            if isinstance(text, str) and text.strip()
+        ]
+        self.reports: List[str] = []  # what came back from the background and is not read yet
+
+    def read(self) -> None:
+        """It reads on: what it was told, and with that the reports that wait for it."""
+        self.messages += [{"role": "user", "content": report} for report in self.reports]
+        self.reports.clear()
+
+
 class _RunState:
     """Per-stream trace accumulator. One ``query()`` invocation → one RunTrace."""
 
     __slots__ = (
         "trace_id", "agent_name", "parent_trace_id",
         "started_at", "ended_at", "user_input_preview", "final_output_preview", "final_output",
-        "llm_calls", "spans", "pending_tools", "transcript", "root_span",
-        "saw_turn_usage", "turns", "generated",
+        "llm_calls", "spans", "pending_tools", "main", "sub_agents", "delegated", "asked_in", "at_work",
+        "in_background", "root_span", "saw_turn_usage", "answered", "reported", "written", "cost", "turns", "generated",
         "status", "error_message", "session_id", "init_data", "options", "finalized",
         "native", "skill_calls", "config_run",
     )
@@ -345,15 +401,6 @@ class _RunState:
         # tool_use_id -> (ToolCallRecord, TraceSpan, started_at); closed by the
         # matching ToolResultBlock in the following UserMessage.
         self.pending_tools: Dict[str, Tuple[ToolCallRecord, TraceSpan, datetime]] = {}
-        # The conversation AS RENDERED to the model, grown message by message.
-        # Snapshotted onto each LlmCallRecord.rendered_input, so a trace carries
-        # the prompt the turn actually saw rather than nothing at all.
-        self.transcript: List[Dict[str, Any]] = []
-        system_prompt = _opt(options, "system_prompt")
-        if isinstance(system_prompt, str) and system_prompt.strip():
-            self.transcript.append({"role": "system", "content": system_prompt})
-        if isinstance(user_input, str) and user_input.strip():
-            self.transcript.append({"role": "user", "content": user_input})
         # The run's root span. Every LLM turn hangs off it, and every tool span
         # hangs off the turn that asked for the tool, so the waterfall shows the
         # shape of the run instead of a flat list of tool calls.
@@ -363,9 +410,27 @@ class _RunState:
             started_at=self.started_at,
             input_preview=self.user_input_preview,
         )
+        self.main = _Conversation(
+            self.agent_name, self.root_span.id, model=_opt(options, "model"),
+            system=_opt(options, "system_prompt"), asked=user_input)
+        # The sub-agents' conversations, by the id of the tool call that started each one: every
+        # message of theirs names it. `delegated` holds the ids of their model calls.
+        self.sub_agents: Dict[str, _Conversation] = {}
+        self.delegated: Set[UUID] = set()
+        # Whose conversation each tool call is part of, and the calls whose sub-agent or command is
+        # still at work. One that goes on after its call was answered is in the background: when it
+        # is over Claude Code wakes the agent, which then answers again.
+        self.asked_in: Dict[str, _Conversation] = {}
+        self.at_work: Set[str] = set()
+        self.in_background = False
         # True once any AssistantMessage reported its own per-turn usage, which
         # makes the ResultMessage's CUMULATIVE totals a double count.
         self.saw_turn_usage = False
+        self.answered = False  # a ResultMessage came, and the agent has said nothing since
+        # Each ResultMessage's usage, and the output tokens by model since the session's last one.
+        self.reported: List[_Usage] = []
+        self.written: Dict[str, int] = {}
+        self.cost: Optional[float] = None
         # message_id -> the request's (record, span, transcript entry). The CLI streams ONE
         # API request as several AssistantMessages, one per content block, all carrying
         # the request's id and its usage; see `_ingest_assistant`.
@@ -410,6 +475,10 @@ def _ingest_message(state: _RunState, message: Any) -> None:
             _ingest_user(state, message)
         elif kind == "ResultMessage":
             _ingest_result(state, message)
+        elif kind == "TaskStartedMessage":
+            _ingest_task_started(state, message)
+        elif kind == "TaskNotificationMessage":
+            _ingest_task_over(state, message)
     except Exception:
         logger.debug(
             "claude_agent_sdk: failed to ingest %s (non-fatal)",
@@ -420,6 +489,7 @@ def _ingest_message(state: _RunState, message: Any) -> None:
 def _ingest_system(state: _RunState, message: Any) -> None:
     if getattr(message, "subtype", None) != "init":
         return
+    state.main.read()  # it comes again each time Claude Code wakes the agent
     data = getattr(message, "data", None)
     if isinstance(data, dict):
         state.init_data = data
@@ -624,6 +694,58 @@ def _note_listed(state: _RunState, init: Dict[str, Any]) -> None:
         logger.debug("claude_agent_sdk: could not read the skill listing", exc_info=True)
 
 
+def _start_sub_agent(state: _RunState, call_id: str, given: Mapping[str, Any]) -> _Conversation:
+    """Open the conversation of the sub-agent that tool call ``call_id`` starts."""
+    kind = str(given.get("subagent_type") or _SUB_AGENT_BY_DEFAULT)
+    agents = _opt(state.options, "agents")
+    definition = agents.get(kind) if isinstance(agents, dict) else None
+    model = _opt(definition, "model")
+    call = state.pending_tools.get(call_id)
+    state.sub_agents[call_id] = talk = _Conversation(
+        kind, call[1].id if call else state.root_span.id, model=model if model != "inherit" else None,
+        system=_opt(definition, "prompt"), asked=given.get("prompt"))
+    _remember(_still_at_work, call_id, {"subagent_type": kind, "prompt": given.get("prompt")})
+    return talk
+
+
+def _conversation_of(state: _RunState, message: Any) -> _Conversation:
+    """Whose turn a message is: the agent's, or that of the sub-agent whose start it names."""
+    call_id = getattr(message, "parent_tool_use_id", None)
+    if not call_id:
+        return state.main
+    return state.sub_agents.get(call_id) or _start_sub_agent(state, call_id, _still_at_work.get(call_id) or {})
+
+
+def _ingest_task_started(state: _RunState, message: Any) -> None:
+    """A sub-agent or a command has started. Claude Code says here which sub-agent it is, also
+    when the call named none or was a skill's that runs in an agent of its own."""
+    data = getattr(message, "data", None) or {}
+    call_id, kind = data.get("tool_use_id"), data.get("subagent_type")
+    if data.get("is_backgrounded"):
+        state.in_background = True
+    if not call_id:
+        return
+    state.at_work.add(call_id)
+    known = state.sub_agents.get(call_id)
+    if kind and (known is None or known.agent_name != kind):
+        _start_sub_agent(state, call_id, data)
+
+
+def _ingest_task_over(state: _RunState, message: Any) -> None:
+    """A sub-agent or a command is done. Its report waits for the one that asked for it, unless
+    that one waited itself: then it is in the tool's result."""
+    call_id, report = getattr(message, "tool_use_id", None), getattr(message, "summary", None)
+    state.at_work.discard(call_id)  # type: ignore[arg-type]
+    _still_at_work.pop(call_id, None)  # type: ignore[arg-type]
+    if report and call_id not in state.pending_tools:
+        state.asked_in.get(call_id, state.main).reports.append(str(report))  # type: ignore[arg-type]
+
+
+def _note_answer(state: _RunState, text: Optional[str]) -> None:
+    state.final_output_preview = text[:500] if text else None
+    state.final_output = text[:FINAL_OUTPUT_MAX_CHARS] if text else None
+
+
 def _ingest_assistant(state: _RunState, message: Any) -> None:
     """One model REQUEST = one LlmCallRecord. Its ToolUseBlocks become tool_calls
     on the record and open TOOL spans that the following UserMessage's
@@ -636,8 +758,15 @@ def _ingest_assistant(state: _RunState, message: Any) -> None:
     each frame as a call recorded a two-request run as five calls with the input
     and cache tokens repeated per frame. Frames that share an id are folded into
     the call the first one opened; a frame with no id is its own call, as before.
+
+    A request the API refused arrives as a message of Claude Code's own: ``error`` says
+    what kind of refusal, the text why.
     """
+    talk = _conversation_of(state, message)
+    if talk is state.main:
+        state.answered = False
     model = getattr(message, "model", None)
+    refused = getattr(message, "error", None)
     content = getattr(message, "content", None) or []
     text_parts: List[str] = []
     tool_uses: List[Tuple[Optional[str], Optional[str], Any]] = []
@@ -659,6 +788,15 @@ def _ingest_assistant(state: _RunState, message: Any) -> None:
             thought = getattr(block, "thinking", None)
             generated += len(thought) if isinstance(thought, str) else 0
 
+    if model and model != _NO_MODEL:
+        talk.model = str(model)
+    elif refused:
+        model = talk.model or state.main.model or state.init_data.get("model")
+    elif model:  # no model was asked: Claude Code answered by itself, a slash command for one
+        if talk is state.main and text_parts:
+            _note_answer(state, "\n".join(text_parts))
+        return
+
     turn_usage = _extract_usage(getattr(message, "usage", None))
     mid = getattr(message, "message_id", None)
     turn = state.turns.get(mid) if isinstance(mid, str) and mid else None
@@ -671,12 +809,12 @@ def _ingest_assistant(state: _RunState, message: Any) -> None:
             if value is not None and (getattr(rec, field) is None or value > getattr(rec, field)):
                 setattr(rec, field, value)
         state.generated[rec.id] = state.generated.get(rec.id, 0) + generated
-        _add_to_turn(state, rec, llm_span, turn_entry, text_parts, tool_uses)
+        _add_to_turn(state, talk, rec, llm_span, turn_entry, text_parts, tool_uses)
         return
 
     started = _now()
-    # What this turn was shown: everything on the transcript BEFORE it.
-    rendered_input = [dict(entry) for entry in state.transcript]
+    # What this turn was shown: everything in its conversation BEFORE it.
+    rendered_input = [dict(entry) for entry in talk.messages]
     # Per-turn usage. The CLI reports usage on every assistant frame, so each
     # model turn can carry its own token counts; ResultMessage.usage is the
     # run TOTAL and is only a fallback (see _ingest_result).
@@ -688,10 +826,11 @@ def _ingest_assistant(state: _RunState, message: Any) -> None:
     if turn_usage.input_tokens is not None or turn_usage.output_tokens is not None:
         state.saw_turn_usage = True
 
-    # One span per model turn, hung off the run root, sharing the LLM call's
-    # span_id so the call and the span are the same node in the waterfall.
+    # One span per model turn, hung off the run root (a sub-agent's off the call that
+    # started it), sharing the LLM call's span_id so the call and the span are the same
+    # node in the waterfall.
     llm_span = TraceSpan(
-        parent_span_id=state.root_span.id,
+        parent_span_id=talk.under,
         span_type=SpanType.LLM,
         name=str(model) if model else "llm",
         started_at=started,
@@ -700,7 +839,7 @@ def _ingest_assistant(state: _RunState, message: Any) -> None:
     )
     rec = LlmCallRecord(
         span_id=llm_span.id,
-        agent_name=state.agent_name,
+        agent_name=talk.agent_name,
         call_role=CallRole.RESPONDER,
         provider="anthropic",
         model_name=str(model) if model else None,
@@ -715,18 +854,30 @@ def _ingest_assistant(state: _RunState, message: Any) -> None:
         started_at=started,
         ended_at=started,
     )
-    turn_entry: Dict[str, Any] = {"role": "assistant", "content": ""}
-    state.transcript.append(turn_entry)
     state.spans.append(llm_span)
     state.llm_calls.append(rec)
+    if talk is not state.main:
+        state.delegated.add(rec.id)
+    if refused:
+        why = "\n".join(text_parts) or str(refused)
+        rec.status = llm_span.status = Status.ERROR
+        rec.finish_reason = FinishReason.ERROR
+        rec.output = {"error": why}
+        llm_span.output_preview = _preview(why)
+        if talk is state.main:  # the ResultMessage has the last word
+            state.status, state.error_message = Status.ERROR, why
+        return
+    turn_entry: Dict[str, Any] = {"role": "assistant", "content": ""}
+    talk.messages.append(turn_entry)
     state.generated[rec.id] = generated
     if isinstance(mid, str) and mid:
         state.turns[mid] = (rec, llm_span, turn_entry)
-    _add_to_turn(state, rec, llm_span, turn_entry, text_parts, tool_uses)
+    _add_to_turn(state, talk, rec, llm_span, turn_entry, text_parts, tool_uses)
 
 
 def _add_to_turn(
     state: _RunState,
+    talk: _Conversation,
     rec: LlmCallRecord,
     llm_span: TraceSpan,
     turn_entry: Dict[str, Any],
@@ -734,16 +885,16 @@ def _add_to_turn(
     tool_uses: List[Tuple[Optional[str], Optional[str], Any]],
 ) -> None:
     """Fold one frame's text and tool uses into the request's call, span and
-    transcript entry."""
+    entry in its conversation."""
     if text_parts:
         text = "\n".join(p for p in [turn_entry.get("content") or "", *text_parts] if p).strip()
         turn_entry["content"] = text
         if text:
             rec.output = {"role": "assistant", "content": text}
             llm_span.output_preview = _preview(text)
-            # Last assistant text seen so far; ResultMessage.result overrides at finalize.
-            state.final_output_preview = text[:500]
-            state.final_output = text[:FINAL_OUTPUT_MAX_CHARS]
+            # The agent's last text so far; ResultMessage.result overrides at finalize.
+            if talk is state.main:
+                _note_answer(state, text)
     if tool_uses:
         # A request that asks for tools is planning; a pure-text request is responding.
         rec.call_role = CallRole.PLANNER
@@ -770,12 +921,15 @@ def _add_to_turn(
             started_at=_now(),
             input_preview=_preview(tinput),
         )
+        state.spans.append(span)
         if tid:
             state.pending_tools[tid] = (tc, span, _now())
+            state.asked_in[tid] = talk
+            if name in _STARTS_A_SUB_AGENT and isinstance(tinput, dict):
+                _start_sub_agent(state, tid, tinput)
         else:
             # No id to match a result against — close the span now.
             span.ended_at = _now()
-            state.spans.append(span)
 
 
 def _ingest_user(state: _RunState, message: Any) -> None:
@@ -789,6 +943,7 @@ def _ingest_user(state: _RunState, message: Any) -> None:
             _note_skill_delivery(state, text)
     if not isinstance(content, list):
         return
+    talk = _conversation_of(state, message)
     for block in content:
         if type(block).__name__ != "ToolResultBlock":
             continue
@@ -816,29 +971,56 @@ def _ingest_user(state: _RunState, message: Any) -> None:
         if is_error:
             tc.status = Status.ERROR
             span.status = Status.ERROR
-        # The requesting model turn owns this tool, so its span has to cover it —
-        # otherwise the child outlives the parent in the waterfall.
-        for candidate in state.spans:
-            if candidate.id == span.parent_span_id:
-                if candidate.ended_at is None or candidate.ended_at < ended:
-                    candidate.ended_at = ended
-                break
         # The result goes back to the model as a user turn (Anthropic wire
         # shape), so the NEXT turn's rendered_input must contain it.
-        state.transcript.append({
+        talk.messages.append({
             "role": "user",
             "content": _text_content(result_content),
             "tool_use_id": tuid,
             **({"is_error": True} if is_error else {}),
         })
-        state.spans.append(span)
+        if tuid in state.at_work:  # answered, and it goes on
+            state.in_background = True
+    talk.read()
 
 
-def _share_out(state: _RunState, remainder: int) -> None:
-    """Add ``remainder`` output tokens across the calls, weighted by what each
+def _model_key(name: Any) -> str:
+    """A model's name without its build date and without Claude Code's context mark (``[1m]``)."""
+    return re.sub(r"-\d{8}$", "", str(name).split("[")[0])
+
+
+def _note_output_by_model(state: _RunState, message: Any) -> None:
+    """Add what each model wrote since the session's last result: ``usage`` counts the agent's own
+    requests, ``model_usage`` the sub-agents' too."""
+    used, session = getattr(message, "model_usage", None), getattr(message, "session_id", None)
+    if not isinstance(used, dict) or not isinstance(session, str):
+        return
+    before = _session_output.get(session)
+    now: Dict[str, int] = {}
+    for model, counts in used.items():  # one model comes twice, with the context mark and without
+        now[_model_key(model)] = now.get(_model_key(model), 0) + int((counts or {}).get("outputTokens") or 0)
+    _remember(_session_output, session, now)
+    if before is None and (_opt(state.options, "resume") or _opt(state.options, "continue_conversation")):
+        return  # a session begun elsewhere: this turn's part of its count is not known
+    for model, count in now.items():
+        since = count - (before or {}).get(model, 0)
+        state.written[model] = state.written.get(model, 0) + max(0, since)
+
+
+def _reported(state: _RunState, field: str) -> Optional[int]:
+    """One usage field over the run's results; None when none reported it."""
+    known = [value for value in (getattr(usage, field) for usage in state.reported) if value is not None]
+    return sum(known) if known else None
+
+
+def _own_calls(state: _RunState) -> List[LlmCallRecord]:
+    return [call for call in state.llm_calls if call.id not in state.delegated]
+
+
+def _share_out(state: _RunState, calls: List[LlmCallRecord], remainder: int) -> None:
+    """Add ``remainder`` output tokens across ``calls``, weighted by what each
     request generated (evenly when nothing was measured), in whole tokens that sum
     to exactly ``remainder``."""
-    calls = state.llm_calls
     weights = [state.generated.get(c.id, 0) for c in calls]
     if sum(weights) <= 0:
         weights = [1] * len(calls)
@@ -855,28 +1037,39 @@ def _share_out(state: _RunState, remainder: int) -> None:
 
 
 def _ingest_result(state: _RunState, message: Any) -> None:
-    state.ended_at = _now()
+    """The agent's turn is over. A run holds several when work went on in the background: the last decides."""
+    state.ended_at, state.answered = _now(), True
     if state.session_id is None:
         state.session_id = getattr(message, "session_id", None)
     result_text = getattr(message, "result", None)
-    if isinstance(result_text, str) and result_text:
-        state.final_output_preview = result_text[:500]
-        state.final_output = result_text[:FINAL_OUTPUT_MAX_CHARS]
+    result_text = result_text if isinstance(result_text, str) and result_text else None
     if getattr(message, "is_error", False):
+        # Which error the run ended on: what the CLI says of it, else the kind ("error_max_turns", ...).
+        # A refused request has the kind "success" and says why in the result's text.
+        errors, kind = getattr(message, "errors", None), getattr(message, "subtype", None)
+        said = "; ".join(str(error) for error in errors) if isinstance(errors, list) else ""
+        detail = said or (kind if isinstance(kind, str) and kind != "success" else None) or _preview(result_text)
         state.status = Status.ERROR
-        if state.error_message is None:
-            # Which error the run ended on: the CLI's subtype ("error_max_turns", ...), else its text.
-            subtype = getattr(message, "subtype", None)
-            detail = subtype if isinstance(subtype, str) and subtype else _preview(result_text)
-            state.error_message = f"the Claude Agent SDK run ended in an error: {detail or 'no detail given'}"
-    if not state.llm_calls:
+        state.error_message = f"the Claude Agent SDK run ended in an error: {detail or 'no detail given'}"
+        _note_answer(state, None)
+    else:
+        state.status, state.error_message = Status.SUCCESS, None
+        if result_text:
+            _note_answer(state, result_text)
+    state.reported.append(_extract_usage(getattr(message, "usage", None)))
+    _note_output_by_model(state, message)
+    state.cost = getattr(message, "total_cost_usd", None)
+    if not state.in_background:
+        _spread_usage(state)
+
+
+def _spread_usage(state: _RunState) -> None:
+    """Put the results' totals on the model calls they are the totals of. Safe to repeat."""
+    if not (state.reported and state.llm_calls):
         return
-
-    run_usage = _extract_usage(getattr(message, "usage", None))
-    inp, out = run_usage.input_tokens, run_usage.output_tokens
-    cost = getattr(message, "total_cost_usd", None)
-
+    run_usage, own, cost = state.reported[-1], _own_calls(state), state.cost
     if not state.saw_turn_usage:
+        inp, out = run_usage.input_tokens, run_usage.output_tokens
         # Nothing reported per-turn usage, so the run totals are all there is:
         # attach them to the final LLM call, as this adapter always has.
         last = state.llm_calls[-1]
@@ -910,8 +1103,9 @@ def _ingest_result(state: _RunState, message: Any) -> None:
     # call on top of that call's own tokens would count the run twice. Keep the
     # per-turn numbers, and only fill a turn the CLI left blank with whatever
     # the totals have not already accounted for.
-    known_in = sum(c.input_tokens or 0 for c in state.llm_calls)
-    for call in state.llm_calls:
+    inp, out = _reported(state, "input_tokens"), _reported(state, "output_tokens")
+    known_in = sum(c.input_tokens or 0 for c in own)
+    for call in own:
         if call.input_tokens is None and inp is not None and inp > known_in:
             call.input_tokens = inp - known_in
             known_in = inp
@@ -922,9 +1116,16 @@ def _ingest_result(state: _RunState, message: Any) -> None:
     # the part of it the frames do not account for is shared across the requests by how
     # much each one generated. The split between requests is an estimate; the sum is
     # the provider's.
-    known_out = sum(c.output_tokens or 0 for c in state.llm_calls)
+    known_out = sum(c.output_tokens or 0 for c in own)
     if out is not None and out > known_out:
-        _share_out(state, out - known_out)
+        _share_out(state, own, out - known_out)
+    # The sub-agents' part: what their model wrote beyond the agent's own requests.
+    for model, count in state.written.items():
+        on_it = [c for c in state.llm_calls if _model_key(c.model_name) == model]
+        theirs = [c for c in on_it if c.id in state.delegated]
+        left = count - sum(c.output_tokens or 0 for c in on_it)
+        if theirs and left > 0:
+            _share_out(state, theirs, left)
 
     # The cache counts are deliberately NOT redistributed the same way. They
     # arrive on the SAME usage object as input_tokens on every assistant frame,
@@ -1069,19 +1270,28 @@ def _closed_spans(state: _RunState) -> List[TraceSpan]:
     broke out early) leaves its span open; a span with no ``ended_at`` renders
     as a zero-width bar, which reads as "this step never happened" rather than
     "this step never finished".
+
+    A step lasts at least as long as the steps under it, or the child outlives the parent
+    in the waterfall: a tool the turn that asked for it, a sub-agent's turns its start.
     """
     ended = state.ended_at or _now()
     root = state.root_span
     root.ended_at = ended
     root.status = state.status
     if root.output_preview is None:
-        root.output_preview = _preview(state.final_output_preview)
+        root.output_preview = _preview(state.final_output_preview or state.error_message)
     spans = [root, *state.spans]
+    by_id = {span.id: span for span in spans}
     for span in spans:
         if span.ended_at is None:
             span.ended_at = ended
         if span.started_at is None:
             span.started_at = state.started_at
+    for span in spans:
+        over = by_id.get(span.parent_span_id) if span.parent_span_id else None
+        while over is not None and over.ended_at < span.ended_at:
+            over.ended_at = span.ended_at
+            over = by_id.get(over.parent_span_id) if over.parent_span_id else None
     return spans
 
 
@@ -1099,6 +1309,8 @@ def _finalize(state: _RunState) -> None:
     if not _config._is_enabled():
         return
 
+    if state.in_background:  # none of its results was sure to be the last
+        _spread_usage(state)
     manifest_id = _maybe_register_manifest(state)
     try:
         spans = _closed_spans(state)
@@ -1214,6 +1426,14 @@ async def trace_stream(
         options: The ``ClaudeAgentOptions`` used for the run — read for manifest
             extraction (model / system_prompt / allowed_tools / agents).
     """
+    try:
+        traced = _traced_by_itself.pop(stream, None)
+    except TypeError:  # it can't be remembered, so it is none of those
+        traced = None
+    if traced is not None:
+        stream = traced["stream"]
+        user_input = user_input or traced["user_input"]
+        options = traced["options"] if options is None else options
     state = _RunState(
         agent_name=agent_name, parent_trace_id=parent_trace_id,
         user_input=user_input, options=options,
@@ -1224,15 +1444,21 @@ async def trace_stream(
     try:
         async for message in stream:
             _ingest_message(state, message)
-            if type(message).__name__ == "ResultMessage":
+            # With something in the background the agent may answer again: then the run is
+            # over when its stream is.
+            if type(message).__name__ == "ResultMessage" and not state.in_background:
                 await _finalize_off_loop(state)
             yield message
+        if not state.finalized:
+            await _finalize_off_loop(state)
     except BaseException as exc:
-        # A real error from the run (not a clean early break) → mark the trace.
-        if not isinstance(exc, GeneratorExit):
+        # A real error from the run → mark the trace. Not so a clean early break, or whatever ends
+        # the wait for the background once the agent has answered.
+        if not isinstance(exc, GeneratorExit) and not state.answered:
             state.status = Status.ERROR
             if state.error_message is None:
                 state.error_message = f"{type(exc).__name__}: {exc}"
+            _note_answer(state, None)
         raise
     finally:
         # Fallback for any path that didn't see a ResultMessage (exception,
@@ -1309,12 +1535,10 @@ def instrument(agent_name: Optional[str] = None) -> None:
         prompt = kwargs.get("prompt")
         if prompt is None and args:
             prompt = args[0]
-        return trace_stream(
-            stream,
-            agent_name=_install_agent_name,
-            user_input=prompt if isinstance(prompt, str) else None,
-            options=kwargs.get("options"),
-        )
+        told = {"user_input": prompt if isinstance(prompt, str) else None, "options": kwargs.get("options")}
+        traced = trace_stream(stream, agent_name=_install_agent_name, **told)
+        _traced_by_itself[traced] = {"stream": stream, **told}
+        return traced
 
     patched_query.__decimalai_original__ = original_query  # type: ignore[attr-defined]
     claude_agent_sdk.query = patched_query  # type: ignore[assignment]

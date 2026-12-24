@@ -104,6 +104,7 @@ def body_of(skill_md: bytes) -> str:
 #: Each framework's own test module -> the native loader it exercises (its LOADER_ENVS name).
 _FRAMEWORK_OF_MODULE = {
     "test_claude_agent_sdk_native": "claude-agent-sdk",
+    "test_claude_agent_sdk_runs": "claude-agent-sdk",
     "test_adk_native": "google-adk",
     "test_crewai_native": "crewai",
     "test_openai_agents_native": "openai-agents",

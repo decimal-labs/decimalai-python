@@ -62,6 +62,14 @@ def text_block(text: str) -> dict:
     return {"type": "text", "text": text}
 
 
+class Refused(Exception):
+    """Raised while deciding: the API refuses the request, with this status and error."""
+
+    def __init__(self, status: int, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.status, self.kind = status, kind
+
+
 class Stub:
     def __init__(self, steps: List[Step], final_text: str = "DONE") -> None:
         self.steps = steps
@@ -123,7 +131,11 @@ class Stub:
                 if not path.endswith("/v1/messages"):
                     return self._json(404, {"type": "error",
                                             "error": {"type": "not_found_error", "message": "stub"}})
-                blocks, stop = stub.decide(body)
+                try:
+                    blocks, stop = stub.decide(body)
+                except Refused as no:
+                    return self._json(no.status, {"type": "error",
+                                                  "error": {"type": no.kind, "message": str(no)}})
                 msg = {
                     "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant",
                     "model": body.get("model", "stub-model"), "content": blocks,

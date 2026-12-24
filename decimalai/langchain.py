@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 from uuid import UUID, uuid4
 
+from ._error_message import exception_message
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 
 # The one module-level framework import in this file, and it is deliberate: a base
@@ -45,8 +46,10 @@ from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 # in the callback manager, and traces are byte-identical either way.
 try:  # pragma: no cover - import shape depends on the installed extras
     from langchain_core.callbacks import BaseCallbackHandler as _CallbackBase
+    from langchain_core.messages import BaseMessage as _Message
 except Exception:  # noqa: BLE001 - any import failure means "not installed"
     _CallbackBase = object  # type: ignore[assignment,misc]
+    _Message = type("_Message", (), {})  # type: ignore[assignment,misc]
 
 from ._usage import anthropic_cache_split
 from .integrations._lc_compat import (
@@ -68,7 +71,13 @@ from .schema.manifest import (
     add_tools,
     known_agent,
 )
-from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
+from .schema.trace import (
+    FINAL_OUTPUT_MAX_CHARS,
+    LlmCallRecord,
+    RunTrace,
+    ToolCallRecord,
+    TraceSpan,
+)
 
 logger = logging.getLogger("decimalai.langchain")
 
@@ -349,6 +358,21 @@ def _step_of(metadata: Optional[Dict[str, Any]]) -> str:
 
 #: The steps that ``create_agent`` makes of a middleware's hooks, and ``create_react_agent`` of its two.
 _HOOKS = (".before_agent", ".before_model", ".after_model", ".after_agent", "pre_model_hook", "post_model_hook")
+
+
+def _is_got_over(state: "_RunState", run_id: UUID) -> bool:
+    """Whether what failed as ``run_id`` leaves the agent's run standing: a tool, what one ran, or
+    what a middleware asked in a hook of its own. A failure that ends the run fails the steps above it too.
+    """
+    if _is_inside_a_tool(state, run_id):
+        return True
+    for _ in range(1000):
+        run_id = state.member_ids.get(run_id)
+        if run_id is None:
+            return False
+        if run_id in state.spans and state.spans[run_id].name.endswith(_HOOKS):
+            return True
+    return False
 
 
 def _asked_by_a_middleware(metadata: Optional[Dict[str, Any]]) -> bool:
@@ -1352,7 +1376,8 @@ class _RunState:
         "detected_agent_name", "trace_id", "spans", "llm_calls", "tool_calls",
         "tool_requests",
         "span_stack", "trace_started_at", "user_input_preview",
-        "final_output_preview", "seen_tools", "seen_model", "seen_prompts",
+        "final_output_preview", "final_output", "error_message",
+        "seen_tools", "seen_model", "seen_prompts",
         "seen_output_contract", "offered_tools", "own_call", "own_step", "config_template",
         "streaming_buffers", "active_skills",
         "skills_offered_in_prompt", "skills_loaded_by_agent", "skills_delivered",
@@ -1453,6 +1478,8 @@ class _RunState:
         self.trace_started_at: Optional[datetime] = None
         self.user_input_preview: Optional[str] = None
         self.final_output_preview: Optional[str] = None
+        self.final_output: Optional[str] = None  # the whole answer; the preview is its start
+        self.error_message: Optional[str] = None
         # Manifest auto-detection accumulators
         self.seen_tools: Dict[str, Dict[str, Any]] = {}  # name -> {schema, ...}
         self.seen_model: Optional[Dict[str, Any]] = None
@@ -1962,6 +1989,12 @@ class CallbackHandler(_CallbackBase):
         # and close the run early.
         state.open_chains += 1
 
+        # The outermost step is the call that was made: what the run was asked, and when. Noise or
+        # not: in `llm | parser` the first step below it is given what the model answered.
+        if state.trace_started_at is None:
+            state.trace_started_at = datetime.now(timezone.utc)
+            state.user_input_preview = _given(inputs)
+
         self._observe_native_loader(state, name, inputs)
 
         # Skip noisy internal LangChain wrappers
@@ -1986,15 +2019,10 @@ class CallbackHandler(_CallbackBase):
             name=str(name),
             status=Status.RUNNING,
             started_at=datetime.now(timezone.utc),
-            input_preview=_preview(inputs),
+            input_preview=_given(inputs),
         )
         state.spans[span_id] = span
         state.span_stack.append(span_id)
-
-        # Capture first input as trace-level preview
-        if state.trace_started_at is None:
-            state.trace_started_at = span.started_at
-            state.user_input_preview = _preview(inputs)
 
         # Auto-detect agent_name from root chain if not explicitly set.
         # Recorded on the RUN, never written back onto `self.agent_name`:
@@ -2026,16 +2054,18 @@ class CallbackHandler(_CallbackBase):
             return
 
         span_id = run_id
+        output = _preview(outputs, FINAL_OUTPUT_MAX_CHARS)
         if span_id and span_id in state.spans:
             span = state.spans[span_id]
             span.status = Status.SUCCESS
             span.ended_at = datetime.now(timezone.utc)
-            span.output_preview = _preview(outputs)
+            span.output_preview = output[:_PREVIEW_MAX]
+        self._note_streamed_input(state, span_id, kwargs)
 
         if state.span_stack and state.span_stack[-1] == span_id:
             state.span_stack.pop()
 
-        state.final_output_preview = _preview(outputs)
+        state.final_output, state.final_output_preview = output, output[:_PREVIEW_MAX]
 
         # ── When is this run finished? ──
         #
@@ -2081,6 +2111,7 @@ class CallbackHandler(_CallbackBase):
             span.status = Status.ERROR
             span.ended_at = datetime.now(timezone.utc)
             span.output_preview = str(error)[:200]
+        self._note_streamed_input(state, span_id, kwargs)
 
         if state.span_stack and state.span_stack[-1] == span_id:
             state.span_stack.pop()
@@ -2093,7 +2124,21 @@ class CallbackHandler(_CallbackBase):
         # one that does not get one.
         state.open_chains = max(0, state.open_chains - 1)
         if parent_run_id is None or state.open_chains == 0:
+            # There is no answer. What was kept so far is the output of the last step that went well.
+            state.final_output = state.final_output_preview = None
+            state.error_message = exception_message(error)
             self._close_run(state)
+
+    @staticmethod
+    def _note_streamed_input(state: _RunState, run_id: Optional[UUID], ending: Dict[str, Any]) -> None:
+        """A streamed step says what it was given when it ends, as ``inputs``."""
+        if ending.get("inputs") is None:
+            return
+        given = _given(ending["inputs"])
+        if run_id in state.spans:
+            state.spans[run_id].input_preview = given
+        if run_id == state.root_run_id:
+            state.user_input_preview = given
 
     def _close_run(self, state: _RunState) -> None:
         """Retire one root run: stop routing callbacks to it, then send it."""
@@ -2789,10 +2834,12 @@ class CallbackHandler(_CallbackBase):
         agent_name = self._agent_name_or_default(state)
 
         # Derive trace status from collected spans/LLM calls: if any errored,
-        # the run errored. on_chain_error/on_llm_error mark these ERROR.
+        # the run errored, unless the agent was told and went on.
+        # on_chain_error/on_llm_error mark these ERROR.
         trace_status = Status.SUCCESS
-        if any(s.status == Status.ERROR for s in state.spans.values()) or any(
-            lc.status == Status.ERROR for lc in state.llm_calls.values()
+        if any(
+            step.status == Status.ERROR and not _is_got_over(state, step_id)
+            for step_id, step in (*state.spans.items(), *state.llm_calls.items())
         ):
             trace_status = Status.ERROR
 
@@ -2809,6 +2856,8 @@ class CallbackHandler(_CallbackBase):
             ended_at=datetime.now(timezone.utc),
             user_input_preview=state.user_input_preview,
             final_output_preview=state.final_output_preview,
+            final_output=state.final_output or None,
+            error_message=state.error_message,
             spans=self._spans_with_prompt_record(state),
             llm_calls=list(state.llm_calls.values()),
             active_skills=active_skills_list,
@@ -3311,7 +3360,17 @@ def _turn_tracing_on() -> None:
 _REASONING_BLOCKS = frozenset({"thinking", "redacted_thinking", "reasoning", "reasoning_content"})
 
 
-def _preview(obj: Any, max_len: int = 2000) -> str:
+_PREVIEW_MAX = 2000
+
+
+def _given(inputs: Any) -> Optional[str]:
+    """What a step was given, as text. None at the start of a streamed one: it is told ``{"input": ""}``."""
+    if isinstance(inputs, dict) and list(inputs) == ["input"] and isinstance(inputs["input"], str) and not inputs["input"]:
+        return None
+    return _preview(inputs)
+
+
+def _preview(obj: Any, max_len: int = _PREVIEW_MAX) -> str:
     """Create a JSON-friendly preview string from any LangChain object.
 
     Why this exists: prior versions used `str(obj)`, which for LangChain
@@ -3320,9 +3379,10 @@ def _preview(obj: Any, max_len: int = 2000) -> str:
     no way to pretty-print that because it's not valid JSON.
 
     Strategy:
-      1. If the value is a dict containing 'messages' (the typical
-         LangChain/LangGraph callback shape), extract the latest message's
-         content text — that's what the user actually wants to read.
+      1. If the value is a text, that. If it is a message, a list of them or a dict
+         containing 'messages' (the typical LangChain/LangGraph callback shape),
+         extract the latest message's content text — that's what the user actually
+         wants to read.
       2. Otherwise, try JSON serialization with a permissive default that
          coerces unknown objects via their ``dict()`` / ``__dict__`` / repr.
       3. As a last resort, fall back to ``str(obj)``.
@@ -3334,12 +3394,19 @@ def _preview(obj: Any, max_len: int = 2000) -> str:
 
     if obj is None:
         return ""
+    if isinstance(obj, str):  # what a chain of plain texts takes and gives
+        return obj[:max_len]
 
-    # Shape: {"messages": [...]} → return the latest message's readable content
-    if isinstance(obj, dict) and isinstance(obj.get("messages"), list) and obj["messages"]:
-        last = obj["messages"][-1]
+    # Shape: {"messages": [...]} → return the latest message's readable content. So for the
+    # messages a chain was given, and the one a model answered it with.
+    talk = obj.get("messages") if isinstance(obj, dict) else obj
+    last = talk[-1] if isinstance(talk, list) and talk else talk
+    if (isinstance(obj, dict) and talk) or isinstance(last, _Message):
+        # LangGraph takes a message as a (role, text) pair too, and as the text alone
+        if isinstance(last, (list, tuple)) and len(last) == 2 and isinstance(last[0], str):
+            last = last[1]
         # LangChain BaseMessage has .content; dict messages have ["content"]
-        content = getattr(last, "content", None)
+        content = last if isinstance(last, str) else getattr(last, "content", None)
         if content is None and isinstance(last, dict):
             content = last.get("content")
         if content is not None:

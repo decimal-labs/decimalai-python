@@ -27,7 +27,8 @@ C7          the same agent run twice does not mint a second manifest version
 C7b         a degenerate run does not fabricate a manifest change
 C8          skills rail: routing_id, offered names, and the prompt agrees
 C9          N concurrent runs produce N uncontaminated traces
-C10         a failing run produces exactly ONE trace, marked errored
+C10         a failing run produces exactly ONE trace, marked errored, that says why it failed and has no answer
+C10b        a failing run says what it was asked
 C11         a run writes nothing into the working directory
 C12         when the adapter cannot do what was asked, it says so
 C13         nothing is recorded as activated that the model did not ask for
@@ -718,7 +719,7 @@ def c9_isolation(obs: Observation) -> Result:
 
 
 def c10_error_path(obs: Observation) -> Result:
-    """A failing run produces exactly ONE trace, marked errored."""
+    """A failing run produces exactly ONE trace, marked errored, that says why and gives no answer."""
     item, title = "C10", "error_path"
     phase = obs.phases["error"]
     traces = phase.attempted
@@ -728,14 +729,33 @@ def c10_error_path(obs: Observation) -> Result:
             f"a failing run produced {len(traces)} trace(s); exactly 1 is the contract "
             f"(0 = the failure is invisible, >1 = the same failure is double-counted)",
         )
-    status = traces[0].get("status")
-    if status != "error":
-        return _fail(
-            item, title,
-            f"the failing run's trace is status={status!r} — a failed run recorded as a "
-            f"success is worse than no trace",
+    (trace,) = traces
+    problems: List[str] = []
+    if trace.get("status") != "error":
+        problems.append(
+            f"the failing run's trace is status={trace.get('status')!r} — a failed run recorded as a "
+            f"success is worse than no trace"
         )
-    return _pass(item, title, "one trace, status=error")
+    if not trace.get("error_message"):
+        problems.append("it says nothing of why the run failed (no error_message)")
+    answer = trace.get("final_output") or trace.get("final_output_preview")
+    if answer:
+        problems.append(f"it has an answer: {answer[:80]!r}")
+    if problems:
+        return _fail(item, title, _summarize(problems))
+    return _pass(item, title, "one trace, status=error, with the reason")
+
+
+def c10b_error_question(obs: Observation) -> Result:
+    """A failing run says what it was asked: the first thing somebody who looks into it wants to know."""
+    item, title = "C10b", "error_question"
+    phase = obs.phases["error"]
+    asked = (phase.ctxs or [obs.ctx])[0].prompt_sentinel
+    silent = [trace.get("user_input_preview") for trace in phase.attempted
+              if asked not in (trace.get("user_input_preview") or "")]
+    if silent or not phase.attempted:
+        return _fail(item, title, f"the failing run's trace does not say what was asked: {silent or 'no trace'}")
+    return _pass(item, title, "the failing run's trace carries the question")
 
 
 def c11_no_side_effects(obs: Observation) -> Result:
@@ -2187,6 +2207,7 @@ ITEMS: Dict[str, Callable[[Observation], Result]] = {
     "C19": c19_conversation_routed,
     "C9": c9_isolation,
     "C10": c10_error_path,
+    "C10b": c10b_error_question,
     "C11": c11_no_side_effects,
     "C12": c12_loud_failure,
     "C13": c13_skills_activation,

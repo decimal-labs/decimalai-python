@@ -235,6 +235,21 @@ def test_a_run_that_failed_says_whose_model_failed(world, fails):
     assert f"no model for the {fails.lower()}" in run.error_message
 
 
+@pytest.mark.parametrize("configured", [True, False], ids=["agent_config()", "tracing only"])
+def test_a_run_whose_model_is_down_says_what_was_asked(world, configured):
+    """With tracing only, the Responses model leaves nothing to read it from: the Agents SDK puts a request's
+    input on its span once it is answered. If that case fails here, the SDK has begun to do it sooner: grade
+    the conformance suite's C10b on this driver again (`failed_call_holds_its_input`)."""
+    world.openai.fails = "SUPPORT"
+    instructions = oa.agent_config("support").instructions if configured else None
+    world.starts()
+    with pytest.raises(openai.BadRequestError):
+        world.run(world.support(instructions=instructions))
+    (run,) = world.runs
+    assert run.status.value == "error"
+    assert run.user_input_preview == (QUESTION if configured or world.api == "chat" else None)
+
+
 def test_an_agent_run_inside_the_apps_own_step_is_the_agent(world):
     """An app can wrap what it does in spans of its own, a function's included."""
     world.starts()

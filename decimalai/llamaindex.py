@@ -53,6 +53,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID, uuid4
 
 from ._usage import anthropic_cache_split
+from .schema.trace import FINAL_OUTPUT_MAX_CHARS
 
 logger = logging.getLogger("decimalai.llamaindex")
 
@@ -252,6 +253,17 @@ class DecimalSpanHandler:
         """
         return self._spans
 
+    def capture_propagation_context(self) -> Dict[str, Any]:
+        """What another process would need to go on with this trace: nothing here does.
+
+        The dispatcher asks every handler each time a workflow starts, which every agent of
+        LlamaIndex is, and warns with a traceback about one that has no such method.
+        """
+        return {}
+
+    def restore_propagation_context(self, context: Dict[str, Any]) -> None:
+        """The other half of :meth:`capture_propagation_context`."""
+
     def close(self) -> None:
         """Dispatcher shutdown hook — ship any tree still awaiting a stream.
 
@@ -297,17 +309,26 @@ class DecimalSpanHandler:
             else:
                 parent_span_id = self._llm_stream_running_here()
 
+        name = _get_span_name(instance, bound_args, span_id=id_)
+        span_type = _classify_span(instance)
+        if span_type == "llm" and name.rpartition(".")[2].startswith("_"):
+            # `_prepare_chat_with_tools` only puts the request together; the call is the
+            # step after it. Taken for a call, it doubled an agent's calls to its model.
+            span_type = _PREPARES_A_CALL
+
         span_data: Dict[str, Any] = {
             "id": id_,
             "parent_span_id": parent_span_id,
             "started_at": datetime.now(timezone.utc),
             "ended_at": None,
             # Classify the span type from the instance
-            "span_type": _classify_span(instance),
-            "name": _get_span_name(instance, bound_args, span_id=id_),
+            "span_type": span_type,
+            "name": name,
             "status": "running",
-            "input_preview": _safe_preview(bound_args),
+            "input_preview": _given(bound_args),
             "output_preview": None,
+            # The whole answer, where this step is the top of its tree.
+            "answer": None,
             # LLM-specific fields
             "model_name": None,
             "provider": None,
@@ -351,6 +372,9 @@ class DecimalSpanHandler:
             # with rendered_input=null — the run was recorded, the prompt was
             # not, and nothing downstream could replay or grade the turn.
             span_data["rendered_input"] = _rendered_input_from_bound_args(bound_args)
+            asked = _last_question(span_data["rendered_input"])
+            if asked:
+                span_data["input_preview"] = _truncate(asked)
 
         self._spans[id_] = span_data
         self._parents[id_] = parent_span_id
@@ -409,6 +433,9 @@ class DecimalSpanHandler:
         if parent is None or parent not in self._spans:
             if self._defer_for_stream(id_, span_data, result):
                 return
+            span_data["answer"] = (
+                span_data["output_text"] or _safe_preview(result, FINAL_OUTPUT_MAX_CHARS)
+            )
             self._flush_tree(id_)
 
     def prepare_to_drop_span(
@@ -641,6 +668,7 @@ class DecimalSpanHandler:
                                 None)
                     if text:
                         root_data["output_preview"] = _truncate(text)
+                        root_data["answer"] = text
             self._flush_tree(root_id)
         except Exception:  # pragma: no cover - may run during interpreter GC
             logger.debug("Failed to flush streamed LLM tree %s", root_id, exc_info=True)
@@ -657,7 +685,8 @@ class DecimalSpanHandler:
             # generator was handed over — latency should say so.
             root_data["ended_at"] = datetime.now(timezone.utc)
             if chunks:
-                root_data["output_preview"] = _truncate("".join(chunks))
+                root_data["answer"] = "".join(chunks)
+                root_data["output_preview"] = _truncate(root_data["answer"])
             self._flush_tree(root_id)
         except Exception:  # pragma: no cover - may run during interpreter GC
             logger.debug("Failed to flush streamed tree %s", root_id, exc_info=True)
@@ -795,6 +824,13 @@ class DecimalSpanHandler:
                     )
 
         root_data = self._spans.get(root_id, {})
+        spans_data = [sd for sd in spans_data if sd.get("span_type") != _PREPARES_A_CALL]
+        # What a tool did, and an agent it asked. Not a tool that is itself the whole run.
+        for_a_tool = {
+            sd["id"] for sd in spans_data
+            if any(self._spans[sid].get("span_type") == "tool"
+                   for sid in [sd["id"], *self._ancestors(sd["id"])][:-1] if sid in self._spans)
+        }
 
         llm_ids = {sd["id"] for sd in spans_data if sd.get("is_llm_call")}
         # Mint every TraceSpan id up front: a child has to reference its
@@ -825,17 +861,17 @@ class DecimalSpanHandler:
 
         llm_calls: List[LlmCallRecord] = []
         trace_spans: List[TraceSpan] = []
-        # Manifest auto-detection: accumulate the first LLM call's model config.
-        seen_model: Optional[Dict[str, Any]] = None
+        # Manifest auto-detection: the agent's first call, else one a tool made for it.
+        models: Dict[bool, Dict[str, Any]] = {}
 
         for outer_id, group in llm_groups.items():
             sd = _merge_llm_spans(group)
-            if seen_model is None and sd.get("model_name"):
-                seen_model = {
+            if sd.get("model_name"):
+                models.setdefault(outer_id in for_a_tool, {
                     "provider": sd.get("provider"),
                     "model": sd.get("model_name"),
                     "temperature": sd.get("temperature"),
-                }
+                })
             latency_ms = None
             if sd.get("started_at") and sd.get("ended_at"):
                 latency_ms = int((sd["ended_at"] - sd["started_at"]).total_seconds() * 1000)
@@ -889,8 +925,11 @@ class DecimalSpanHandler:
                 output_preview=sd.get("output_preview"),
             ))
 
-        # Determine overall trace status
-        has_error = any(sd["status"] == "error" for sd in spans_data)
+        # A tool's failure is told to the agent, which goes on. One that ends the run
+        # reaches the steps above it.
+        has_error = any(sd["status"] == "error" for sd in spans_data if sd["id"] not in for_a_tool)
+        ended_by = root_data.get("output_preview") if root_data.get("status") == "error" else None
+        answer = None if ended_by else root_data.get("answer")
 
         # Register/version the manifest before building the trace so the trace
         # carries the resulting manifest_id. The id comes back as a RETURN
@@ -898,7 +937,7 @@ class DecimalSpanHandler:
         # both wrote that slot, and the second overwrote the first between its
         # own write and its read, so a trace shipped another agent's manifest.
         agent_name = self._agent_for(root_id)
-        manifest_id = self._maybe_register_manifest(seen_model, agent_name)
+        manifest_id = self._maybe_register_manifest(models.get(False) or models.get(True), agent_name)
 
         trace = RunTrace(
             id=uuid4(),
@@ -908,7 +947,9 @@ class DecimalSpanHandler:
             started_at=root_data.get("started_at"),
             ended_at=root_data.get("ended_at"),
             user_input_preview=root_data.get("input_preview"),
-            final_output_preview=root_data.get("output_preview"),
+            final_output_preview=answer[:_PREVIEW_MAX] if answer else None,
+            final_output=answer[:FINAL_OUTPUT_MAX_CHARS] if answer else None,
+            error_message=ended_by,
             spans=trace_spans,
             llm_calls=llm_calls,
             manifest_id=manifest_id,
@@ -1158,7 +1199,11 @@ _SPAN_BASE_SPECS = (
     ("llama_index.core.base.base_query_engine", "BaseQueryEngine", "query"),
     ("llama_index.core.chat_engine.types", "BaseChatEngine", "query"),
     ("llama_index.core.agent.workflow.base_agent", "BaseWorkflowAgent", "query"),
+    ("llama_index.core.tools.types", "BaseTool", "tool"),
 )
+
+#: The type of a model object's step that asks the model nothing.
+_PREPARES_A_CALL = "prepare"
 
 _span_bases: Optional[List[Tuple[type, str]]] = None
 
@@ -1411,8 +1456,8 @@ def _live_stream_gen(obj: Any) -> Optional[Any]:
 
 
 def _collect_stream_chunk(chunks: List[str], chunk: Any) -> None:
-    """Accumulate one streamed chunk's text, bounded to the preview length."""
-    if sum(len(c) for c in chunks) > _PREVIEW_MAX:
+    """Accumulate one streamed chunk's text, as much of it as a run keeps."""
+    if sum(len(c) for c in chunks) > FINAL_OUTPUT_MAX_CHARS:
         return
     try:
         if isinstance(chunk, str):
@@ -1565,6 +1610,39 @@ def _rendered_input_from_bound_args(bound_args: Any) -> Optional[List[Dict[str, 
         if isinstance(value, str) and value.strip():
             return [{"role": "user", "content": value}]
     return None
+
+
+def _last_question(messages: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    """The last thing the user said in a request, else the last thing anybody did."""
+    said = [m["content"] for m in messages or () if m["role"] == "user"] or [m["content"] for m in messages or ()]
+    return said[-1] if said else None
+
+
+def _given(bound_args: Any) -> Optional[str]:
+    """What a traced call was given, as text: its first argument, for most.
+
+    A workflow, and every agent of LlamaIndex is one, is asked by its start event. Its steps get an
+    event each. The arguments in front of those are the machinery's own: the workflow's state, its context.
+    """
+    args = getattr(bound_args, "arguments", None)
+    if not isinstance(args, dict):
+        return _safe_preview(bound_args)
+    start = args.get("start_event")
+    if start is None:
+        return _safe_preview(args["ev"] if args.get("ev") is not None else bound_args)
+    try:
+        asked = {name: getattr(start, name, None) for name in type(start).model_fields}
+        asked.update(start.items())
+    except Exception:  # not an event of LlamaIndex's
+        return _safe_preview(start)
+    history = asked.pop("chat_history", None) or ()
+    if "user_msg" in asked:  # an agent; asked by the last user message when it is given only a history
+        said = asked["user_msg"] or next(
+            (m for m in reversed(history) if getattr(getattr(m, "role", None), "value", None) == "user"), None)
+        return _truncate(said if isinstance(said, str) else _message_text(said) or "")
+    given = [value for value in asked.values() if value is not None]
+    return _safe_preview(next((value for value in given if isinstance(value, str) and value.strip()),
+                              given[0] if given else None))
 
 
 def _field(obj: Any, key: str) -> Any:

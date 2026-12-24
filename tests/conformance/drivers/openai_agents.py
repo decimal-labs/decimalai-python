@@ -411,7 +411,14 @@ DRIVER = Driver(
         supports_error_path=True,
         supports_degenerate=True,
         has_invocation_observer=False,
+        failed_call_holds_its_input=False,
         reasons={
+            "failed_call_holds_its_input": (
+                "OpenAIResponsesModel puts a request's input on its span once the answer is "
+                "there, so when the first call fails no span holds the question. A run of "
+                "agent_config() says it all the same: it reads the run's message before the "
+                "model is asked. test_openai_agents_ask_others checks both halves."
+            ),
             "has_invocation_observer": (
                 "decimalai/openai_agents.py hands its caller no run: instrument() "
                 "takes no on_trace, so C15 has no observer to grade, and a trace takes "

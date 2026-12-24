@@ -438,6 +438,27 @@ class TestInstall:
         assert trace.agent_name == "tq-agent"
         assert len(trace.llm_calls) == 2
 
+    @pytest.mark.parametrize("traced", [
+        lambda sdk, options: traced_query(prompt="hi", agent_name="support", options=options),
+        lambda sdk, options: trace_stream(sdk.query(prompt="hi", options=options), agent_name="support"),
+        lambda sdk, options: trace_stream(sdk.query(prompt="hi", options=options), agent_name="support", user_input="hi", options=options),
+    ], ids=["traced_query", "trace_stream", "trace_stream, told all"])
+    def test_a_stream_traced_by_hand_is_one_run_when_every_query_is_traced(self, monkeypatch, traced):
+        """The docs show both, one after the other. It was sent twice, once as each agent."""
+        import decimalai._config as cfg
+        import decimalai.claude_agent_sdk as cas
+        fake, _ = self._inject_fake_sdk(monkeypatch)
+        cas.instrument(agent_name="every-query")
+
+        async def run():
+            return [m async for m in traced(fake, FakeOptions(system_prompt="You help."))]
+
+        assert len(asyncio.run(run())) == len(_full_run_messages())
+        trace = _flush_and_get_trace()
+        cfg._client.ingest_trace.assert_called_once()
+        assert (trace.agent_name, trace.user_input_preview, len(trace.llm_calls)) == ("support", "hi", 2)
+        assert trace.llm_calls[0].rendered_input[0] == {"role": "system", "content": "You help."}
+
 
 class TestUsageExtraction:
     """_extract_usage keeps the four Anthropic counts SPLIT.
@@ -786,3 +807,105 @@ class TestOneCallPerRequest:
         _drive(msgs, agent_name="cas")
         first, second = _flush_and_get_trace().llm_calls
         assert (first.output_tokens, second.output_tokens) == (7, 3)
+
+
+# ── Something goes on in the background (the real program's part: tests/native/test_claude_agent_sdk_runs.py) ──
+
+class TaskStartedMessage(SystemMessage):
+    pass
+
+
+class TaskNotificationMessage(SystemMessage):
+    def __init__(self, tool_use_id, summary):
+        super().__init__("task_notification")
+        self.tool_use_id, self.summary = tool_use_id, summary
+
+
+def _answers_twice(backgrounded=True):
+    """The agent starts a sub-agent, says so, and answers when that is done."""
+    started = {"tool_use_id": "tu_1", "subagent_type": "digger", "is_backgrounded": backgrounded}
+    return [
+        SystemMessage(data={"session_id": "s"}),
+        AssistantMessage([ToolUseBlock(id="tu_1", name="Agent", input={"prompt": "Dig."})]),
+        TaskStartedMessage("task_started", started),
+        UserMessage([ToolResultBlock("tu_1", "Async agent launched")]),
+        AssistantMessage([TextBlock("One moment.")]),
+        ResultMessage(result="One moment.", session_id="s"),
+        TaskNotificationMessage("tu_1", "Found it."),
+        SystemMessage(data={"session_id": "s"}),
+        AssistantMessage([TextBlock("It shipped.")]),
+        ResultMessage(result="It shipped.", session_id="s"),
+    ]
+
+
+class TestWorkInTheBackground:
+    # An older program doesn't say that it is in the background; that the call was answered first does.
+    @pytest.mark.parametrize("backgrounded", [True, None])
+    def test_the_run_goes_on_until_its_stream_ends(self, backgrounded):
+        import decimalai._config as cfg
+
+        _drive(_answers_twice(backgrounded), agent_name="cas")
+        trace = _flush_and_get_trace()
+        cfg._client.ingest_trace.assert_called_once()
+        assert trace.final_output == "It shipped."
+        assert [m["content"] for m in trace.llm_calls[-1].rendered_input][-2:] == ["One moment.", "Found it."]
+
+    def test_a_caller_that_takes_the_first_answer_has_a_run_with_that_answer(self):
+        async def first_answer():
+            stream = trace_stream(_stream(_answers_twice()), agent_name="cas")
+            async for message in stream:
+                if type(message).__name__ == "ResultMessage":
+                    return message.result
+
+        assert asyncio.run(first_answer()) == "One moment."
+        trace = _flush_and_get_trace()
+        assert (trace.status.value, trace.final_output) == ("success", "One moment.")
+
+    @pytest.mark.parametrize("stops, status, answer", [(6, "success", "One moment."), (9, "error", None)])
+    def test_only_a_run_that_owes_an_answer_fails_when_its_stream_breaks(self, stops, status, answer):
+        """Broken off while the sub-agent works, the agent has answered; after its next words began, not again."""
+        async def breaks():
+            for message in _answers_twice()[:stops]:
+                yield message
+            raise ConnectionError("gone")
+
+        async def run():
+            async for _ in trace_stream(breaks(), agent_name="cas"):
+                pass
+
+        with pytest.raises(ConnectionError):
+            asyncio.run(run())
+        trace = _flush_and_get_trace()
+        assert (trace.status.value, trace.final_output) == (status, answer)
+
+    @pytest.mark.parametrize("resumed, output", [(False, 60), (True, 1)])
+    def test_a_session_begun_elsewhere_has_no_count_to_go_by(self, resumed, output):
+        """The count by model runs over the whole session. Of one that another process began, this turn's
+        part is not known: the sub-agent's calls keep the count they came with."""
+        options = FakeOptions(model="big")
+        options.resume = "s" if resumed else None
+        dug = AssistantMessage([TextBlock("Found it.")], model="small", message_id="m1", usage=_frame_usage(100, 1, 0, 0))
+        dug.parent_tool_use_id = "tu_1"
+        result = ResultMessage(result="It shipped.", session_id=f"elsewhere-{resumed}", usage=_frame_usage(100, 20, 0, 0))
+        result.model_usage = {"big": {"outputTokens": 20}, "small-20251001": {"outputTokens": 60}}
+        _drive([
+            AssistantMessage([ToolUseBlock(id="tu_1", name="Agent", input={"prompt": "Dig."})], model="big",
+                             message_id="m0", usage=_frame_usage(100, 1, 0, 0)),
+            dug, UserMessage([ToolResultBlock("tu_1", "Found it.")]), result,
+        ], agent_name="cas", options=options)
+        assert [(c.agent_name, c.output_tokens) for c in _flush_and_get_trace().llm_calls] == [
+            ("cas", 20), ("general-purpose", output)]
+
+    def test_a_model_counted_under_two_names_is_one_model(self):
+        """The agent with the long context, its sub-agent without: Claude Code counts the two apart."""
+        dug = AssistantMessage([TextBlock("Found it.")], model="big", message_id="m1", usage=_frame_usage(100, 1, 0, 0))
+        dug.parent_tool_use_id = "tu_1"
+        result = ResultMessage(result="It shipped.", session_id="long-context", usage=_frame_usage(100, 20, 0, 0))
+        result.model_usage = {"big[1m]": {"outputTokens": 20}, "big": {"outputTokens": 60}}
+        _drive([
+            AssistantMessage([ToolUseBlock(id="tu_1", name="Agent", input={"prompt": "Dig."})], model="big",
+                             message_id="m0", usage=_frame_usage(100, 1, 0, 0)),
+            dug, UserMessage([ToolResultBlock("tu_1", "Found it.")]), result,
+        ], agent_name="cas", options=FakeOptions(model="big[1m]"))
+        assert [(c.agent_name, c.output_tokens) for c in _flush_and_get_trace().llm_calls] == [
+            ("cas", 20), ("general-purpose", 60)]

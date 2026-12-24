@@ -1552,6 +1552,8 @@ class OpenAIAgentConfig(AgentBinding):
         state = await self._prepare_run(context, agent, run_key)
         if state["text"] is None:
             state["text"] = self._compose(context, agent, run_key, state)
+            # For the run's record. Its steps don't say what was asked when the first call fails.
+            _record_run_rail(user_input=self._message(context, agent))
             self._warn_if_claude_replays_thinking(context, agent)
         return state["text"]
 
