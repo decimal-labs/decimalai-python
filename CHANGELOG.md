@@ -17,6 +17,30 @@ and patch releases are fixes.
 
 ### Fixed
 
+- `decimalai skills sync .`, run twice after a skill was edited both here and in DecimalAI, put your replaced
+  text back over your colleague's: the second run took the backup in `.decimal/` for a skill of yours. The same
+  happened with `skills sync` in your home folder. Backups are now left out.
+- `decimalai skills sync` sent nothing at all when one skill was refused, for example for its name. It now names
+  the file and the reason, sends the others, and exits 1. Two files that give one skill different texts are both
+  left out and named: each run used to put one over the other. A file that isn't UTF-8 is named and skipped,
+  where `sync`, `status`, `scan` and `benchmark` ended in a traceback.
+- A key copied with a space or a line break around it works on the command line too, as it did in `init()`.
+  A key holding a character no key has, such as a curly quote, is refused with a sentence that doesn't repeat it;
+  it was a traceback that did.
+- A request DecimalAI refuses now says which field and why ("limit: Input should be less than or equal to 100"),
+  in the command line's sentence and in `DecimalAPIError`. It was only "Request validation failed".
+- `decimalai init` said "Test trace sent successfully" also when it wasn't stored. It now waits for the answer
+  and gives the reason.
+- `decimalai eval push --score` with no number, no name, or `nan` is a usage error with an example. It was a
+  traceback, or sent as it was.
+- `decimalai datasets build` that finds no runs said "Built version …: 0 rows". It now says that nothing was built and
+  that the current version stays, and exits 1. `datasets export -o` makes the folder it is told to write
+  in, and ends the file with a line break.
+- `decimalai replay run` counted a task as completed when your agent recorded no run for it. That is now a failure that
+  says so, and the command waits until the run has been sent before it looks for it. A wrong `--agent-fn` gets a
+  sentence instead of a traceback.
+- `decimalai repair preview` said "7 eligible" for the runs it had looked at. It now says how many of them can be
+  repaired. `decimalai compat-check` prints the repair command with the two versions filled in.
 - `decimalai traces import` gave up on a big file after 30 seconds while DecimalAI went on storing it, and a
   second try stored rows without an id twice. It now sends 250 at a time, and says from which row on nothing
   was sent when it can't go on. It names each row that failed, with the reason, and the runs that were already

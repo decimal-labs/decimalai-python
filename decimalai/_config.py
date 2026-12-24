@@ -89,6 +89,20 @@ def _api_key_from_env() -> str:
     return ""
 
 
+def checked_key(key: str) -> str:
+    """``key`` without the line break or space a copy picks up. DecimalConfigError, which
+    doesn't repeat it, for a character no key has: the request's header can't carry a curly
+    quote, and httpx's own error prints the whole header."""
+    key = key.strip()
+    odd = next((c for c in key if not "!" <= c <= "~"), None)
+    if odd is not None:
+        raise DecimalConfigError(
+            f"The API key holds {ascii(odd)}, a character no DecimalAI key has. Copy the key again, "
+            "or make a new one, at https://app.decimal.ai/settings (Settings → API keys)."
+        )
+    return key
+
+
 def _base_url_from_env(default: str = "https://api.decimal.ai") -> str:
     """First non-empty base URL among accepted env-var spellings, else ``default``."""
     for name in _BASE_URL_ENV_VARS:

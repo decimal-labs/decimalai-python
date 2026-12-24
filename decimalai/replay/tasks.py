@@ -97,6 +97,9 @@ def _wait_for_new_trace(
     """
     import time
 
+    import decimalai
+
+    decimalai.flush()  # the run may still be in this process's own queue
     for _ in range(max(1, attempts)):
         time.sleep(interval_s)
         latest = _latest_trace_id(client, agent_name)

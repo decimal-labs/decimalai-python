@@ -37,7 +37,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import click
 
 from ..skillpkg.errors import EXIT_CODE_MEANINGS, ExitCode, SkillpkgError
-from ._errors import in_words
+from ._errors import in_words, key_option
 
 __all__ = ["register"]
 
@@ -99,7 +99,7 @@ def _registry_options(func):
         default=_DEFAULT_BASE_URL, show_envvar=True, help="Platform URL",
     )(func)
     func = click.option(
-        "--api-key", envvar=["DECIMAL_API_KEY", "DECIMALAI_API_KEY"],
+        "--api-key", envvar=["DECIMAL_API_KEY", "DECIMALAI_API_KEY"], callback=key_option,
         help="API key. Without one, only public skills are available (anonymously).",
     )(func)
     return func

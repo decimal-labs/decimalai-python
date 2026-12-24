@@ -391,7 +391,6 @@ class TestSkillsSyncInstallWiring:
                     "--api-key", "k", "--base-url", "http://localhost:8000",
                 ])
         assert result.exit_code == 1
-        assert "Sync rejected by validation" in result.output
-        assert "body.skills.0.name" in result.output
+        assert "alpha-dir/SKILL.md" in result.output, "the file to change, not its place in the request"
         assert "agentskills.io spec" in result.output
         assert "Traceback" not in result.output

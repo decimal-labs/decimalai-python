@@ -3,17 +3,18 @@
 import logging
 import math
 import os
+import re
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import click
 import httpx
 
 from .. import __version__
 from . import skills_pm
-from ._errors import CALL_FAILED, in_words
+from ._errors import CALL_FAILED, in_words, key_option
 
 logger = logging.getLogger("decimalai")
 
@@ -70,7 +71,7 @@ def _make_client(api_key, base_url):
 # ── Common options ─────────────────────────────────────────
 
 _common_options = [
-    click.option("--api-key", envvar=["DECIMAL_API_KEY", "DECIMALAI_API_KEY"], help="API key"),
+    click.option("--api-key", envvar=["DECIMAL_API_KEY", "DECIMALAI_API_KEY"], callback=key_option, help="API key"),
     # The envvar spelling matters (fixed 2026-06-10): without it, pointing the
     # CLI at a self-hosted or local backend had no effect — `decimalai skills
     # pull` silently went to the hosted default and 404'd on skills that only
@@ -518,7 +519,7 @@ def _framework_help() -> str:
 
 @cli.command()
 @click.argument("agent_name", required=False)
-@click.option("--api-key", envvar=["DECIMAL_API_KEY", "DECIMALAI_API_KEY"], help="API key")
+@click.option("--api-key", envvar=["DECIMAL_API_KEY", "DECIMALAI_API_KEY"], callback=key_option, help="API key")
 @click.option(
     "--base-url",
     envvar=["DECIMAL_BASE_URL", "DECIMALAI_BASE_URL"],
@@ -668,7 +669,14 @@ def init(agent_name, api_key, base_url, framework, out_path, model, force, dry_r
                 return f"Test response for: {query}"
 
             _test_agent("Hello from decimalai init!")
-            click.echo("  ✓ Test trace sent successfully")
+            # It is sent from a background thread: only the sender knows whether it arrived.
+            sdk.flush()
+            sending = sdk.export_status()
+            if sending.sent:
+                click.echo("  ✓ Test trace sent successfully")
+            else:
+                why = sending.last_error or sending.last_manifest_error or "no answer yet"
+                click.echo(f"  ⚠ Your API key is valid, but the test trace was not stored: {why}")
         except Exception as e:
             click.echo(f"  ⚠ Test trace failed: {e}")
             click.echo("    (Your API key is valid — trace sending may need a running server)")
@@ -1275,6 +1283,18 @@ def eval():
     pass
 
 
+def _named_score(typed: str) -> dict:
+    """``quality=0.9`` as a score to send."""
+    name, _, value = typed.partition("=")
+    try:
+        number = float(value)
+    except ValueError:
+        number = math.nan
+    if not name.strip() or not math.isfinite(number):
+        raise click.BadParameter(f"{typed!r} is not name=value with a number, such as quality=0.9", param_hint="'--score'")
+    return {"name": name.strip(), "score": number}
+
+
 @eval.command("push")
 @click.argument("trace_id")
 @click.option("--score", multiple=True, help="Score in name=value format (e.g. quality=0.9)")
@@ -1284,10 +1304,7 @@ def eval_push(trace_id, score, source, api_key, base_url):
     """Push evaluation scores to a trace."""
     client = _make_client(api_key, base_url)
     try:
-        scores = []
-        for s in score:
-            name, val = s.split("=", 1)
-            scores.append({"name": name.strip(), "score": float(val)})
+        scores = [_named_score(s) for s in score]
         if not scores:
             click.echo("Error: at least one --score name=value is required", err=True)
             raise SystemExit(1)
@@ -1487,6 +1504,16 @@ def _registry_stamped(frontmatter) -> bool:
     return isinstance(skill_id, str) and bool(skill_id.strip())
 
 
+def _unread(exc: Exception) -> str:
+    return "it is not UTF-8 text; save it as UTF-8" if isinstance(exc, UnicodeDecodeError) else str(exc)
+
+
+def _skill_files(base: Path) -> list:
+    """Every SKILL.md under ``base``, but not the copies this tool keeps under ``.decimal/``: a sync that
+    replaced your edits with DecimalAI's copy saves them there, and the next one uploaded them over it."""
+    return sorted(p for p in base.rglob("SKILL.md") if ".decimal" not in p.relative_to(base).parts)
+
+
 def _sync_entry(skill_md: Path, installed: list) -> Optional[dict]:
     """The ``POST /skills/sync`` item for one SKILL.md, or None (said why, or a registry
     install, whose folder name goes in ``installed``)."""
@@ -1496,8 +1523,8 @@ def _sync_entry(skill_md: Path, installed: list) -> Optional[dict]:
 
     try:
         content = skill_md.read_text(encoding="utf-8")
-    except OSError as e:
-        click.echo(f"  ⚠ skipping {skill_md} ({e})", err=True)
+    except (OSError, UnicodeDecodeError) as e:
+        click.echo(f"  ⚠ skipping {skill_md} ({_unread(e)})", err=True)
         return None
 
     frontmatter, body = _split_frontmatter(content, path=str(skill_md))
@@ -1579,8 +1606,8 @@ def _sync_entry(skill_md: Path, installed: list) -> Optional[dict]:
                     f"  ⚠ {eval_yaml_path}: invalid eval.yaml not synced ({exc})",
                     err=True,
                 )
-        except OSError as exc:
-            click.echo(f"  ⚠ could not read {eval_yaml_path}: {exc}", err=True)
+        except (OSError, UnicodeDecodeError) as exc:
+            click.echo(f"  ⚠ could not read {eval_yaml_path}: {_unread(exc)}", err=True)
 
     # Bundle files (references/, scripts/, templates/, assets/) travel with the
     # skill: the sync endpoint mirrors them onto the version (text-only,
@@ -1603,13 +1630,13 @@ def _sync_sources(skills_dir: Optional[str]) -> Tuple[list, list]:
 
     if skills_dir is not None:
         base = Path(skills_dir).resolve()
-        return sorted(base.rglob("SKILL.md")), [str(base)]
+        return _skill_files(base), [str(base)]
     paths: list = []
     places: list = []
     default = Path("./skills")
     if default.is_dir():
         base = default.resolve()
-        paths += sorted(base.rglob("SKILL.md"))
+        paths += _skill_files(base)
         places.append(str(base))
     project = Project.find()
     listed = [n for n in _authored.listed(project) if _authored.is_own_folder(project, n)]
@@ -1732,11 +1759,20 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
     skills_payload: list[dict] = []
     discovered_paths: dict[str, Path] = {}
     installed: list[str] = []
+    refused: list[str] = []
     for skill_md in paths:
         entry = _sync_entry(skill_md, installed)
-        if entry is not None:
+        if entry is None:
+            continue
+        name = entry["name"]
+        first = discovered_paths.get(name)
+        if first is None:
             skills_payload.append(entry)
-            discovered_paths[entry["name"]] = skill_md
+            discovered_paths[name] = skill_md
+        elif any(s["name"] == name and s["content_hash"] != entry["content_hash"] for s in skills_payload):
+            # Each sync would upload one over the other, a new version every time.
+            skills_payload = [s for s in skills_payload if s["name"] != name]
+            refused.append(f"{name}: {first} and {skill_md} hold two different texts. Keep one, or give one another name.")
     where = ", ".join(places) if places else "./skills"
 
     if installed:
@@ -1745,6 +1781,9 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
             f"(`decimalai skills` manages them): {', '.join(sorted(installed))}"
         )
     if not skills_payload:
+        if refused:
+            _echo_refused(refused)
+            raise SystemExit(1)
         if not places:
             click.echo("  Nothing to sync: there is no ./skills folder, and .decimal/skills.toml "
                        "lists no skills you wrote (`decimalai skills add <name>` lists one)")
@@ -1761,6 +1800,7 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
         for entry in skills_payload:
             click.echo(f"    • {entry['name']:<40s}  hash={entry['content_hash'][:12]}")
         click.echo(f"  New skills would reach: {_new_skills_reach(agent_name, offer_scope)}")
+        _echo_refused(refused)
         return
 
     # Stamp this checkout's install identity so the backend records a per-install
@@ -1802,7 +1842,17 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
                     and "conflict_policy" in resp.text):
                 policy = "newer_wins"
                 continue
-            break
+            wrong = _refused_skills(resp, len(skills_payload)) if resp.status_code == 422 else {}
+            if not wrong:
+                break
+            # One bad name must not keep the others back: say which file, and ask again without it.
+            for at, why in wrong.items():
+                name = skills_payload[at]["name"]
+                refused.append(f"{name}: {why} ({discovered_paths[name]})")
+            skills_payload = [s for at, s in enumerate(skills_payload) if at not in wrong]
+            if not skills_payload:
+                _echo_refused(refused)
+                raise SystemExit(1)
         if resp.status_code == 422:
             # Surface the backend's per-field validation errors — "422" alone
             # hides exactly the message that tells the user what to rename
@@ -1846,8 +1896,8 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
         click.echo(f"  ✓ metadata    {len(by_action['reconciled_metadata'])}")
     click.echo(f"  ✓ pushed      {len(by_action['pushed'])}")
     click.echo(f"  ✓ pulled      {len(by_action['pulled'])}")
-    if by_action["failed"]:
-        click.echo(f"  ✗ failed      {len(by_action['failed'])}")
+    if by_action["failed"] or refused:
+        click.echo(f"  ✗ failed      {len(by_action['failed']) + len(refused)}")
 
     for item in by_action["created"]:
         click.echo(f"    + {item.get('name')} (v{item.get('new_version_number')})")
@@ -1857,6 +1907,7 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
         click.echo(f"    ~ {item.get('name')} (metadata only — no new version)")
     for item in by_action["failed"]:
         click.echo(f"    ✗ {item.get('name')}: {item.get('error')}", err=True)
+    _echo_refused(refused)
     _echo_sync_agent(result, agent_name, offer_scope, created=len(by_action["created"]))
 
     pulled = by_action["pulled"]
@@ -1923,6 +1974,28 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
             click.echo(f"    ↓ {item.get('name')} (v{item.get('version_number')})")
 
     _record_synced(discovered_paths, actions, apply_pulls)
+    if refused:
+        raise SystemExit(1)
+
+
+def _echo_refused(refused: list) -> None:
+    for line in refused:
+        click.echo(f"    ✗ {line}", err=True)
+
+
+def _refused_skills(resp: Any, sent: int) -> dict:
+    """``{position: why}`` of the skills a 422 names one by one; empty when it is about something else."""
+    try:
+        errors = ((resp.json() or {}).get("details") or {}).get("errors") or []
+        wrong: dict = {}
+        for error in errors:
+            at = re.fullmatch(r"(?:body\.)?skills\.(\d+)\..*", str(error.get("field") or ""))
+            if at is None or int(at.group(1)) >= sent:
+                return {}
+            wrong.setdefault(int(at.group(1)), str(error.get("message") or "refused").removeprefix("Value error, "))
+        return wrong
+    except (ValueError, AttributeError, TypeError):
+        return {}
 
 
 def _record_synced(discovered_paths: dict, actions: list, applied_pulls: bool) -> None:
@@ -2015,11 +2088,11 @@ def _authored_status(skills_dir, api_key, base_url, *, project_root=None,
     # Same walk + body hash as `skills sync`, so a freshly-synced skill reads
     # as in_sync rather than spuriously diverged.
     items: list[dict] = []
-    for skill_md in base.rglob("SKILL.md"):
+    for skill_md in _skill_files(base):
         try:
             content = skill_md.read_text(encoding="utf-8")
-        except OSError as e:
-            click.echo(f"  ⚠ skipping {skill_md} ({e})", err=True)
+        except (OSError, UnicodeDecodeError) as e:
+            click.echo(f"  ⚠ skipping {skill_md} ({_unread(e)})", err=True)
             continue
         _frontmatter, body = _split_frontmatter(content, path=str(skill_md))
         if not body or not body.strip() or _registry_stamped(_frontmatter):
@@ -2143,7 +2216,7 @@ def skills_scan(skills_dir, fmt, fail_on):
     elif (p / "SKILL.md").exists():
         files = [p / "SKILL.md"]
     else:
-        files = sorted(p.rglob("SKILL.md"))
+        files = _skill_files(p)
     files = [f for f in files if f.exists()]
     if not files:
         raise click.ClickException(f"no SKILL.md found under {skills_dir}")
@@ -2152,7 +2225,11 @@ def skills_scan(skills_dir, fmt, fail_on):
     worst = 0
     per: list[tuple] = []
     for f in files:
-        fm, body = _split_frontmatter(f.read_text(encoding="utf-8"), path=str(f))
+        try:
+            content = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            raise click.ClickException(f"could not scan {f}: {_unread(e)}")
+        fm, body = _split_frontmatter(content, path=str(f))
         fm = fm or {}
         name = str(fm.get("name") or f.parent.name)
         res = _safety.scan_skill_content(
@@ -2462,7 +2539,11 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
 
     # Skill name preferably from frontmatter; fall back to dir name.
     from ..skills import _split_frontmatter
-    content = skill_md.read_text(encoding="utf-8")
+    try:
+        content = skill_md.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        click.echo(f"  ✗ could not read {skill_md}: {_unread(e)}", err=True)
+        raise SystemExit(1)
     frontmatter, body = _split_frontmatter(content, path=str(skill_md))
     name = (frontmatter.get("name") or "").strip() or base.name
     if not body or not body.strip():
@@ -2898,6 +2979,11 @@ def datasets_build(dataset_id, verdict, api_key, base_url):
         if verdict:
             filters["allowed_verdicts"] = [verdict]
         result = client.build_dataset(dataset_id, filters=filters or None)
+        if result.get("status") == "failed":
+            which = f" with the verdict {verdict!r}" if verdict else ""
+            click.echo(f"  ✗ Nothing was built: no run{which} makes a row for this dataset. "
+                       "Its current version stays as it was.", err=True)
+            raise SystemExit(1)
         click.echo(
             f"Built version {result.get('version_id', '?')}: "
             f"{result.get('row_count', 0)} rows"
@@ -2994,12 +3080,12 @@ def datasets_export(dataset_id, version_spec, fmt, output, api_key, base_url):
         data = client.export_dataset(dataset_id, version_spec, format=fmt)
 
         if output:
-            if fmt == "parquet" and isinstance(data, bytes):
-                with open(output, "wb") as f:
-                    f.write(data)
-            else:
-                with open(output, "w") as f:
-                    f.write(data if isinstance(data, str) else str(data))
+            try:
+                Path(output).parent.mkdir(parents=True, exist_ok=True)
+                Path(output).write_bytes(data if isinstance(data, bytes) else (str(data).rstrip("\n") + "\n").encode("utf-8"))
+            except OSError as e:
+                click.echo(f"  ✗ Could not write {output}: {e}", err=True)
+                raise SystemExit(1)
             click.echo(f"Exported to {output}", err=True)
         else:
             if isinstance(data, bytes):
@@ -3139,7 +3225,7 @@ def replay_run(batch_id, agent_fn, api_key, base_url, dry_run, no_skip_failed):
     try:
         fn = load_agent_fn(agent_fn)
         click.echo(f"✓ Loaded agent function: {agent_fn}")
-    except (ImportError, AttributeError) as e:
+    except (ImportError, AttributeError, ValueError, TypeError) as e:
         click.echo(f"Error loading {agent_fn}: {e}", err=True)
         raise SystemExit(1)
 
@@ -3193,6 +3279,15 @@ def replay_run(batch_id, agent_fn, api_key, base_url, dry_run, no_skip_failed):
         # The backend auto-scores when eval_score is omitted and the replayed
         # trace exists, so we only need to submit the new trace id.
         new_trace_id = _wait_for_new_trace(client, agent_name, baseline)
+        if not new_trace_id:
+            # As `replay.run()` counts it: with no run there is nothing to compare.
+            failed += 1
+            client.submit_replay_result(task_id=task_id, status="failed")
+            click.echo(f"  ✗ [{i}/{total}] {str(task_id)[:8]}: no run of {agent_name} arrived. Is its tracing on in "
+                       f"{agent_fn}?", err=True)
+            if no_skip_failed:
+                raise SystemExit(1)
+            continue
         result = client.submit_replay_result(
             task_id=task_id,
             replayed_trace_id=new_trace_id,
@@ -3331,7 +3426,8 @@ def compat_check(agent_name, fmt, recompute, api_key, base_url):
     if needs_attention > 0:
         click.echo(f"  ⚠ {needs_attention} trace(s) need attention (repair/replay/drop)")
         if repair > 0:
-            click.echo(f"  → {repair} trace(s) are mechanically repairable — preview with: decimalai repair preview --old-manifest-id <old> --new-manifest-id <new>")
+            click.echo(f"  → {repair} trace(s) are mechanically repairable — preview with: decimalai repair preview "
+                       f"--old-manifest-id {data.get('old_manifest_id') or '<old>'} --new-manifest-id {data.get('new_manifest_id') or '<new>'}")
         dashboard_url = _dashboard_url(base_url)
         click.echo(
             "  → View full report: "
@@ -3385,7 +3481,11 @@ def repair_preview_cmd(old_manifest_id, new_manifest_id, sample_size, fmt, api_k
         click.echo("")
         return
     click.echo("")
-    click.echo(f"  {len(rules)} repair rule(s); {data.get('total_eligible', 0)} eligible trace(s):")
+    scanned = data.get("total_eligible", 0)
+    # A platform from before `matching_count` only says how many it looked at.
+    repairable = data.get("matching_count")
+    click.echo(f"  {len(rules)} repair rule(s); " + (
+        f"{scanned} trace(s) looked at:" if repairable is None else f"{repairable} of {scanned} trace(s) can be repaired:"))
     for i, r in enumerate(rules):
         click.echo(f"    [{i}] {r.get('rule_type')} — {r.get('component_name')} ({r.get('confidence')})  {r.get('details')}")
     click.echo("")

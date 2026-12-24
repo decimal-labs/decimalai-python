@@ -726,7 +726,11 @@ def _activate_crewai_instrumentation(
 # The two spellings of the key variable live in `_config`, next to the other
 # defaults (`SkillRouter` falls back to them too); re-exported here because the
 # CLI's skillpkg client and the tests import them from the package.
-from ._config import _API_KEY_ENV_VARS, _api_key_from_env  # noqa: E402, F401
+from ._config import (  # noqa: E402, F401
+    _API_KEY_ENV_VARS,
+    _api_key_from_env,
+    checked_key,
+)
 
 
 def _router_inputs(config: Any) -> tuple:
@@ -1037,21 +1041,13 @@ def init(
     # DECIMALAI_API_KEY (alias), matching the CLI.
     resolved_key = api_key or _api_key_from_env()
     if isinstance(resolved_key, str):
-        resolved_key = resolved_key.strip()
+        resolved_key = checked_key(resolved_key) if enabled else resolved_key.strip()
     if not resolved_key and enabled:
         raise DecimalConfigError(
             "No API key provided. Pass api_key= to decimalai.init() "
             "or set the DECIMAL_API_KEY environment variable."
         )
     if enabled and resolved_key:
-        # Reject keys that contain control characters / non-printable bytes —
-        # they cause obscure 400/401 failures at the backend rather than a
-        # clear auth error the caller can fix.
-        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in resolved_key):
-            raise DecimalConfigError(
-                "API key contains non-printable characters. "
-                "Check for stray \\n, \\t, or binary bytes in DECIMAL_API_KEY."
-            )
         # Warn (don't raise) on unrecognized key shape — keeps custom-deployment
         # keys working while flagging obvious typos like 'sk-...' (OpenAI key).
         if not (resolved_key.startswith("dai_sk_") or resolved_key.startswith("dai_pk_")):

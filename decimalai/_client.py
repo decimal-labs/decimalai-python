@@ -16,7 +16,7 @@ from uuid import UUID
 
 import httpx
 
-from ._config import sdk_headers
+from ._config import checked_key, sdk_headers
 from ._responses import (
     AgentListResponse,
     CreateAgentResponse,
@@ -340,6 +340,24 @@ class DecimalQuotaExceededError(Exception):
         ))
 
 
+def refused_fields(body: Any) -> List[str]:
+    """What a refused request had wrong, as "limit: Input should be …": the platform's
+    ``detail`` only says "Request validation failed" and lists the fields beside it."""
+    details = body.get("details") if isinstance(body, dict) else None
+    errors = details.get("errors") if isinstance(details, dict) else None
+    said = []
+    for error in errors if isinstance(errors, list) else []:
+        message = error.get("message") if isinstance(error, dict) else None
+        if not isinstance(message, str) or not message:
+            continue
+        field = str(error.get("field") or "")
+        for where in ("query.", "body.", "path."):
+            field = field[len(where):] if field.startswith(where) else field
+        message = message[len("Value error, "):] if message.startswith("Value error, ") else message
+        said.append(f"{field}: {message}"[:300] if field else message[:300])
+    return said[:5]
+
+
 class DecimalAPIError(httpx.HTTPStatusError):
     """An HTTP error from the Decimal platform, enriched with the server's message.
 
@@ -392,7 +410,8 @@ class DecimalAPIError(httpx.HTTPStatusError):
         if reason:
             parts[0] += f" {reason}"
         if self.server_detail:
-            parts.append(str(self.server_detail))
+            wrong = refused_fields(body)
+            parts.append(str(self.server_detail) + (f": {'; '.join(wrong)}" if wrong else ""))
         else:
             # Fall back to the response text so something is always surfaced.
             text = (response.text or "").strip()
@@ -500,6 +519,8 @@ class DecimalAIClient:
         base_url: str = "https://api.decimal.ai",
         timeout: float = 30.0,
     ):
+        if isinstance(api_key, str):
+            api_key = checked_key(api_key)
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
 

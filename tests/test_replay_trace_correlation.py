@@ -114,3 +114,15 @@ def test_run_links_new_trace_not_concurrent_one():
         "replay must link the freshly-produced trace, not the concurrent one"
     )
     assert results.completed == 1
+
+
+def test_wait_for_new_trace_sends_the_run_before_it_starts_looking(monkeypatch):
+    """The run just made waits in this process's own queue: over a slow line, two seconds of looking ended before it was
+    sent, and the replay was counted as one that recorded nothing."""
+    import decimalai
+
+    arrived = ["old"]
+    monkeypatch.setattr(decimalai, "flush", lambda: arrived.append("new"))
+    client = MagicMock()
+    client.list_traces.side_effect = lambda **_: {"traces": [{"id": arrived[-1]}]}
+    assert _wait_for_new_trace(client, "agent", baseline_trace_id="old", attempts=1, interval_s=0.0) == "new"

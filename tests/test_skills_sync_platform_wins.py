@@ -150,7 +150,7 @@ def test_another_validation_error_is_shown_not_retried(project):
     result = sync(client)
     assert result.exit_code == 1
     assert client._http.post.call_count == 1
-    assert "skills.0.name: bad name" in result.output
+    assert "refund-tone: bad name" in result.output and str(tone(project)) in result.output, "the file, not its place in the request"
 
 
 def test_in_a_connected_project_the_link_records_the_synced_text(project):
@@ -166,3 +166,68 @@ def test_in_a_connected_project_the_link_records_the_synced_text(project):
     link = _keyless.read_link(project)
     assert link["uploaded"] == {"refund-tone": _authored.body_hash(project, "refund-tone")}
     assert link["assigned"] == {"order-support": {"refund-tone": "authored"}}, "the rest is kept"
+
+
+# ── which files a sync takes, and one bad one among them ───────────────────────
+
+
+def skill(folder: Path, name: str, body: str = "Say the status of the order.") -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "SKILL.md"
+    path.write_text(f"---\nname: {name}\ndescription: Orders.\n---\n\n{body}\n", encoding="utf-8")
+    return path
+
+
+def test_the_copy_kept_before_a_pull_is_never_uploaded(project, tmp_path):
+    """`skills sync .` twice after a conflict put the replaced edits back over DecimalAI's copy (hardening run, 2026-12-24)."""
+    client = MagicMock()
+    client._http.post.return_value = response({"actions": [{
+        "name": "refund-tone", "action": "pulled", "body_markdown": THEIRS, "version_number": 3, "conflict": True}]})
+    assert sync(client, ".").exit_code == 0
+    (kept,) = list(project.backup_dir.glob("sync-*/refund-tone/SKILL.md"))
+    client._http.post.return_value = response({"actions": [{"name": "refund-tone", "action": "no_change"}]})
+    result = sync(client, ".")
+    assert [s["body_markdown"].strip() for s in posted(client)["skills"]] == [THEIRS], result.output
+    # Copied back by hand, it is a skill like any other, and a folder named on the command line is taken as it is.
+    assert "Discovered 1 skill" in sync(client, str(kept.parent), "--dry-run").output
+
+
+def test_one_refused_skill_does_not_stop_the_others(project, tmp_path):
+    good, bad = skill(tmp_path / "s" / "good", "good"), skill(tmp_path / "s" / "a-bad", "Bad Name")
+    client = MagicMock()
+    client._http.post.side_effect = [
+        response({"details": {"errors": [{"field": "body.skills.0.name", "message": "Value error, use lowercase"}]}}, status=422,
+                 text='{"detail": "Request validation failed"}'),
+        response({"actions": [{"name": "good", "action": "created", "new_version_number": 1}]}),
+    ]
+    result = sync(client, "s")
+    assert [s["name"] for s in posted(client)["skills"]] == ["good"]
+    assert "+ good (v1)" in result.output and "failed      1" in result.output, result.output
+    assert str(bad) in result.output and "use lowercase" in result.output and "Value error" not in result.output, result.output
+    assert str(good) not in result.output
+    assert result.exit_code == 1, "a script must hear that not everything was synced"
+
+
+def test_two_files_with_one_name_and_two_texts_are_both_left_out(project, tmp_path):
+    """Each sync uploaded one over the other, a new version every time."""
+    one, two = skill(tmp_path / "s" / "a", "tone", "First text."), skill(tmp_path / "s" / "b", "tone", "Second text.")
+    skill(tmp_path / "s" / "c", "same"), skill(tmp_path / "s" / "d", "same"), skill(tmp_path / "s" / "e", "other")
+    client = MagicMock()
+    client._http.post.return_value = response({"actions": []})
+    result = sync(client, "s")
+    assert [s["name"] for s in posted(client)["skills"]] == ["same", "other"], result.output
+    assert str(one) in result.output and str(two) in result.output and result.exit_code == 1, result.output
+
+
+def test_a_file_that_is_not_utf8_is_skipped_and_named(project, tmp_path):
+    skill(tmp_path / "s" / "good", "good")
+    odd = skill(tmp_path / "s" / "odd", "odd")
+    odd.write_bytes(b"---\nname: caf\xe9\ndescription: x\n---\n\nbody\n")
+    client = MagicMock()
+    client._http.post.return_value = response({"actions": [{"name": "good", "action": "no_change"}]})
+    result = sync(client, "s")
+    assert result.exit_code == 0 and str(odd) in result.output and "UTF-8" in result.output, repr(result.exception)
+    assert [s["name"] for s in posted(client)["skills"]] == ["good"]
+    scanned = CliRunner().invoke(cli, ["skills", "scan", "s"])
+    assert scanned.exit_code == 1 and isinstance(scanned.exception, SystemExit), "an unread file must not pass as clean"
+    assert str(odd) in scanned.output and "UTF-8" in scanned.output, scanned.output

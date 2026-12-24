@@ -60,3 +60,33 @@ def test_replay_run_dry_run_submits_nothing():
     assert result.exit_code == 0, result.output
     assert "1 pending task" in result.output
     client.submit_replay_result.assert_not_called()
+
+
+def _replay(agent_fn, *, arrives, path="mod:fn"):
+    client = MagicMock()
+    client.get_replay_batch.return_value = _batch()
+    client.submit_replay_result.return_value = {}
+    loads = {} if agent_fn is None else {"return_value": agent_fn}
+    with patch("decimalai._config._get_client", return_value=client), \
+         patch("decimalai.replay.tasks.load_agent_fn", **loads) if agent_fn else patch("decimalai.replay.tasks.logger"), \
+         patch("decimalai.replay.tasks._latest_trace_id", return_value="base"), \
+         patch("decimalai.replay.tasks._wait_for_new_trace", return_value=arrives), \
+         patch("decimalai.init"):
+        result = CliRunner().invoke(cli, ["replay", "run", "b1", "--agent-fn", path, "--api-key", "dai_sk_test"])
+    return client, result
+
+
+def test_a_replay_that_recorded_no_run_has_failed():
+    """`replay.run()` has always said so; the command counted it as completed and exited 0."""
+    client, result = _replay(lambda x: "out", arrives=None)
+    assert result.exit_code == 1, result.output
+    assert "no run" in result.output and "Failed:     1" in result.output and "Completed:  0" in result.output, result.output
+    client.submit_replay_result.assert_called_once_with(task_id="rt1", status="failed")
+
+
+def test_an_agent_function_that_cannot_be_used_is_a_sentence():
+    for path in ("agent", ":", "", "json:", ":run", "json:__name__", "no_such_module:run", "json:no_such_function"):
+        client, result = _replay(None, arrives=None, path=path)
+        assert isinstance(result.exception, SystemExit) and result.exit_code == 1, (path, repr(result.exception))
+        assert "module" in result.output or "not callable" in result.output, (path, result.output)
+        client.submit_replay_result.assert_not_called()
