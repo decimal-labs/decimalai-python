@@ -17,6 +17,9 @@ and patch releases are fixes.
 
 ### Fixed
 
+- `decimalai skills benchmark` on a skill with no test cases printed "✓ 0/0 passed · verdict: fail". It
+  now says that nothing was tested, and where to write test cases. It also rounds a half up, as the
+  skill's page does: 5 of 8 cases read 62% in the terminal and 63% on the page.
 - A check that returned NaN, as dividing by an empty total with numpy does, was recorded as 100%, passed.
   It now records no score, and the log names the check. The same for an infinite score.
 - The pull-request check, set up as the guide says (`flush_manifest_for_ci(chain=agent)`), failed pull

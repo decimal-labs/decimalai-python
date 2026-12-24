@@ -1,6 +1,7 @@
 """DecimalAI CLI — command-line interface."""
 
 import logging
+import math
 import os
 import time
 import urllib.parse
@@ -2507,6 +2508,13 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
         m = run.get("aggregate_metrics") or {}
         click.echo("")
         verdict = run.get("overall_verdict") or "unknown"
+        report_ref = run.get("url_slug") or name
+        page = f"{_dashboard_url(base_url)}/skills/{report_ref}?tab=benchmark"
+        if not run.get("total_cases"):
+            # The platform stores such a run as "fail", which read "✓ 0/0 passed · verdict: fail".
+            click.echo(f"  ✗ Nothing was tested: {name} has no test cases yet.", err=True)
+            click.echo(f"    Write some in {eval_yaml_path} and run this again, or on its page: {page}", err=True)
+            return
         # A run that ERRORED never measured anything — wearing the same ✓ as a
         # passing run made "✓ 0/2 passed · verdict: error" read like a result.
         click.echo(
@@ -2526,13 +2534,17 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
             # Same defect the web report already fixed — see the MetricCell
             # guards in BenchmarkReport.tsx. Null must render "—": a fabricated
             # 0% would report a measurement that never ran.
+            # Halves go up, as on the page: 5 of 8 is 62.5%, which Python's own rounding makes 62.
+            def _whole(v):
+                return math.floor(v + 0.5)
+
             def _pct(v):
-                return "—" if v is None else f"{v * 100:.0f}%"
+                return "—" if v is None else f"{_whole(round(v * 100, 6))}%"
 
             delta_pts = pr.get("delta_pts")
             delta = (
                 "—" if delta_pts is None
-                else f"{'+' if delta_pts >= 0 else ''}{delta_pts:.0f} pts"
+                else f"{'+' if delta_pts >= 0 else ''}{_whole(delta_pts)} pts"
             )
             click.echo(
                 f"    Pass rate:    "
@@ -2568,11 +2580,7 @@ def skills_benchmark(skill_dir, api_key, base_url, model, runs, trials):
                 click.echo(f"    ✗ {case}  outcome={r['outcome']}")
 
         click.echo("")
-        report_ref = run.get("url_slug") or name
-        click.echo(
-            f"  Full report: {_dashboard_url(base_url)}"
-            f"/skills/{report_ref}?tab=benchmark"
-        )
+        click.echo(f"  Full report: {page}")
     finally:
         client.close()
 
