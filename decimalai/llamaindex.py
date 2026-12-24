@@ -340,6 +340,7 @@ class DecimalSpanHandler:
             "cache_read_tokens": None,
             "cache_creation_tokens": None,
             "temperature": None,
+            "tool_name": _tool_name(instance) if span_type == "tool" else None,
             "is_llm_call": False,
             # The exact request/response text, for LlmCallRecord. Distinct from
             # the previews above: a preview is truncated for a human, these two
@@ -916,12 +917,16 @@ class DecimalSpanHandler:
                 "embed": SpanType.OTHER,
                 "llm": SpanType.LLM,
             }.get(sd.get("span_type", "other"), SpanType.OTHER)
+            # A tool's step goes by the tool's own name. A tool that wraps another runs it in a step below its own.
+            tool = sd.get("tool_name")
+            if tool and tool not in {self._spans.get(sid, {}).get("tool_name") for sid in self._ancestors(sd["id"])}:
+                span_type = SpanType.TOOL
 
             trace_spans.append(TraceSpan(
                 id=span_uuids[sd["id"]],
                 parent_span_id=self._nearest_ancestor_span(sd["id"], span_uuids),
                 span_type=span_type,
-                name=sd.get("name", "unknown"),
+                name=tool if tool and span_type == SpanType.TOOL else sd.get("name", "unknown"),
                 status=Status.SUCCESS if sd["status"] == "success" else Status.ERROR,
                 started_at=sd.get("started_at"),
                 ended_at=sd.get("ended_at"),
@@ -1305,6 +1310,14 @@ def _is_setup_tree(spans_data: List[Dict[str, Any]]) -> bool:
 _SPAN_ID_UUID_SUFFIX = re.compile(
     r"-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+
+
+def _tool_name(tool: Any) -> Optional[str]:
+    try:
+        name = tool.metadata.name
+    except Exception:
+        return None
+    return name if isinstance(name, str) and name else None
 
 
 def _get_span_name(

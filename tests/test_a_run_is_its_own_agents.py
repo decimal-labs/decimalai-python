@@ -523,6 +523,24 @@ def test_what_a_model_asks_of_a_tool_is_a_call_and_not_its_words(platform, monke
     assert all(turn.get("tool_calls") for turn in turns), "a later turn's messages hold an answer of nothing"
 
 
+@pytest.mark.parametrize("framework", [framework for framework, ways in ON_THE_WAY.items() if ASKS in ways])
+def test_what_a_helper_says_is_said_inside_the_tool_that_asked_it(platform, monkeypatch, framework):
+    """That is how a training set tells the agent's turns from its helper's: all that LlamaIndex's calls share is one run."""
+    FRAMEWORKS[framework](monkeypatch)(ASKS)
+    (run,) = platform.runs_of()
+    steps = {step.id: step for step in run.spans}
+
+    def in_a_tool(step):
+        above = steps.get(step.parent_span_id)
+        return above is not None and (above.span_type.value == "tool" or in_a_tool(above))
+
+    own = [turn for turn in run.llm_calls if not (turn.span_id in steps and (steps[turn.span_id].span_type.value == "tool" or in_a_tool(steps[turn.span_id])))]
+    asked = [call.tool_name for turn in own for call in turn.tool_calls or []]
+    assert [step.name for step in run.spans if step.span_type.value == "tool" and not in_a_tool(step)] == asked and len(asked) == 1
+    said = [(turn.output or {}).get("content") for turn in own]
+    assert [words for words in said if words] == [ANSWERED]
+
+
 @pytest.mark.parametrize("framework, way", [(framework, way) for framework, ways in IT_FAILS.items() for way in ways])
 def test_a_run_that_does_not_answer_failed(platform, monkeypatch, framework, way):
     run = FRAMEWORKS[framework](monkeypatch)
@@ -659,6 +677,27 @@ def test_a_llamaindex_agent_asks_its_model_as_often_as_it_does(platform, monkeyp
     assert len(run.llm_calls) == calls
     assert all(call.output["content"] or call.tool_calls for call in run.llm_calls)
     assert "propagation context" not in caplog.text, "every run of an agent warns, with a traceback"
+
+
+def test_a_llamaindex_tool_that_wraps_another_is_used_once(platform, monkeypatch):
+    _llamaindex(monkeypatch)
+    from llama_index.core.query_engine import CustomQueryEngine
+    from llama_index.core.tools import FunctionTool, adapt_to_async_tool
+
+    def look_up_order(order_id: str) -> str:
+        """Look up an order."""
+        return FOUND
+
+    inner = FunctionTool.from_defaults(look_up_order)
+    shop = FunctionTool.from_defaults(lambda order_id: inner.call(order_id).content, name="ask_the_shop", description="Ask the shop.")
+
+    class Support(CustomQueryEngine):
+        def custom_query(self, question: str) -> str:
+            return str(asyncio.run(adapt_to_async_tool(shop).acall(order_id="4312")))
+
+    assert str(Support().query(ASKED)) == FOUND
+    (run,) = platform.runs_of()
+    assert [step.name for step in run.spans if step.span_type.value == "tool"] == ["ask_the_shop", "look_up_order"]
 
 
 def test_what_a_llamaindex_program_was_asked(platform, monkeypatch):

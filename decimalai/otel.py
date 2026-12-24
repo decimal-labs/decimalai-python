@@ -1856,6 +1856,15 @@ class DecimalSpanExporter:
                 )
                 trace_spans.append(trace_span)
 
+        # CrewAI runs "Search the web" for what its model was offered, and asked for, as "search_the_web".
+        # The version and the calls say the second, so the step does too.
+        said = {*seen_tools["offered"], *(tc.tool_name for call in llm_calls for tc in call.tool_calls)}
+        for step in trace_spans:
+            same = [each for each in said if _letters(each) == _letters(step.name)] if step.span_type == SpanType.TOOL else []
+            if step.name not in said and len(same) == 1:
+                seen_tools["called"].pop(step.name, None)
+                step.name = same[0]
+
         for call_id, outcome, outcome_status in tool_outcomes:
             record = requested_calls.get(call_id)
             if record is not None:
@@ -2499,6 +2508,11 @@ class _ModelCall(NamedTuple):
     asked_for_a_tool: bool
     model: Dict[str, Any]
     prompt: Optional[str]
+
+
+def _letters(name: str) -> str:
+    """A tool's name without what a framework changes to make it fit for a model: spaces, signs, capitals."""
+    return re.sub(r"[\W_]", "", name).lower()
 
 
 def _runs_a_tool(attrs: Dict[str, Any]) -> bool:
