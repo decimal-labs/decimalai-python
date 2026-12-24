@@ -62,10 +62,10 @@ def test_replay_run_dry_run_submits_nothing():
     client.submit_replay_result.assert_not_called()
 
 
-def _replay(agent_fn, *, arrives, path="mod:fn"):
+def _replay(agent_fn, *, arrives, path="mod:fn", scored=None):
     client = MagicMock()
     client.get_replay_batch.return_value = _batch()
-    client.submit_replay_result.return_value = {}
+    client.submit_replay_result.return_value = scored or {}
     loads = {} if agent_fn is None else {"return_value": agent_fn}
     with patch("decimalai._config._get_client", return_value=client), \
          patch("decimalai.replay.tasks.load_agent_fn", **loads) if agent_fn else patch("decimalai.replay.tasks.logger"), \
@@ -90,3 +90,15 @@ def test_an_agent_function_that_cannot_be_used_is_a_sentence():
         assert isinstance(result.exception, SystemExit) and result.exit_code == 1, (path, repr(result.exception))
         assert "module" in result.output or "not callable" in result.output, (path, result.output)
         client.submit_replay_result.assert_not_called()
+
+
+def test_a_replay_that_scored_a_fail_has_failed():
+    """The page for this command says it exits 1 if any replay fails; one read "✓ … fail", "Failed: 0", exit 0."""
+    _, result = _replay(lambda x: "out", arrives="new-trace", scored={"eval_verdict": "fail"})
+    assert result.exit_code == 1 and "✗ [1/1] rt1: fail" in result.output, result.output
+    assert "Failed:     1" in result.output and "Completed:  1" in result.output, result.output
+
+
+def test_a_replay_to_look_at_has_not_failed():
+    _, result = _replay(lambda x: "out", arrives="new-trace", scored={"eval_verdict": "review"})
+    assert result.exit_code == 0 and "✓ [1/1] rt1: review" in result.output, result.output

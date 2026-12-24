@@ -44,6 +44,10 @@ and patch releases are fixes.
 - `decimalai datasets build` that finds no runs said "Built version …: 0 rows". It now says that nothing was built and
   that the current version stays, and exits 1. `datasets export -o` makes the folder it is told to write
   in, and ends the file with a line break.
+- `replay.run()`, `replay.run_sessions()` and `decimalai replay run` could compare a replay with a customer's run that
+  your live agent recorded at the same moment. They now take the run your own process sent.
+- `decimalai replay run` printed a replay that scored "fail" with a ✓, counted no failure and exited 0. It now counts as
+  failed, and the command exits 1.
 - `decimalai replay run` counted a task as completed when your agent recorded no run for it. That is now a failure that
   says so, and the command waits until the run has been sent before it looks for it. A wrong `--agent-fn` gets a
   sentence instead of a traceback.

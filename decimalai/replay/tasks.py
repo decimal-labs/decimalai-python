@@ -68,6 +68,12 @@ class ReplayResults:
 # ── Trace correlation helpers ─────────────────────────────────────
 
 
+def _delivered(agent_name: str) -> Optional[str]:
+    """The newest run of ``agent_name`` this process itself has sent, or None."""
+    from .. import _config
+    return _config.delivered_runs.get(agent_name)
+
+
 def _latest_trace_id(client: Any, agent_name: str) -> Optional[str]:
     """Return the id of the most recent trace for ``agent_name``, or None."""
     recent = client.list_traces(limit=1, agent_name=agent_name)
@@ -81,8 +87,15 @@ def _wait_for_new_trace(
     baseline_trace_id: Optional[str],
     attempts: int = 10,
     interval_s: float = 0.2,
+    *,
+    delivered_before: Optional[str] = None,
 ) -> Optional[str]:
-    """Wait for a trace NEWER than ``baseline_trace_id`` to appear.
+    """Wait for the run the replay just made.
+
+    When this process sends the agent's runs itself, that is the run it sent since
+    ``delivered_before``, whatever the live agent recorded meanwhile. When the agent
+    runs somewhere else (behind an HTTP call, say), it is the first trace NEWER than
+    ``baseline_trace_id`` to appear on the platform.
 
     Replaying re-runs the agent, which (via instrument()) exports a fresh
     trace asynchronously. Naively taking ``list_traces(limit=1)[0]`` after
@@ -92,8 +105,7 @@ def _wait_for_new_trace(
 
     We capture the most-recent id BEFORE running the agent and accept a
     result here only when the most-recent id has CHANGED from that
-    baseline — i.e. it's genuinely the trace this replay just produced.
-    Returns the new id, or None if no new trace appeared in time.
+    baseline. Returns the new id, or None if no new trace appeared in time.
     """
     import time
 
@@ -101,7 +113,12 @@ def _wait_for_new_trace(
 
     decimalai.flush()  # the run may still be in this process's own queue
     for _ in range(max(1, attempts)):
+        own = _delivered(agent_name)
+        if own is not None and own != delivered_before:
+            return own
         time.sleep(interval_s)
+        if own is not None:
+            continue  # its runs come from here, so a newer one on the platform is somebody else's
         latest = _latest_trace_id(client, agent_name)
         if latest is not None and latest != baseline_trace_id:
             return latest
@@ -412,7 +429,7 @@ def run(
             # 3. Capture the latest trace id BEFORE running the agent so we
             #    can tell the replay's freshly-exported trace apart from any
             #    pre-existing/concurrent trace for the same agent.
-            baseline_trace_id = _latest_trace_id(client, agent_name)
+            baseline_trace_id, delivered_before = _latest_trace_id(client, agent_name), _delivered(agent_name)
 
             # 4. Call the user's agent function
             logger.debug("Replaying %d/%d: %s...", i + 1, len(prompts), prompt.user_input[:60])
@@ -440,7 +457,7 @@ def run(
             #    NEWER than the baseline. Avoids linking a stale/concurrent
             #    trace when async export lags or another trace lands first.
             replayed_trace_id = _wait_for_new_trace(
-                client, agent_name, baseline_trace_id
+                client, agent_name, baseline_trace_id, delivered_before=delivered_before
             )
 
             if replayed_trace_id:
@@ -598,7 +615,7 @@ def run_sessions(
                 # Capture latest trace id BEFORE running the agent so we can
                 # distinguish this turn's freshly-exported trace from any
                 # pre-existing/concurrent trace for the same agent.
-                baseline_trace_id = _latest_trace_id(client, agent_name)
+                baseline_trace_id, delivered_before = _latest_trace_id(client, agent_name), _delivered(agent_name)
 
                 # Call agent with or without history
                 if accepts_history:
@@ -616,7 +633,7 @@ def run_sessions(
                 # than the baseline — rather than blindly taking the most
                 # recent one (which may be stale or another concurrent run).
                 replayed_trace_id = _wait_for_new_trace(
-                    client, agent_name, baseline_trace_id
+                    client, agent_name, baseline_trace_id, delivered_before=delivered_before
                 )
 
                 if replayed_trace_id:

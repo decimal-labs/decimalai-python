@@ -9,6 +9,9 @@ The fix captures the most-recent trace id BEFORE running the agent and
 accepts only a trace NEWER than that baseline.
 
 No backend — the client is faked.
+
+Since 2026-12-25 a replay goes by what its own process sent: "newer than the
+baseline" is also true of a run the live agent recorded in the same second.
 """
 
 from unittest.mock import MagicMock, patch
@@ -126,3 +129,62 @@ def test_wait_for_new_trace_sends_the_run_before_it_starts_looking(monkeypatch):
     client = MagicMock()
     client.list_traces.side_effect = lambda **_: {"traces": [{"id": arrived[-1]}]}
     assert _wait_for_new_trace(client, "agent", baseline_trace_id="old", attempts=1, interval_s=0.0) == "new"
+
+
+class _Live:
+    """The platform while the live agent is busy: a run of its own arrives before every look."""
+
+    def __init__(self):
+        self.n = 0
+
+    def list_traces(self, **_):
+        self.n += 1
+        return {"traces": [{"id": f"live-{self.n}"}]}
+
+
+def _replayed(agent_fn, monkeypatch, prompts=("a", "b")):
+    from decimalai import _config
+
+    monkeypatch.setattr(_config, "delivered_runs", {}, raising=False)
+    links = []
+    asked = [ReplayPrompt(trace_id=f"old-{q}", user_input=q, agent_name="bot") for q in prompts]
+    with patch.object(tasks, "get_prompts", return_value=asked), \
+         patch.object(tasks, "link", side_effect=lambda a, b: links.append((a, b)) or {"eval_verdict": "pass"}), \
+         patch("decimalai._config._get_client", return_value=_Live()):
+        return links, tasks.run(agent_fn=agent_fn, agent_name="bot")
+
+
+def _sends(run_id, agent_name="bot"):
+    from decimalai import _config
+
+    _config.delivered_runs[agent_name] = run_id
+
+
+def test_a_replay_is_linked_to_the_run_it_made_not_to_a_customer_s(monkeypatch):
+    links, _ = _replayed(lambda q: _sends(f"new-{q}"), monkeypatch)
+    assert links == [("old-a", "new-a"), ("old-b", "new-b")]
+
+
+def test_a_replay_that_sent_nothing_does_not_take_a_customer_s_run(monkeypatch):
+    links, results = _replayed(lambda q: _sends("new-a") if q == "a" else None, monkeypatch)
+    assert links == [("old-a", "new-a")]
+    assert (results.completed, results.passed, results.failed) == (2, 1, 1)
+
+
+def test_an_agent_that_runs_somewhere_else_is_found_on_the_platform(monkeypatch):
+    """Its runs never pass through this process, so the first newer one is all there is to go by."""
+    links, _ = _replayed(lambda q: _sends("helper-run", "another-bot"), monkeypatch, prompts=("a",))
+    assert links == [("old-a", "live-2")]
+
+
+def test_the_client_remembers_the_runs_it_delivered(monkeypatch):
+    from decimalai import _config
+    from decimalai._client import DecimalAIClient
+    from decimalai.schema.trace import RunTrace
+
+    monkeypatch.setattr(_config, "delivered_runs", {})
+    client = DecimalAIClient(api_key="dai_sk_test", base_url="http://localhost:1")
+    monkeypatch.setattr(client, "_request_with_retry", lambda *a, **k: MagicMock())
+    run = RunTrace(agent_name="bot", manifest_id="v1")
+    client.ingest_trace(run)
+    assert _config.delivered_runs == {"bot": str(run.id)}

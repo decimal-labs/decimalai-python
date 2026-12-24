@@ -3285,6 +3285,7 @@ def replay_run(batch_id, agent_fn, api_key, base_url, dry_run, no_skip_failed):
     from .._config import _get_client
     from ..replay.tasks import (
         _call_agent,
+        _delivered,
         _latest_trace_id,
         _wait_for_new_trace,
         load_agent_fn,
@@ -3339,7 +3340,7 @@ def replay_run(batch_id, agent_fn, api_key, base_url, dry_run, no_skip_failed):
             click.echo(f"  ⊘ [{i}/{total}] {str(task_id)[:8]}: skipped (no input)")
             continue
 
-        baseline = _latest_trace_id(client, agent_name)
+        baseline, delivered_before = _latest_trace_id(client, agent_name), _delivered(agent_name)
         try:
             _call_agent(fn, user_input)
         except Exception as e:
@@ -3355,7 +3356,7 @@ def replay_run(batch_id, agent_fn, api_key, base_url, dry_run, no_skip_failed):
 
         # The backend auto-scores when eval_score is omitted and the replayed
         # trace exists, so we only need to submit the new trace id.
-        new_trace_id = _wait_for_new_trace(client, agent_name, baseline)
+        new_trace_id = _wait_for_new_trace(client, agent_name, baseline, delivered_before=delivered_before)
         if not new_trace_id:
             # As `replay.run()` counts it: with no run there is nothing to compare.
             failed += 1
@@ -3374,6 +3375,12 @@ def replay_run(batch_id, agent_fn, api_key, base_url, dry_run, no_skip_failed):
         verdict = (result or {}).get("eval_verdict")
         if verdict in ("keep", "pass"):
             passed += 1
+        if verdict == "fail":
+            failed += 1
+            click.echo(f"  ✗ [{i}/{total}] {str(task_id)[:8]}: fail", err=True)
+            if no_skip_failed:
+                raise SystemExit(1)
+            continue
         click.echo(f"  ✓ [{i}/{total}] {str(task_id)[:8]}: {verdict or 'completed'}")
 
     click.echo("")

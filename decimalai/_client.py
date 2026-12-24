@@ -794,6 +794,8 @@ class DecimalAIClient:
             "POST", "/api/v1/traces", json=payload, idempotent=True
         )
         logger.debug("Ingested trace %s", trace.id)
+        from . import _config
+        _config.delivered_runs[trace.agent_name] = str(trace.id)
         return cast(IngestionResult, resp.json())
 
     def ingest_traces_batch(self, traces: List[RunTrace]) -> IngestionResult:

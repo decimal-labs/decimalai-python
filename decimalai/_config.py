@@ -930,6 +930,10 @@ def _extract_trace_id(args: tuple) -> Optional[str]:
 # Global sender instance
 _sender = BackgroundSender()
 
+# The newest run this process delivered for each agent, so a replay links the run it made and not
+# one the live agent recorded in the same second.
+delivered_runs: Dict[str, str] = {}
+
 
 # ---- deferred manifest registration ------------------------------------
 #
