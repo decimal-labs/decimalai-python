@@ -181,3 +181,29 @@ class TestWhatAToolWasGiven:
         recorded = _tool_inputs("", given)
         given["fields"].append("eta")
         assert recorded == {"fields": ["state"]}
+
+
+def test_a_turn_of_blocks_says_its_words_and_asks_for_its_tools():
+    """Claude's own shape: a turn that asked for a tool "said" its blocks, as Python text, in its reply and in every later request."""
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    from decimalai.langchain import CallbackHandler
+
+    look = {"name": "look_up", "args": {"order_id": "4312"}, "id": "toolu_1"}
+    block = {"type": "tool_use", "id": "toolu_1", "name": "look_up", "input": {"order_id": "4312"}}
+    silent = AIMessage(content=[{"type": "thinking", "thinking": "Hm.", "signature": "s"}, block], tool_calls=[look])
+    spoken = AIMessage(content=[{"type": "text", "text": "Let me look."}, block], tool_calls=[look])
+    call = {"id": "toolu_1", "type": "function", "function": {"name": "look_up", "arguments": '{"order_id": "4312"}'}}
+    for turn, words in ((silent, ""), (spoken, "Let me look.")):
+        handler = CallbackHandler(agent_name="support", auto_send=False)
+        root, first, second = uuid4(), uuid4(), uuid4()
+        handler.on_chain_start({"name": "agent"}, {"input": "x"}, run_id=root)
+        handler.on_chat_model_start({"name": "ChatAnthropic"}, [[HumanMessage("Where is it?")]], run_id=first, parent_run_id=root)
+        reply = MagicMock(llm_output={}, generations=[[MagicMock(message=turn, text=words, generation_info={})]])
+        handler.on_llm_end(reply, run_id=first, parent_run_id=root)
+        given = [HumanMessage("Where is it?"), turn, ToolMessage([{"type": "text", "text": "Shipped."}], tool_call_id="toolu_1")]
+        handler.on_chat_model_start({"name": "ChatAnthropic"}, [given], run_id=second, parent_run_id=root)
+        asked, then = handler.build_trace().llm_calls
+        assert asked.output["content"] == words
+        assert then.rendered_input[1:] == [{"role": "assistant", "content": words, "tool_calls": [call]},
+                                           {"role": "tool", "content": "Shipped.", "tool_call_id": "toolu_1"}]

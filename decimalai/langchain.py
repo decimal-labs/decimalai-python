@@ -63,6 +63,7 @@ from .integrations._lc_compat import (
     extract_provider,
     extract_token_usage,
     extract_tool_call_names,
+    extract_tool_calls,
     normalize_role,
 )
 from .schema.common import FinishReason, SpanType, Status
@@ -78,6 +79,7 @@ from .schema.trace import (
     RunTrace,
     ToolCallRecord,
     TraceSpan,
+    chat_tool_call,
 )
 
 logger = logging.getLogger("decimalai.langchain")
@@ -2381,10 +2383,14 @@ class CallbackHandler(_CallbackBase):
         rendered_input = []
         for msg_list in messages:
             for msg in msg_list:
-                rendered_input.append({
-                    "role": normalize_role(msg),
-                    "content": extract_message_content(msg),
-                })
+                entry = {"role": normalize_role(msg), "content": extract_message_content(msg)}
+                # A turn that only asked for a tool read as an empty message, and its result as nobody's.
+                asked = [chat_tool_call(str(tc["name"]), tc["args"], tc["id"]) for tc in extract_tool_calls(msg)]
+                if asked:
+                    entry["tool_calls"] = asked
+                if entry["role"] == "tool" and getattr(msg, "tool_call_id", None):
+                    entry["tool_call_id"] = str(msg.tool_call_id)
+                rendered_input.append(entry)
 
         call = LlmCallRecord(
             id=call_id,

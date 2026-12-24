@@ -98,6 +98,10 @@ def normalize_role(message: Any) -> str:
     return role_map.get(str(role), str(role))
 
 
+#: Parts of a message that are no words: what else a model sends in a list (Claude: every turn that asks for a tool).
+_WORDLESS = ("tool_use", "tool_call", "input_json_delta", "thinking", "redacted_thinking", "reasoning")
+
+
 def extract_message_content(message: Any) -> str:
     """Extract text content from a LangChain message.
 
@@ -122,7 +126,8 @@ def extract_message_content(message: Any) -> str:
                 text_parts.append(part)
             elif isinstance(part, dict) and part.get("type") == "text":
                 text_parts.append(part.get("text", ""))
-        return " ".join(text_parts) if text_parts else str(content)
+        rest = [part for part in content if not (isinstance(part, dict) and part.get("type") in _WORDLESS)]
+        return " ".join(text_parts) if text_parts else str(rest) if rest else ""
 
     return str(content)
 

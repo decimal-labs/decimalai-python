@@ -42,6 +42,7 @@ Requires: ``pip install "decimalai[llamaindex]"``
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import re
 import sys
@@ -53,7 +54,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID, uuid4
 
 from ._usage import anthropic_cache_split
-from .schema.trace import FINAL_OUTPUT_MAX_CHARS
+from .schema.trace import FINAL_OUTPUT_MAX_CHARS, ToolCallRecord, chat_tool_call
 
 logger = logging.getLogger("decimalai.llamaindex")
 
@@ -345,6 +346,7 @@ class DecimalSpanHandler:
             # are what an SFT/replay consumer reads back as the turn itself.
             "rendered_input": None,
             "output_text": None,
+            "tool_calls": None,
         }
 
         # Extract LLM metadata only for true chat/completion spans. Key off the
@@ -888,9 +890,11 @@ class DecimalSpanHandler:
                 provider=sd.get("provider"),
                 rendered_input=sd.get("rendered_input"),
                 output=(
-                    {"role": "assistant", "content": sd["output_text"]}
-                    if sd.get("output_text") else None
+                    {"role": "assistant", "content": sd.get("output_text") or ""}
+                    if sd.get("output_text") or sd.get("tool_calls") else None
                 ),
+                # What came of a call is in the model's next request, where the platform reads it.
+                tool_calls=[ToolCallRecord(tool_name=name, args=args) for _, name, args in sd.get("tool_calls") or []],
                 input_tokens=sd.get("input_tokens"),
                 output_tokens=sd.get("output_tokens"),
                 cache_read_tokens=sd.get("cache_read_tokens"),
@@ -1159,7 +1163,7 @@ def _merge_llm_spans(group: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
     merged = dict(group[0])
     for field in ("model_name", "provider", "output_tokens",
-                  "temperature", "rendered_input", "output_text"):
+                  "temperature", "rendered_input", "output_text", "tool_calls"):
         if merged.get(field) is None:
             for sd in group[1:]:
                 if sd.get(field) is not None:
@@ -1396,6 +1400,26 @@ def _message_text(message: Any) -> Optional[str]:
     return joined or None
 
 
+def _asked_for(message: Any) -> List[Tuple[Optional[str], str, Dict[str, Any]]]:
+    """The tools a chat message asks for: each call's id, the tool's name and its inputs by name.
+
+    LlamaIndex keeps them in the message's blocks, and :func:`_message_text` reads only words. Until 2026-12-24
+    a turn that asked for a tool was recorded as an answer of nothing.
+    """
+    calls = []
+    for block in getattr(message, "blocks", None) or []:
+        if getattr(block, "block_type", None) != "tool_call":
+            continue
+        args = block.tool_kwargs
+        if isinstance(args, str):  # as the provider streamed it
+            try:
+                args = json.loads(args or "{}")
+            except ValueError:
+                pass
+        calls.append((block.tool_call_id, block.tool_name, dict(args) if isinstance(args, Mapping) else {"input": args}))
+    return calls
+
+
 def _node_text(obj: Any) -> Optional[str]:
     """The text of a LlamaIndex node (``TextNode``, ``NodeWithScore``, …).
 
@@ -1591,12 +1615,18 @@ def _rendered_input_from_bound_args(bound_args: Any) -> Optional[List[Dict[str, 
         out: List[Dict[str, Any]] = []
         try:
             for message in messages:
-                text = _message_text(message)
-                if not text:
-                    continue
+                text, calls = _message_text(message), _asked_for(message)
                 role = getattr(message, "role", None)
-                role = getattr(role, "value", role)
-                out.append({"role": str(role or "user"), "content": text})
+                role = str(getattr(role, "value", role) or "user")
+                if not text and not calls and role != "tool":
+                    continue
+                entry: Dict[str, Any] = {"role": role, "content": text or ""}
+                if calls:
+                    entry["tool_calls"] = [chat_tool_call(name, args, call_id) for call_id, name, args in calls]
+                answers = (getattr(message, "additional_kwargs", None) or {}).get("tool_call_id")
+                if role == "tool" and answers:
+                    entry["tool_call_id"] = str(answers)
+                out.append(entry)
         except TypeError:  # pragma: no cover - not iterable after all
             out = []
         if out:
@@ -1747,6 +1777,7 @@ def _read_llm_result(span_data: Dict[str, Any], result: Any) -> None:
     # after the span already exited with a bare generator — still records
     # its completion.
     _fill("output_text", _response_text(result))
+    _fill("tool_calls", _asked_for(getattr(result, "message", None)) or None)
 
     # ChatResponse / CompletionResponse — the provider's own response under
     # `.raw`: an object (openai.ChatCompletion) or a dict of one

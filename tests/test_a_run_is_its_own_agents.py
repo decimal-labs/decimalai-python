@@ -354,9 +354,10 @@ def _llamaindex(monkeypatch: Any) -> Callable[..., Any]:
     pytest.importorskip("llama_index.core")
     from llama_index.core.agent.workflow import FunctionAgent
     from llama_index.core.instrumentation import get_dispatcher
-    from llama_index.core.llms import ChatMessage, ChatResponse, CompletionResponse, LLMMetadata
-    from llama_index.core.llms.function_calling import FunctionCallingLLM
-    from llama_index.core.llms.llm import ToolSelection
+    from llama_index.core.base.llms.types import ToolCallBlock
+    from llama_index.core.llms import ChatMessage, CompletionResponse, LLMMetadata
+    from llama_index.core.llms.callbacks import llm_completion_callback
+    from llama_index.core.llms.mock import MockFunctionCallingLLM
 
     from decimalai.llamaindex import instrument
 
@@ -365,9 +366,10 @@ def _llamaindex(monkeypatch: Any) -> Callable[..., Any]:
     monkeypatch.setattr(root, "event_handlers", list(root.event_handlers))
     instrument(agent_name="support")
 
-    class Model(FunctionCallingLLM):
-        model: str
-        says: str
+    class Model(MockFunctionCallingLLM):
+        """LlamaIndex's own mock, which streams, reports and asks for tools as its real models do."""
+        model: str = ""
+        says: str = ""
         calls: Any = None
         down: bool = False
 
@@ -375,42 +377,20 @@ def _llamaindex(monkeypatch: Any) -> Callable[..., Any]:
         def metadata(self) -> Any:
             return LLMMetadata(model_name=self.model, is_function_calling_model=True, is_chat_model=True)
 
-        def _prepare_chat_with_tools(self, tools: Any, user_msg: Any = None, chat_history: Any = None, **_: Any) -> Any:
-            return {"messages": list(chat_history or []), "tools": tools}
+        def _get_response_generator(self) -> Any:
+            return self.reply
 
-        def get_tool_calls_from_response(self, response: Any, error_on_no_tool_call: bool = True, **_: Any) -> Any:
-            return [ToolSelection(tool_id="c1", tool_name=name, tool_kwargs=ORDER if "look" in name else {})
-                    for name in response.message.additional_kwargs.get("asks for", [])]
-
-        def chat(self, messages: Any, **_: Any) -> Any:
+        def reply(self, messages: Any, **_: Any) -> Any:
             if self.down:
                 raise RuntimeError("no such model")
             if self.calls and messages[-1].role.value != "tool":
-                return ChatResponse(message=ChatMessage("", role="assistant",
-                                                        additional_kwargs={"asks for": [self.calls]}))
-            return ChatResponse(message=ChatMessage(self.says, role="assistant"))
+                return ChatMessage(role="assistant", blocks=[ToolCallBlock(
+                    tool_call_id="c1", tool_name=self.calls, tool_kwargs=ORDER if "look" in self.calls else {})])
+            return ChatMessage(self.says, role="assistant")
 
-        async def achat(self, messages: Any, **_: Any) -> Any:
-            return self.chat.__wrapped__(messages)  # one call, so one step
-
-        async def astream_chat(self, messages: Any, **_: Any) -> Any:
-            answer = self.chat.__wrapped__(messages)
-
-            async def arriving() -> Any:
-                yield answer
-
-            return arriving()
-
-        def complete(self, prompt: Any, **_: Any) -> Any:
+        @llm_completion_callback()
+        async def acomplete(self, prompt: Any, formatted: bool = False, **_: Any) -> Any:
             return CompletionResponse(text=self.says)
-
-        async def acomplete(self, prompt: Any, **_: Any) -> Any:
-            return CompletionResponse(text=self.says)
-
-        def stream_chat(self, *_: Any, **__: Any) -> Any:
-            raise NotImplementedError
-
-        stream_complete = astream_complete = stream_chat
 
     def agent(name: str, says: str, tools: Any = (), **model: Any) -> Any:
         return FunctionAgent(name=name, description=name, system_prompt=f"You are {name}.", tools=list(tools),
@@ -530,17 +510,17 @@ def test_a_run_that_answers_is_its_agents(platform, monkeypatch, framework, way)
     assert run.status.value == "success", "a failure the agent got over failed its run"
 
 
-@pytest.mark.parametrize("framework", [each for each in ON_THE_WAY if each != "LlamaIndex"])
+@pytest.mark.parametrize("framework", ON_THE_WAY)
 def test_what_a_model_asks_of_a_tool_is_a_call_and_not_its_words(platform, monkeypatch, framework):
-    """Repair renames a call's inputs by their names, and a training row says what the model said. LlamaIndex
-    records no calls (its page says so)."""
+    """Repair renames a call's inputs by their names, and a training row says what the model said."""
     FRAMEWORKS[framework](monkeypatch)(TOOL_FAILS)
     (run,) = platform.runs_of()
     asking, *_, last = run.llm_calls
     assert [(call.tool_name, call.args) for call in asking.tool_calls] == [("look_up_order", ORDER)]
     assert not (asking.output or {}).get("content"), "the model said nothing beside its call"
-    said = [message.get("content") for message in last.rendered_input or [] if message["role"] in ("assistant", "model")]
-    assert not any(said), "a later turn's messages say that the model said it"
+    turns = [message for message in last.rendered_input or [] if message["role"] in ("assistant", "model")]
+    assert not any(turn.get("content") for turn in turns), "a later turn's messages say that the model said it"
+    assert all(turn.get("tool_calls") for turn in turns), "a later turn's messages hold an answer of nothing"
 
 
 @pytest.mark.parametrize("framework, way", [(framework, way) for framework, ways in IT_FAILS.items() for way in ways])
@@ -677,7 +657,7 @@ def test_a_llamaindex_agent_asks_its_model_as_often_as_it_does(platform, monkeyp
         _llamaindex(monkeypatch)(way)
     (run,) = platform.runs_of()
     assert len(run.llm_calls) == calls
-    assert all(call.output or call.rendered_input[-1]["content"] for call in run.llm_calls)
+    assert all(call.output["content"] or call.tool_calls for call in run.llm_calls)
     assert "propagation context" not in caplog.text, "every run of an agent warns, with a traceback"
 
 
