@@ -3559,9 +3559,12 @@ def _render_regression_terminal(report: dict, agent_name: str, base_url: str, tr
 
     click.echo(f"  Impact on last {trace_window_days} days of traces ({total} total):")
     click.echo("")
-    click.echo(f"    🔴 HIGH RISK    — {high} traces will break")
-    click.echo(f"    🟡 MEDIUM RISK  — {medium} traces may behave differently")
-    click.echo(f"    🟢 LOW RISK     — {low} traces affected with low risk")
+    for level, count, what in (
+        ("🔴 HIGH RISK   ", high, "will break"),
+        ("🟡 MEDIUM RISK ", medium, "may behave differently"),
+        ("🟢 LOW RISK    ", low, "affected with low risk"),
+    ):
+        click.echo(f"    {level} — {count} {'trace' if count == 1 else 'traces'} {what}")
     click.echo("")
 
     sev_emoji = {
