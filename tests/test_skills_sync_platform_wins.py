@@ -231,3 +231,98 @@ def test_a_file_that_is_not_utf8_is_skipped_and_named(project, tmp_path):
     scanned = CliRunner().invoke(cli, ["skills", "scan", "s"])
     assert scanned.exit_code == 1 and isinstance(scanned.exception, SystemExit), "an unread file must not pass as clean"
     assert str(odd) in scanned.output and "UTF-8" in scanned.output, scanned.output
+
+
+# ── what a sync did not do is said, and a file left alone is not an edit ────────
+
+
+def answers(*actions, **more):
+    client = MagicMock()
+    client._http.post.return_value = response({"actions": list(actions), **more})
+    return client
+
+
+def pulled(**more):
+    return {"name": "refund-tone", "action": "pulled", "body_markdown": THEIRS, "version_number": 3, **more}
+
+
+def test_what_the_sync_left_alone_is_named(project):
+    left = "DecimalAI has a different references/policy.md, which this sync left alone."
+    result = sync(answers({"name": "refund-tone", "action": "no_change", "error": left}))
+    assert result.exit_code == 0, result.output
+    assert f"refund-tone: {left}" in result.output
+
+
+def test_a_file_or_test_case_that_could_not_be_stored_is_named_and_a_failed_skill_only_once(project):
+    result = sync(answers(
+        {"name": "refund-tone", "action": "pushed", "new_version_number": 2},
+        {"name": "other", "action": "failed", "error": "It was deleted on DecimalAI."},
+        failures=[{"name": "refund-tone", "error": "attachments: scripts/big.py is too large"},
+                  {"name": "other", "error": "It was deleted on DecimalAI."}]))
+    assert "✗ refund-tone: attachments: scripts/big.py is too large" in result.output
+    assert result.output.count("It was deleted on DecimalAI.") == 1
+
+
+def test_an_update_without_a_new_version_does_not_claim_it_was_the_header(project):
+    result = sync(answers({"name": "refund-tone", "action": "reconciled_metadata"}))
+    assert "~ refund-tone (its details, files or test cases; no new version)" in result.output
+    assert "metadata" not in result.output
+
+
+@pytest.mark.parametrize("edited_since", [False, True])
+def test_an_edit_left_alone_by_no_apply_pulls_is_not_pushed_over_decimalais_copy_later(project, edited_since):
+    """`--no-apply-pulls` tells DecimalAI's side "taken" all the same, so the next plain sync would
+    read the file as the newer of the two and put it over the colleague's text."""
+    result = sync(answers(pulled(conflict=True)), "--no-apply-pulls")
+    assert tone(project).read_text() == TONE
+    assert "refund-tone (v3): changed on DecimalAI and here; your file is as it was" in result.output
+    mine = TONE + ("One more line.\n" if edited_since else "")
+    tone(project).write_text(mine)
+
+    client = answers(pulled())
+    result = sync(client)
+    assert posted(client)["conflict_policy"] == "remote_wins"
+    assert tone(project).read_text().endswith(THEIRS)
+    (kept,) = list(project.backup_dir.glob("sync-*/refund-tone/SKILL.md"))
+    assert kept.read_text() == mine
+    assert "saved at" in result.output
+
+    # Taken: from here on it is a skill like any other, and the copy put back goes up.
+    tone(project).write_text(mine)
+    client = answers({"name": "refund-tone", "action": "pushed", "new_version_number": 4})
+    sync(client)
+    assert [c.kwargs["json"]["conflict_policy"] for c in client._http.post.call_args_list] == ["remote_wins_on_conflict"]
+
+
+def test_an_old_copy_left_alone_is_replaced_without_a_word_about_edits(project):
+    result = sync(answers(pulled(conflict=False)), "--no-apply-pulls")
+    assert "refund-tone (v3): changed on DecimalAI; your file is as it was" in result.output
+    result = sync(answers(pulled()))
+    assert tone(project).read_text().endswith(THEIRS)
+    assert not project.backup_dir.exists() and "your edits" not in result.output
+
+
+def test_a_skill_left_alone_twice_is_still_left_alone_and_the_others_sync_as_usual(project, tmp_path):
+    skill(tmp_path / "skills" / "orders", "orders")
+    ok = {"name": "orders", "action": "no_change"}
+    sync(answers(pulled(conflict=True), ok), "--no-apply-pulls")
+    client = MagicMock()
+    client._http.post.side_effect = [response({"actions": [ok]}), response({"actions": [pulled()]})]
+    result = sync(client, "--no-apply-pulls")
+    asked = [([s["name"] for s in c.kwargs["json"]["skills"]], c.kwargs["json"]["conflict_policy"])
+             for c in client._http.post.call_args_list]
+    assert asked == [(["orders"], "remote_wins_on_conflict"), (["refund-tone"], "remote_wins")]
+    assert "✓ no_change   1" in result.output and "✓ pulled      1" in result.output
+    client._http.post.side_effect = [response({"actions": [ok]}), response({"actions": [pulled()]})]
+    sync(client)
+    assert [k.read_text() for k in project.backup_dir.glob("sync-*/refund-tone/SKILL.md")] == [TONE]
+
+
+def test_a_file_whose_copy_cannot_be_kept_is_not_overwritten(project):
+    (project.state_dir / "backup").write_text("in the way")
+    result = sync(answers(pulled(conflict=True)))
+    assert tone(project).read_text() == TONE
+    assert "could not keep a copy" in result.output and "your file is as it was" in result.output
+    client = answers(pulled())
+    sync(client)
+    assert posted(client)["conflict_policy"] == "remote_wins", "and it is still not an edit to push"

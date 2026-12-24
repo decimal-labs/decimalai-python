@@ -1806,22 +1806,27 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
     # Stamp this checkout's install identity so the backend records a per-install
     # synced baseline: the conflict rule below reads it, and `decimalai skills status`
     # shows drift from it.
-    from .._install import get_install_identity
+    from .._install import get_install_identity, remember_left_alone
 
     identity = get_install_identity()
     install_id = identity.get("install_id")
     if install_id:
         click.echo(f"  Install: {identity.get('install_label') or install_id[:8]}")
+    # Skills whose newer copy an earlier sync showed but didn't write into the file. DecimalAI counts
+    # that copy as taken, so it would read the file as an edit made since and accept it over the copy.
+    # Asked for on their own, with DecimalAI's copy winning, until the file has it.
+    left_alone: dict = dict(identity.get("left_alone") or {})
 
     # The platform's copy wins a conflict: a body only this checkout changed is pushed,
     # and anything DecimalAI changed is pulled. A platform from before that rule answers
     # 422 and gets newer_wins, which it has always taken; every pull then keeps a copy.
     policy = "remote_wins_on_conflict"
-    client = _make_client(api_key, base_url)
-    try:
+
+    def ask(entries: list, policy: str) -> Tuple[Any, str]:
+        """``(answer, the policy it was given under)``; answer None when each skill was refused."""
         while True:
             sync_body = {
-                "skills": skills_payload,
+                "skills": entries,
                 "conflict_policy": policy,
                 "response_mode": "diff",
                 # Always said, so a new skill reaches the same agents whatever the
@@ -1842,17 +1847,16 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
                     and "conflict_policy" in resp.text):
                 policy = "newer_wins"
                 continue
-            wrong = _refused_skills(resp, len(skills_payload)) if resp.status_code == 422 else {}
+            wrong = _refused_skills(resp, len(entries)) if resp.status_code == 422 else {}
             if not wrong:
                 break
             # One bad name must not keep the others back: say which file, and ask again without it.
             for at, why in wrong.items():
-                name = skills_payload[at]["name"]
+                name = entries[at]["name"]
                 refused.append(f"{name}: {why} ({discovered_paths[name]})")
-            skills_payload = [s for at, s in enumerate(skills_payload) if at not in wrong]
-            if not skills_payload:
-                _echo_refused(refused)
-                raise SystemExit(1)
+            entries = [s for at, s in enumerate(entries) if at not in wrong]
+            if not entries:
+                return None, policy
         if resp.status_code == 422:
             # Surface the backend's per-field validation errors — "422" alone
             # hides exactly the message that tells the user what to rename
@@ -1867,7 +1871,29 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
                 click.echo(f"      {field}: {err.get('message', '')}", err=True)
             raise SystemExit(1)
         resp.raise_for_status()
-        result = resp.json() or {}
+        return resp.json() or {}, policy
+
+    client = _make_client(api_key, base_url)
+    result: dict = {}
+    answered = False
+    try:
+        for entries, wanted in (
+            ([s for s in skills_payload if s["name"] not in left_alone], policy),
+            ([s for s in skills_payload if s["name"] in left_alone], "remote_wins"),
+        ):
+            answer, wanted = ask(entries, wanted) if entries else (None, wanted)
+            if answer is None:
+                continue
+            answered = True
+            for action in answer.get("actions") or []:
+                known = left_alone.get(action.get("name"))
+                if action.get("action") == "pulled" and known is not None:
+                    action["conflict"] = known != _hash_sent(entries, action["name"])
+                elif action.get("action") == "pulled" and action.get("conflict") is None:
+                    # A platform from before `conflict`: the file is compared with what replaces it.
+                    action["compare"] = wanted == "newer_wins"
+            for key, value in answer.items():
+                result[key] = result[key] + value if isinstance(result.get(key), list) and isinstance(value, list) else value
     except SystemExit:
         raise
     except Exception as e:
@@ -1875,14 +1901,16 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
         raise SystemExit(1)
     finally:
         client.close()
+    if not answered:   # each one was refused
+        _echo_refused(refused)
+        raise SystemExit(1)
 
     actions = result.get("actions") or []
     by_action: dict[str, list[dict]] = {
         "created": [], "pushed": [], "pulled": [], "no_change": [],
-        # A frontmatter-only edit (description / title / category / skill-type /
-        # skill-scope / invocation) reconciles metadata without minting a new
-        # version. Counting it as `no_change` would tell the author their edit
-        # did nothing, which is the opposite of what happened.
+        # An edit of the header (description, title, category …), of a file beside the
+        # SKILL.md or of a test case, which makes no new version. Counting it as
+        # `no_change` would tell the author their edit did nothing.
         "reconciled_metadata": [],
         "failed": [],
     }
@@ -1893,7 +1921,7 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
     click.echo(f"  ✓ created     {len(by_action['created'])}")
     click.echo(f"  ✓ no_change   {len(by_action['no_change'])}")
     if by_action["reconciled_metadata"]:
-        click.echo(f"  ✓ metadata    {len(by_action['reconciled_metadata'])}")
+        click.echo(f"  ✓ updated     {len(by_action['reconciled_metadata'])}")
     click.echo(f"  ✓ pushed      {len(by_action['pushed'])}")
     click.echo(f"  ✓ pulled      {len(by_action['pulled'])}")
     if by_action["failed"] or refused:
@@ -1904,13 +1932,23 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
     for item in by_action["pushed"]:
         click.echo(f"    ↑ {item.get('name')} → v{item.get('new_version_number')}")
     for item in by_action["reconciled_metadata"]:
-        click.echo(f"    ~ {item.get('name')} (metadata only — no new version)")
+        click.echo(f"    ~ {item.get('name')} (its details, files or test cases; no new version)")
     for item in by_action["failed"]:
         click.echo(f"    ✗ {item.get('name')}: {item.get('error')}", err=True)
+    # What didn't go up beside a skill that did: a file or eval.yaml that couldn't be stored, and
+    # what both sides changed.
+    whole = {item.get("name") for item in by_action["failed"]}
+    for part in result.get("failures") or []:
+        if isinstance(part, dict) and part.get("name") not in whole:
+            click.echo(f"    ✗ {part.get('name')}: {part.get('error')}", err=True)
+    for item in actions:
+        if item.get("action") != "failed" and item.get("error"):
+            click.echo(f"    ! {item.get('name')}: {item['error']}", err=True)
     _echo_refused(refused)
     _echo_sync_agent(result, agent_name, offer_scope, created=len(by_action["created"]))
 
     pulled = by_action["pulled"]
+    not_written: list = [] if apply_pulls else pulled
     if pulled and apply_pulls:
         click.echo("")
         click.echo("  Writing pulled results to disk…")
@@ -1958,9 +1996,13 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
             # being written.
             kept = None
             if existing is not None and (item.get("conflict") is True or (
-                    item.get("conflict") is None and policy == "newer_wins"
+                    item.get("compare")
                     and existing[len(existing_fm.rstrip()):].strip() != body.strip())):
                 kept = _backup_before_pull(target, str(name))
+                if kept is None:   # the only copy of these edits
+                    not_written.append(item)
+                    click.echo(f"    ✗ {_file_as_it_was(item)}", err=True)
+                    continue
             target.write_text(existing_fm + body, encoding="utf-8")
             if kept is not None:
                 click.echo(f"    ↓ {name} → {target} (v{item.get('version_number')}): DecimalAI's "
@@ -1971,11 +2013,34 @@ def skills_sync(skills_dir, apply_pulls, dry_run, agent_name, offer_scope, api_k
     elif pulled:
         click.echo("  (--no-apply-pulls set; skipping disk writes)")
         for item in pulled:
-            click.echo(f"    ↓ {item.get('name')} (v{item.get('version_number')})")
+            click.echo(f"    ↓ {_file_as_it_was(item)}")
 
-    _record_synced(discovered_paths, actions, apply_pulls)
+    waiting = {item.get("name"): item for item in not_written}
+    for item in actions:
+        name = item.get("name")
+        if name in waiting:
+            # An old copy nobody edited is recognised by its hash, so that no copy of it is kept.
+            left_alone[name] = _hash_sent(skills_payload, name) if item.get("conflict") is False else ""
+        elif item.get("action") != "failed":
+            left_alone.pop(name, None)
+    remember_left_alone(left_alone)
+    _record_synced(discovered_paths, [a for a in actions if a.get("name") not in waiting])
     if refused:
         raise SystemExit(1)
+
+
+def _file_as_it_was(item: dict) -> str:
+    """A pull that was not written into the file, and how to get it."""
+    edited = item.get("conflict") is not False
+    return (
+        f"{item.get('name')} (v{item.get('version_number')}): changed on DecimalAI"
+        f"{' and here' if edited else ''}; your file is as it was. `decimalai skills sync` takes DecimalAI's copy"
+        f"{' and saves yours first' if edited else ''}."
+    )
+
+
+def _hash_sent(entries: list, name: str) -> str:
+    return next((s.get("content_hash") or "" for s in entries if s["name"] == name), "")
 
 
 def _echo_refused(refused: list) -> None:
@@ -1998,7 +2063,7 @@ def _refused_skills(resp: Any, sent: int) -> dict:
         return {}
 
 
-def _record_synced(discovered_paths: dict, actions: list, applied_pulls: bool) -> None:
+def _record_synced(discovered_paths: dict, actions: list) -> None:
     """In a project connected to DecimalAI, remember the instructions of each listed skill
     you wrote as they now stand on both sides, so its agents' runs stop saying it changed."""
     from .. import _authored, _keyless
@@ -2009,9 +2074,7 @@ def _record_synced(discovered_paths: dict, actions: list, applied_pulls: bool) -
         if not _keyless.read_link(project):
             return
         listed = set(_authored.listed(project))
-        synced = {"created", "pushed", "no_change", "reconciled_metadata"}
-        if applied_pulls:
-            synced.add("pulled")
+        synced = {"created", "pushed", "no_change", "reconciled_metadata", "pulled"}
         uploaded = {}
         for action in actions:
             path = discovered_paths.get(action.get("name"))

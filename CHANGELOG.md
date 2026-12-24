@@ -20,6 +20,11 @@ and patch releases are fixes.
 - `decimalai skills sync .`, run twice after a skill was edited both here and in DecimalAI, put your replaced
   text back over your colleague's: the second run took the backup in `.decimal/` for a skill of yours. The same
   happened with `skills sync` in your home folder. Backups are now left out.
+- `decimalai skills sync --no-apply-pulls` left your file alone, but the next plain sync then put it over your colleague's
+  newer text. That sync now takes DecimalAI's copy and saves yours first, as it always said it would. If your file
+  can't be saved to `.decimal/backup/`, it is no longer overwritten.
+- `decimalai skills sync` now says which files, test cases and details didn't go up, and why. It said nothing.
+  A sync that changed only those reads "updated" instead of "metadata".
 - `decimalai skills sync` sent nothing at all when one skill was refused, for example for its name. It now names
   the file and the reason, sends the others, and exits 1. Two files that give one skill different texts are both
   left out and named: each run used to put one over the other. A file that isn't UTF-8 is named and skipped,

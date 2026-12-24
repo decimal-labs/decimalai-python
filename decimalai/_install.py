@@ -153,3 +153,24 @@ def get_install_identity(
         except OSError:
             pass
     return data
+
+
+def remember_left_alone(names: Dict[str, str], project_root: Optional[str] = None) -> None:
+    """Keep which skills' newer copies a sync showed but did not write into the file.
+
+    ``{skill name: hash of the file's text}`` when that text is an old copy nobody edited,
+    ``""`` when it holds edits. Kept beside the install id because it is about the same thing:
+    what this one checkout has, against what DecimalAI believes it has.
+    """
+    root = Path(project_root) if project_root else Path(find_project_root())
+    path = root / STATE_DIR / INSTALL_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or (data.get("left_alone") or {}) == names:
+            return
+        data.pop("left_alone", None)
+        if names:
+            data["left_alone"] = names
+        _atomic_write_json(path, data)
+    except (OSError, ValueError):
+        pass
