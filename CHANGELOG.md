@@ -17,6 +17,8 @@ and patch releases are fixes.
 
 ### Fixed
 
+- A check that returned NaN, as dividing by an empty total with numpy does, was recorded as 100%, passed.
+  It now records no score, and the log names the check. The same for an infinite score.
 - The pull-request check, set up as the guide says (`flush_manifest_for_ci(chain=agent)`), failed pull
   requests that changed nothing: CI recorded a LangChain agent's tools and neither its model nor its
   prompt, and its runs recorded something else again. Both sides now describe the agent the same way.
