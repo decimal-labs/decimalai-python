@@ -17,6 +17,8 @@ and patch releases are fixes.
 
 ### Fixed
 
+- `check_agent.py`, in a project made by `decimalai starter`, stopped with "Skill not found" once a skill on the agent
+  was turned off. It now checks the agent with the skills it gets.
 - `decimalai skills sync .`, run twice after a skill was edited both here and in DecimalAI, put your replaced
   text back over your colleague's: the second run took the backup in `.decimal/` for a skill of yours. The same
   happened with `skills sync` in your home folder. Backups are now left out.

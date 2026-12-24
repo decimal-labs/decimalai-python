@@ -21,6 +21,8 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
+import httpx
+
 from ._support_policy import unsupported_action_claim
 
 SUPPORT_SKILLS = (
@@ -253,9 +255,14 @@ def configuration_snapshot(client: Any, agent_name: str) -> dict[str, Any]:
     resolved = []
     for skill in skills:
         name = skill["skill_name"]
-        response = client._request_with_retry("GET", f"/api/v1/skills/{quote(name, safe='')}/body",
-                                    params={"agent_name": agent_name})
-        response.raise_for_status()
+        try:
+            response = client._request_with_retry("GET", f"/api/v1/skills/{quote(name, safe='')}/body",
+                                                  params={"agent_name": agent_name})
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 404:
+                continue  # turned off, or withdrawn by its author: it's on the agent, which isn't given it
+            raise
         body = response.json()
         if not isinstance(body.get("body"), str) or not body["body"].strip():
             raise ValueError(f"Missing skill body: {name}")
@@ -268,6 +275,8 @@ def configuration_snapshot(client: Any, agent_name: str) -> dict[str, Any]:
             "version": body["version"], "content_hash": body["content_hash"],
             "body_hash": digest(body["body"]), "body": body["body"],
         })
+    if not resolved:
+        raise ValueError("No skills reach this agent: those attached to it are turned off.")
     return {
         "prompt": {k: prompt.get(k) for k in (
             "agent_id", "system_prompt", "version_number", "content_hash", "version_mode", "pinned_version_number",
