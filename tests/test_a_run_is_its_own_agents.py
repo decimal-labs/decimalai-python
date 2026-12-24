@@ -53,6 +53,8 @@ IT_FAILS = {
 }
 #: The tool the agent's model asks for first, if any.
 CALLS = {TOOL_FAILS: "look_up_order", TOOL_ENDS_IT: "look_up_order", ASKS: "digger", ASKED_FAILS: "digger"}
+#: What it asks to look up. "digger" takes nothing.
+ORDER: Dict[str, Any] = {"order_id": "4312", "fields": ["state", "eta"]}
 
 
 class Platform(harness.Platform):
@@ -115,7 +117,7 @@ def _pydantic_ai(monkeypatch: Any) -> Callable[..., Any]:
             if down:
                 raise RuntimeError("no such model")
             if calls and len(messages) == 1:
-                return ModelResponse(parts=[ToolCallPart(calls, {})])
+                return ModelResponse(parts=[ToolCallPart(calls, ORDER if "look" in calls else {})])
             if info.output_tools:
                 return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, says)])
             return ModelResponse(parts=[TextPart(says)])
@@ -127,7 +129,7 @@ def _pydantic_ai(monkeypatch: Any) -> Callable[..., Any]:
         digger = agent("digger", FOUND, down=way == ASKED_FAILS)
         checker = agent("checker", VERDICT, down=way == CHECK_FAILS, instructions="You check.")
 
-        def look_up_order() -> str:
+        def look_up_order(order_id: str, fields: List[str]) -> str:
             raise (RuntimeError if way == TOOL_ENDS_IT else ModelRetry)("no such order")
 
         async def ask_the_digger() -> str:
@@ -190,7 +192,8 @@ def _langchain(monkeypatch: Any) -> Callable[..., Any]:
             if self.down:
                 raise RuntimeError("no such model")
             asks = self.calls and not isinstance(messages[-1], ToolMessage)
-            message = AIMessage("", tool_calls=[{"name": self.calls, "args": {}, "id": "c1"}]) if asks \
+            message = AIMessage("", tool_calls=[{
+                "name": self.calls, "args": ORDER if "look" in self.calls else {}, "id": "c1"}]) if asks \
                 else AIMessage(self.says)
             return ChatResult(generations=[ChatGeneration(message=message)])
 
@@ -199,7 +202,7 @@ def _langchain(monkeypatch: Any) -> Callable[..., Any]:
         checker = create_agent(Model(model="checker-model", says=VERDICT, down=way == CHECK_FAILS), name="checker")
 
         @tool("look_up_order")
-        def look_up_order() -> str:
+        def look_up_order(order_id: str, fields: List[str]) -> str:
             """Look up an order."""
             raise RuntimeError("no such order")
 
@@ -257,12 +260,12 @@ def _adk(monkeypatch: Any) -> Callable[..., Any]:
                 raise RuntimeError("no such model")
             last = llm_request.contents[-1].parts[-1]
             asks = self.calls and not last.function_response
-            args = {"request": DIG} if self.calls == "digger" else {}
+            args = {"request": DIG} if self.calls == "digger" else ORDER
             part = types.Part(function_call=types.FunctionCall(name=self.calls, args=args, id="c1")) if asks \
                 else types.Part(text=self.says)
             yield LlmResponse(content=types.Content(role="model", parts=[part]))
 
-    def look_up_order() -> str:
+    def look_up_order(order_id: str, fields: List[str]) -> str:
         """Look up an order."""
         raise RuntimeError("no such order")
 
@@ -321,7 +324,7 @@ def _claude_agent_sdk(monkeypatch: Any) -> Callable[..., Any]:
         dug = [ask, says(ToolUseBlock("c2", "Grep", {"pattern": "4312"}), **digger),
                told("c2", "line 12", parent_tool_use_id="c1"), says(TextBlock(FOUND), **digger)]
         before = {
-            TOOL_FAILS: [says(ToolUseBlock("c1", "Read", {"file": "orders"})), told("c1", "no such file", True)],
+            TOOL_FAILS: [says(ToolUseBlock("c1", "look_up_order", ORDER)), told("c1", "no such file", True)],
             ASKS: [*dug, told("c1", FOUND)],
             ASKED_FAILS: [*dug[:-1], told("c1", "the agent stopped", True)],
         }.get(way, [])
@@ -376,7 +379,7 @@ def _llamaindex(monkeypatch: Any) -> Callable[..., Any]:
             return {"messages": list(chat_history or []), "tools": tools}
 
         def get_tool_calls_from_response(self, response: Any, error_on_no_tool_call: bool = True, **_: Any) -> Any:
-            return [ToolSelection(tool_id="c1", tool_name=name, tool_kwargs={})
+            return [ToolSelection(tool_id="c1", tool_name=name, tool_kwargs=ORDER if "look" in name else {})
                     for name in response.message.additional_kwargs.get("asks for", [])]
 
         def chat(self, messages: Any, **_: Any) -> Any:
@@ -416,7 +419,7 @@ def _llamaindex(monkeypatch: Any) -> Callable[..., Any]:
     def run(way: str) -> str:
         digger = agent("digger", FOUND, down=way == ASKED_FAILS)
 
-        def look_up_order() -> str:
+        def look_up_order(order_id: str, fields: List[str]) -> str:
             """Look up an order."""
             raise RuntimeError("no such order")
 
@@ -462,7 +465,7 @@ def _crewai(monkeypatch: Any) -> Callable[..., Any]:
             if "guardrail" in json.dumps(said).lower():
                 message["content"] = json.dumps({"valid": True, "feedback": None})
             elif body["model"] == "support-model" and tools and not any(m["role"] == "tool" for m in said):
-                args = {"task": DIG, "context": "none", "coworker": "digger"} if "elegate" in tools[0] else {}
+                args = {"task": DIG, "context": "none", "coworker": "digger"} if "elegate" in tools[0] else ORDER
                 message = {"role": "assistant", "content": None, "tool_calls": [
                     {"id": "c1", "type": "function", "function": {"name": tools[0], "arguments": json.dumps(args)}}]}
             down = body["model"] == "no-model"
@@ -481,7 +484,7 @@ def _crewai(monkeypatch: Any) -> Callable[..., Any]:
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     @tool("look_up_order")
-    def look_up_order() -> str:
+    def look_up_order(order_id: str, fields: list) -> str:
         """Look up an order."""
         raise RuntimeError("no such order")
 
@@ -525,6 +528,19 @@ def test_a_run_that_answers_is_its_agents(platform, monkeypatch, framework, way)
     assert (run.final_output_preview, run.final_output or ANSWERED) == (ANSWERED, ANSWERED)
     assert platform.models(run) == ["support-model"]
     assert run.status.value == "success", "a failure the agent got over failed its run"
+
+
+@pytest.mark.parametrize("framework", [each for each in ON_THE_WAY if each != "LlamaIndex"])
+def test_what_a_model_asks_of_a_tool_is_a_call_and_not_its_words(platform, monkeypatch, framework):
+    """Repair renames a call's inputs by their names, and a training row says what the model said. LlamaIndex
+    records no calls (its page says so)."""
+    FRAMEWORKS[framework](monkeypatch)(TOOL_FAILS)
+    (run,) = platform.runs_of()
+    asking, *_, last = run.llm_calls
+    assert [(call.tool_name, call.args) for call in asking.tool_calls] == [("look_up_order", ORDER)]
+    assert not (asking.output or {}).get("content"), "the model said nothing beside its call"
+    said = [message.get("content") for message in last.rendered_input or [] if message["role"] in ("assistant", "model")]
+    assert not any(said), "a later turn's messages say that the model said it"
 
 
 @pytest.mark.parametrize("framework, way", [(framework, way) for framework, ways in IT_FAILS.items() for way in ways])

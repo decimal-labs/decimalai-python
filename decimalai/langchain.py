@@ -22,6 +22,7 @@ Custom path (per-call control)::
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -1375,6 +1376,7 @@ class _RunState:
         "open_chains", "enclosing_trace_id", "agent_hint", "manifest_id",
         "detected_agent_name", "trace_id", "spans", "llm_calls", "tool_calls",
         "tool_requests",
+        "tool_call_ids",
         "span_stack", "trace_started_at", "user_input_preview",
         "final_output_preview", "final_output", "error_message",
         "seen_tools", "seen_model", "seen_prompts",
@@ -1474,6 +1476,8 @@ class _RunState:
         # llm_call id -> tool names that call asked for, in order. Used to
         # attach tool records across a graph's node boundary.
         self.tool_requests: Dict[UUID, List[str]] = {}
+        #: The model's own id for the call that each tool run answers, when it has one.
+        self.tool_call_ids: Dict[UUID, Optional[str]] = {}
         self.span_stack: List[UUID] = []
         self.trace_started_at: Optional[datetime] = None
         self.user_input_preview: Optional[str] = None
@@ -1561,6 +1565,18 @@ def _record_model_name(
     ids = serialized.get("id")
     cls = serialized.get("name") or (ids[-1] if isinstance(ids, list) and ids else None)
     return str(cls) if cls else "unknown"
+
+
+def _tool_inputs(input_str: Any, inputs: Any) -> Dict[str, Any]:
+    """What a tool was given, by the names of its inputs. ``input_str`` is only their Python text, and it was
+    recorded as an input called "input": Repair then found no field to rename. A tool that code calls can be
+    given anything, so a value with no JSON form is its text."""
+    if isinstance(inputs, dict):
+        try:
+            return json.loads(json.dumps(inputs, default=str), parse_constant=str)
+        except (TypeError, ValueError, RecursionError):  # a key that is no text, a value that holds itself
+            pass
+    return {"input": input_str} if isinstance(input_str, str) else {}
 
 
 def _tool_output_text(output: Any) -> str:
@@ -2606,10 +2622,11 @@ class CallbackHandler(_CallbackBase):
         tool_call = ToolCallRecord(
             id=tool_id,
             tool_name=str(tool_name),
-            args={"input": input_str} if isinstance(input_str, str) else {},
+            args=_tool_inputs(input_str, kwargs.get("inputs")),
             status=Status.RUNNING,
         )
         state.tool_calls[tool_id] = tool_call
+        state.tool_call_ids[tool_id] = kwargs.get("tool_call_id")
 
         # Auto-detect tools for manifest.
         # Include `description` so that manifest diffs and tool-impact
@@ -2965,7 +2982,15 @@ class CallbackHandler(_CallbackBase):
                     if (lc.started_at or _EPOCH) <= tool_started:
                         target = lc
             if target is not None and tc not in target.tool_calls:
-                target.tool_calls.append(tc)
+                # A middleware that tries a failed tool again runs it twice for one request of the
+                # model's: that is one call, with how it ended.
+                asked = state.tool_call_ids.get(tc.id)
+                before = [i for i, made in enumerate(target.tool_calls)
+                          if asked and state.tool_call_ids.get(made.id) == asked]
+                if before:
+                    target.tool_calls[before[0]] = tc
+                else:
+                    target.tool_calls.append(tc)
 
     def get_trace(self) -> RunTrace:
         """Build the trace and reset for the next invocation."""

@@ -138,3 +138,46 @@ class TestToolRecordsSurviveAGraph:
 
         attached = [tc for call in trace.llm_calls for tc in call.tool_calls]
         assert [tc.tool_name for tc in attached] == ["search"]
+
+
+class TestWhatAToolWasGiven:
+    """LangChain tells a callback the inputs twice: as their Python text, and by name."""
+
+    @staticmethod
+    def _recorded(given, **more):
+        from decimalai.langchain import CallbackHandler
+
+        handler = CallbackHandler(agent_name="support", auto_send=False)
+        root, model, tool = uuid4(), uuid4(), uuid4()
+        handler.on_chain_start({"name": "agent"}, {"input": "x"}, run_id=root)
+        handler.on_chat_model_start({"name": "ChatOpenAI"}, [[]], run_id=model, parent_run_id=root)
+        handler.on_llm_end(_llm_response("search"), run_id=model, parent_run_id=root)
+        handler.on_tool_start({"name": "search"}, str(given), run_id=tool, parent_run_id=root, **more)
+        handler.on_tool_end("hits", run_id=tool, parent_run_id=root)
+        ((call,),) = [each.tool_calls for each in handler.build_trace().llm_calls]
+        return call.model_dump(mode="json")["args"]
+
+    def test_inputs_are_kept_by_name(self):
+        given = {"order_id": "4312", "fields": ["state"], "deep": {"n": 1, "none": None}}
+        recorded = self._recorded(given, inputs=given)
+        assert recorded == given
+
+    def test_an_old_style_tool_has_one_text(self):
+        assert self._recorded("where is 4312", inputs=None) == {"input": "where is 4312"}
+        assert self._recorded("where is 4312") == {"input": "where is 4312"}
+
+    def test_what_has_no_json_form_costs_neither_the_run_nor_the_other_inputs(self):
+        itself = {}
+        itself["me"] = itself
+        assert self._recorded(None, inputs={"when": uuid4, "n": 3, "far": float("inf")}) == {
+            "when": str(uuid4), "n": 3, "far": "Infinity"}
+        assert self._recorded("text", inputs=itself) == {"input": "text"}
+        assert self._recorded("text", inputs={("a", "pair"): 1}) == {"input": "text"}
+
+    def test_later_changes_to_the_inputs_are_not_recorded(self):
+        given = {"fields": ["state"]}
+        from decimalai.langchain import _tool_inputs
+
+        recorded = _tool_inputs("", given)
+        given["fields"].append("eta")
+        assert recorded == {"fields": ["state"]}

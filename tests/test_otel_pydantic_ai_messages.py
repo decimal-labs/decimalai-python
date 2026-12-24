@@ -14,7 +14,14 @@ import json
 
 import pytest
 
-from decimalai.otel import _extract_system_prompt, _rendered_input_from_attrs
+from decimalai.otel import (
+    _answer,
+    _extract_system_prompt,
+    _output_message_from_attrs,
+    _preview_from_attrs,
+    _question,
+    _rendered_input_from_attrs,
+)
 
 _INSTRUCTIONS = json.dumps([{"type": "text", "content": "You are a support agent."}])
 
@@ -37,7 +44,8 @@ def test_a_tool_result_is_a_tool_message_carrying_its_text():
     assert _rendered_input_from_attrs(attrs) == [
         {"role": "system", "content": "You are a support agent."},
         {"role": "user", "content": "Where is order A1?"},
-        {"role": "assistant", "content": 'load_skill({"name": "orders"})'},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "load_skill", "arguments": '{"name": "orders"}'}}]},
         {"role": "tool", "content": "## Skill: orders\n\nBODY"},
     ]
 
@@ -52,14 +60,29 @@ def test_the_semconv_spelling_response_still_reads():
     assert _rendered_input_from_attrs(attrs) == [{"role": "tool", "content": '{"temp_c": 21}'}]
 
 
-def test_a_message_mixing_a_tool_result_and_text_keeps_its_role():
-    attrs = {"gen_ai.input.messages": json.dumps([
-        {"role": "user", "parts": [
-            {"type": "tool_call_response", "id": "c1", "result": "done"},
-            {"type": "text", "content": "Now summarize."},
-        ]},
-    ])}
-    assert _rendered_input_from_attrs(attrs) == [{"role": "user", "content": "done\nNow summarize."}]
+def test_a_message_mixing_a_tool_result_and_text_is_both():
+    """A chat can go on while a tool's result is still owed: Pydantic AI sends both in one ``user`` message."""
+    messages = json.loads(_INPUT_AFTER_A_TOOL_CALL)
+    messages[-1]["parts"].append({"type": "text", "content": "Now summarize."})
+    attrs = {"gen_ai.input.messages": json.dumps(messages)}
+    assert _rendered_input_from_attrs(attrs)[-2:] == [
+        {"role": "tool", "content": "## Skill: orders\n\nBODY"}, {"role": "user", "content": "Now summarize."}]
+    assert _question(attrs) == "Now summarize."
+
+
+def test_a_turn_that_only_calls_tools_says_nothing_and_answers_nothing():
+    calls = [{"type": "tool_call", "id": "c1", "name": "look_up", "arguments": {"order": "4312"}},
+             {"type": "tool_call", "id": "c2", "name": "rules", "arguments": '{"about": "refunds"}'}]
+    only, both = ({"gen_ai.output.messages": json.dumps([{"role": "assistant", "parts": parts}])}
+                  for parts in (calls, [{"type": "text", "content": "One moment."}, *calls]))
+    wanted = [("c1", "look_up", '{"order": "4312"}'), ("c2", "rules", '{"about": "refunds"}')]
+    for attrs, said in ((only, ""), (both, "One moment.")):
+        reply = _output_message_from_attrs(attrs)
+        assert reply["content"] == said
+        assert [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in reply["tool_calls"]] == wanted
+    assert (_answer(only), _answer(both)) == (None, "One moment.")
+    # The step still says what happened in it.
+    assert _preview_from_attrs(only, "output") == 'look_up({"order": "4312"})\nrules({"about": "refunds"})'
 
 
 def test_a_system_message_in_the_messages_is_not_doubled():

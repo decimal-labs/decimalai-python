@@ -2626,13 +2626,23 @@ _SEMCONV_MSG_KEYS = {
 }
 
 
-def _text_from_parts(parts: Any) -> str:
-    """Flatten a GenAI-semconv message ``parts`` list to plain text.
+def _calls_from_parts(parts: Any) -> List[Dict[str, Any]]:
+    """The tool calls among a GenAI-semconv message's ``parts``, as :func:`_chat_tool_calls` gives them."""
+    calls: Dict[int, Dict[str, str]] = {}
+    for part in parts if isinstance(parts, (list, tuple)) else ():
+        if isinstance(part, dict) and part.get("type") == "tool_call":
+            args = part.get("arguments")
+            calls[len(calls)] = {
+                "id": str(part.get("id") or ""), "function.name": str(part.get("name") or ""),
+                "function.arguments": args if isinstance(args, str) else json.dumps(args, default=str) if args else ""}
+    return _chat_tool_calls(calls)
 
-    Text parts contribute their content; a tool-call part contributes a compact
-    ``name(arguments)`` rendering and a tool result its response, so a turn that
-    only called tools still previews as something a human can read instead of
-    an empty string.
+
+def _text_from_parts(parts: Any) -> str:
+    """What a GenAI-semconv message says: its text, and a tool result's response.
+
+    Not the tools it calls: ``name(arguments)`` was written here for them, and in a training
+    row the model then said that text beside making the call.
     """
     if isinstance(parts, str):
         return parts
@@ -2646,14 +2656,9 @@ def _text_from_parts(parts: Any) -> str:
         if not isinstance(part, dict):
             continue
         ptype = part.get("type")
-        if ptype in ("reasoning", "thinking"):  # what the model thought is not what it said
+        if ptype in ("reasoning", "thinking", "tool_call"):  # what the model thought or did, not what it said
             continue
-        if ptype == "tool_call":
-            args = part.get("arguments")
-            if not isinstance(args, str):
-                args = json.dumps(args, default=str) if args else ""
-            chunks.append(f"{part.get('name', 'tool')}({args})")
-        elif ptype == "tool_call_response":
+        if ptype == "tool_call_response":
             # The semconv field is `response`; Pydantic AI (2.x) writes `result`.
             response = part.get("response", part.get("result", ""))
             chunks.append(response if isinstance(response, str)
@@ -2683,18 +2688,25 @@ def _system_instructions_text(value: Any) -> Optional[str]:
     return str(value) if value else None
 
 
-def _semconv_role(entry: Dict[str, Any], direction: str) -> str:
-    """A semconv message's role, with a turn that only answers tool calls as ``tool``.
+def _semconv_messages(entry: Dict[str, Any], direction: str) -> List[Dict[str, Any]]:
+    """One semconv message, with the results of tools in it as a ``tool`` message of their own.
 
     Pydantic AI sends tool results as a ``user`` message inside its next model
-    request; the other adapters record them as ``tool`` messages, which is what the
-    delivery signals read for a ``load_skill`` result.
+    request, with what the user said next in the same one; the other adapters record
+    them as ``tool`` messages, which is what the delivery signals read for a
+    ``load_skill`` result.
     """
-    parts = entry.get("parts")
-    if (isinstance(parts, (list, tuple)) and parts
-            and all(isinstance(p, dict) and p.get("type") == "tool_call_response" for p in parts)):
-        return "tool"
-    return str(entry.get("role") or _DEFAULT_ROLE[direction])
+    parts = entry.get("parts", entry.get("content", ""))
+    results: List[Any] = []
+    if isinstance(parts, (list, tuple)):
+        results = [p for p in parts if isinstance(p, dict) and p.get("type") == "tool_call_response"]
+        parts = [p for p in parts if p not in results]
+    messages = [{"role": "tool", "content": _text_from_parts(results)}] if results else []
+    if parts or not results:
+        message = {"role": str(entry.get("role") or _DEFAULT_ROLE[direction]), "content": _text_from_parts(parts)}
+        calls = _calls_from_parts(parts)
+        messages.append({**message, "tool_calls": calls} if calls else message)
+    return messages
 
 
 def _semconv_messages_from_attrs(
@@ -2727,12 +2739,7 @@ def _semconv_messages_from_attrs(
             if isinstance(entry, str):
                 messages.append({"role": _DEFAULT_ROLE[direction], "content": entry})
             elif isinstance(entry, dict):
-                messages.append({
-                    "role": _semconv_role(entry, direction),
-                    "content": _text_from_parts(
-                        entry.get("parts", entry.get("content", ""))
-                    ),
-                })
+                messages.extend(_semconv_messages(entry, direction))
         if messages and direction == "input":
             system = _system_instructions_text(attrs.get("gen_ai.system_instructions"))
             if system and not any(m["role"].lower() in ("system", "developer")
@@ -3080,6 +3087,8 @@ def _answer(attrs: Dict[str, Any]) -> Optional[str]:
             answer = crews["raw"]  # CrewAI's result holds this, and every task on the way to it
     if isinstance(answer, str) and answer.strip():
         return answer[:FINAL_OUTPUT_MAX_CHARS]
+    if _only_calls_tools(attrs, "output"):
+        return None
     return _preview_from_attrs(attrs, "output", FINAL_OUTPUT_MAX_CHARS)
 
 
@@ -3211,6 +3220,16 @@ def _content_from_attrs(attrs: Dict[str, Any], direction: str) -> Optional[str]:
     return None
 
 
+def _only_calls_tools(attrs: Dict[str, Any], direction: str) -> List[Dict[str, str]]:
+    """The calls of semconv messages that say nothing beside them, each ``{"name", "arguments"}``."""
+    if not any(attrs.get(key) for key in _SEMCONV_MSG_KEYS[direction]):
+        return []
+    messages = _messages_from_attrs(attrs, direction) or []
+    if any(message["content"] for message in messages):
+        return []
+    return [call["function"] for message in messages for call in message.get("tool_calls", ())]
+
+
 def _preview_from_attrs(
     attrs: Dict[str, Any], direction: str, max_len: int = 200
 ) -> Optional[str]:
@@ -3220,6 +3239,8 @@ def _preview_from_attrs(
         joined = "\n".join(m["content"] for m in messages if m["content"])
         if joined:
             return joined[:max_len]
+        if calls := _only_calls_tools(attrs, direction):
+            return "\n".join(f"{call['name']}({call['arguments']})" for call in calls)[:max_len]
     content = _content_from_attrs(attrs, direction)
     return content[:max_len] if content is not None else None
 
