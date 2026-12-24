@@ -172,3 +172,64 @@ def test_cli_sync_sends_a_category_only_when_it_is_one_string(tmp_path, monkeypa
     assert sent["listed"]["category"] is None
     assert sent["listed"]["frontmatter"]["category"] == ["devops", "ci"]
     assert sent["single"]["category"] == "devops"
+
+
+def test_the_command_names_the_files_it_leaves_behind(tmp_path, monkeypatch):
+    """They were dropped without a word: the author took the skill for complete, and the agent was
+    pointed at a file it doesn't have."""
+    from unittest.mock import MagicMock, patch
+
+    from click.testing import CliRunner
+
+    from decimalai.cli.main import cli
+
+    monkeypatch.delenv("DECIMALAI_INSTALL_LABEL", raising=False)
+    (tmp_path / "skills").mkdir()
+    sdir = _skill(tmp_path / "skills", "returns")
+    with (sdir / "SKILL.md").open("a") as f:
+        f.write("\nSee `forms.md`, [the example](./examples/mail.txt), references/policy.md and https://example.com/a.md.\n")
+    for path, content in {
+        "references/policy.md": b"Thirty days.", "references/old.md": "Größe".encode("latin-1"),
+        "references/countries/de.md": b"x", "assets/logo.png": b"\x89PNG\xff\xfe",
+        "assets/big.csv": b"x" * (sk.MAX_ATTACHMENT_BYTES + 1), "scripts/check.py": b"print('ok')\n",
+        "scripts/__pycache__/check.pyc": b"\0", "references/.DS_Store": b"\0\xff", "forms.md": b"Forms.",
+        "examples/mail.txt": b"Dear", "LICENSE": b"MIT", "eval.yaml": b"cases:\n  - name: a\n    prompt: p\n    expectations: [e]\n",
+    }.items():
+        (sdir / path).parent.mkdir(exist_ok=True)
+        (sdir / path).write_bytes(content)
+    client = MagicMock()
+    client._http.post.return_value.json.return_value = {"actions": []}
+    client._http.post.return_value.status_code = 200
+    monkeypatch.chdir(tmp_path)
+    with patch("decimalai.cli.main._make_client", return_value=client):
+        said = CliRunner().invoke(cli, ["skills", "sync", "--api-key", "k", "--base-url", "http://localhost:8000"])
+    assert said.exit_code == 0, said.output
+    sent = client._http.post.call_args.kwargs["json"]["skills"][0]["attachments"]
+    assert set(sent) == {"references/policy.md", "scripts/check.py"}
+    line = next(one for one in said.output.splitlines() if "returns: not sent:" in one)
+    for part in ("references/old.md (not UTF-8 text)", "references/countries/ (a folder)", "assets/logo.png (not UTF-8 text)",
+                 "assets/big.csv (over 500 KB)", "forms.md (outside the four folders)", "examples/mail.txt (outside the four folders)"):
+        assert part in line, line
+    for fine in ("policy.md", "check.py", "__pycache__", "DS_Store", "LICENSE", "eval.yaml", "example.com"):
+        assert fine not in line, line
+    assert "text files directly in scripts/, references/, templates/ and assets/" in said.output
+
+
+def test_a_skill_with_everything_in_place_gets_no_such_line(tmp_path, monkeypatch):
+    left_out = {}
+    sdir = _skill(tmp_path)
+    (sdir / "references").mkdir()
+    (sdir / "references" / "a.md").write_text("a")
+    assert collect_bundle_attachments(str(sdir), left_out) == {"references/a.md": "a"}
+    assert left_out == {}
+
+
+def test_files_past_the_limit_are_named_too(tmp_path, monkeypatch):
+    sdir = _skill(tmp_path)
+    (sdir / "references").mkdir()
+    for i in range(5):
+        (sdir / "references" / f"f{i}.md").write_text("x")
+    monkeypatch.setattr(sk, "MAX_ATTACHMENTS", 3)
+    left_out = {}
+    assert len(collect_bundle_attachments(str(sdir), left_out)) == 3
+    assert left_out == {"references/f3.md": "over 3 files", "references/f4.md": "over 3 files"}

@@ -7,7 +7,7 @@ import re
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import click
 import httpx
@@ -1612,10 +1612,24 @@ def _sync_entry(skill_md: Path, installed: list) -> Optional[dict]:
     # Bundle files (references/, scripts/, templates/, assets/) travel with the
     # skill: the sync endpoint mirrors them onto the version (text-only,
     # server-capped), so a later `skills pull` returns what was pushed.
-    from ..skills import collect_bundle_attachments
-    bundle = collect_bundle_attachments(str(skill_md.parent))
+    from ..skills import (
+        ATTACHMENT_DIRS,
+        MAX_ATTACHMENT_BYTES,
+        MAX_ATTACHMENTS,
+        collect_bundle_attachments,
+        files_mentioned_elsewhere,
+    )
+    not_sent: Dict[str, str] = {}
+    bundle = collect_bundle_attachments(str(skill_md.parent), not_sent)
     if bundle:
         entry["attachments"] = bundle
+    not_sent.update(dict.fromkeys(files_mentioned_elsewhere(str(skill_md.parent), body), "outside the four folders"))
+    if not_sent:
+        names = [f"{rel} ({why})" for rel, why in not_sent.items()]
+        more = f" and {len(names) - 10} more" if len(names) > 10 else ""
+        *most, last = [f"{d}/" for d in ATTACHMENT_DIRS]
+        click.echo(f"  ⚠ {name}: not sent: {', '.join(names[:10])}{more}. A skill's files on DecimalAI are text files directly in "
+                   f"{', '.join(most)} and {last}, up to {MAX_ATTACHMENTS}, {MAX_ATTACHMENT_BYTES // 1024} KB each.", err=True)
     return entry
 
 

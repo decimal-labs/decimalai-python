@@ -25,6 +25,9 @@ and patch releases are fixes.
   can't be saved to `.decimal/backup/`, it is no longer overwritten.
 - `decimalai skills sync` now says which files, test cases and details didn't go up, and why. It said nothing.
   A sync that changed only those reads "updated" instead of "metadata".
+- `decimalai skills sync` names the files it leaves behind and why: one in a folder inside `references/`, one that
+  isn't UTF-8 text, one over 500 KB, and one outside the four folders that `SKILL.md` points at. It said nothing,
+  and agents were pointed at files they don't have.
 - `decimalai skills sync` sent nothing at all when one skill was refused, for example for its name. It now names
   the file and the reason, sends the others, and exits 1. Two files that give one skill different texts are both
   left out and named: each run used to put one over the other. A file that isn't UTF-8 is named and skipped,

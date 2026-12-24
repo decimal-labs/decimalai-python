@@ -1341,17 +1341,21 @@ MAX_ATTACHMENTS = 50
 MAX_ATTACHMENT_BYTES = 500 * 1024
 
 
-def collect_bundle_attachments(skill_dir: str) -> Dict[str, str]:
+def collect_bundle_attachments(skill_dir: str, left_out: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Bundle files beside SKILL.md that a sync mirrors onto the new version.
 
-    Skipped, each with a logged reason: anything nested deeper than one level (the server
-    rejects the path), files over the size cap, and files that are not UTF-8 text (the
-    server is text-only; binaries upload via the dashboard). At most ``MAX_ATTACHMENTS``,
-    in path order so the payload is stable across runs.
+    Left out, each with a reason in ``left_out`` (path -> reason), or in the log when that isn't given:
+    anything nested deeper than one level (the server rejects the path), files over the size cap, files
+    that are not UTF-8 text (the server is text-only), and all past ``MAX_ATTACHMENTS``, in path order so
+    the payload is stable across runs. What the system or Python leaves there (``.DS_Store``,
+    ``__pycache__``) isn't mentioned.
     """
+    from .skillpkg.fs import is_clutter_path
+
     out: Dict[str, str] = {}
     if not skill_dir:
         return out
+    said: Dict[str, str] = {} if left_out is None else left_out
     base = Path(skill_dir)
     for d in ATTACHMENT_DIRS:
         dpath = base / d
@@ -1359,31 +1363,44 @@ def collect_bundle_attachments(skill_dir: str) -> Dict[str, str]:
             continue
         for f in sorted(dpath.iterdir()):
             rel = f"{d}/{f.name}"
+            if is_clutter_path(rel) or is_clutter_path(f"{rel}/x"):
+                continue
             if f.is_dir():
-                logger.info("skills sync: skipping %s — attachments are one level deep", rel)
+                said[f"{rel}/"] = "a folder"
                 continue
             if not f.is_file():
                 continue
             try:
-                size = f.stat().st_size
-            except OSError:
-                continue
-            if size > MAX_ATTACHMENT_BYTES:
-                logger.warning("skills sync: skipping %s — %d bytes exceeds the %d KB cap",
-                               rel, size, MAX_ATTACHMENT_BYTES // 1024)
-                continue
-            try:
+                if f.stat().st_size > MAX_ATTACHMENT_BYTES:
+                    said[rel] = f"over {MAX_ATTACHMENT_BYTES // 1024} KB"
+                    continue
                 text = f.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
-                logger.info("skills sync: skipping %s — not UTF-8 text (binary attachments "
-                            "upload via the dashboard)", rel)
+            except UnicodeDecodeError:
+                said[rel] = "not UTF-8 text"
+                continue
+            except OSError:
+                said[rel] = "can't be read"
                 continue
             if len(out) >= MAX_ATTACHMENTS:
-                logger.warning("skills sync: more than %d bundle files under %s — the rest are "
-                               "not synced", MAX_ATTACHMENTS, skill_dir)
-                return {k: out[k] for k in sorted(out)}
+                said[rel] = f"over {MAX_ATTACHMENTS} files"
+                continue
             out[rel] = text
+    if left_out is None and said:
+        logger.warning("skills sync: not sent from %s: %s", skill_dir, ", ".join(f"{rel} ({why})" for rel, why in said.items()))
     return {k: out[k] for k in sorted(out)}
+
+
+#: A path in a SKILL.md, as in ``see `forms.md` `` or ``[mail](./examples/mail.txt)``.
+_MENTIONED = re.compile(r"(?<![\w/:.-])(?:\./)?((?:[\w-][\w.-]*/)*[\w-][\w.-]*\.\w+)")
+
+
+def files_mentioned_elsewhere(skill_dir: str, body: str) -> List[str]:
+    """Files beside SKILL.md, outside :data:`ATTACHMENT_DIRS`, that its text points at: a sync doesn't
+    send them, so an agent that gets the skill from DecimalAI is pointed at a file it doesn't have."""
+    base = Path(skill_dir)
+    named = dict.fromkeys(m.group(1) for m in _MENTIONED.finditer(body))
+    return [rel for rel in named if rel.split("/")[0] not in ATTACHMENT_DIRS and rel not in ("SKILL.md", "eval.yaml")
+            and (base / rel).is_file()]
 
 
 def _read_skill_body(skill_dir: str) -> Optional[str]:
