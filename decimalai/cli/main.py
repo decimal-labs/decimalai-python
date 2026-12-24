@@ -1104,6 +1104,56 @@ def traces_stats(agent_name, api_key, base_url):
         client.close()
 
 
+# The server takes about 20 ms a row and 10,000 rows at most. A request that takes minutes is cut
+# off on the way while the server goes on storing it, and the next try stores rows that have no id
+# a second time. So a file goes in parts.
+_IMPORT_PART, _IMPORT_MOST, _IMPORT_TIMEOUT_S = 250, 10_000, 120
+
+
+def _send_in_parts(rows, send):
+    """Send `rows` with `send(part)`, part by part, and add up what the server says about each.
+
+    A part in which no row could be used is counted, and the next one is sent. Anything else that
+    goes wrong ends it, with the reason under "stopped"."""
+    size = _IMPORT_PART if len(rows) <= _IMPORT_MOST else len(rows)  # Too many: the server says so.
+    total = {"imported_count": 0, "error_count": 0, "skipped_duplicates": 0, "errors": [], "stopped": None}
+    for before in range(0, len(rows) or 1, size):
+        part = rows[before:before + size]
+        if before and not any(not isinstance(row, str) or row.strip() for row in part):
+            continue  # Blank lines only, which the server calls an empty file.
+        lines, status = f"{before + 1} to {before + len(part)}", None
+        try:
+            resp = send(part)
+            status = resp.status_code
+            if status < 400:
+                answer = resp.json()
+                for count in ("imported_count", "error_count", "skipped_duplicates"):
+                    total[count] += answer.get(count, 0)
+                for error in answer.get("errors") or []:
+                    at = "line" if "line" in error else "index"
+                    total["errors"].append({**error, at: error.get(at, 0) + before})
+                continue
+            try:
+                why = resp.json().get("detail") or resp.text
+            except Exception:
+                why = resp.text
+            why = f"Import failed (HTTP {status}): {why}"
+        except httpx.TransportError as exc:
+            why = f"Could not reach DecimalAI: {in_words(exc)}"
+        if status == 400 and len(rows) > size:
+            total["error_count"] += len(part)
+            total["errors"].append({"rows": lines, "count": len(part), "error": why})
+            continue
+        if before:
+            why += (f"\nNothing from row {before + 1} on was imported." if status and status < 500
+                    else f"\nRows {lines} may have arrived; nothing after them was sent.")
+        total["stopped"] = why
+        break
+    if not total["imported_count"] and not total["stopped"] and total["errors"] and all("rows" in e for e in total["errors"]):
+        total["stopped"] = total["errors"][0]["error"]
+    return total
+
+
 @traces.command("import")
 @click.argument("file_path", type=click.Path(exists=True))
 @click.option(
@@ -1134,7 +1184,11 @@ def traces_import(file_path, fmt, agent_name, api_key, base_url):
         fmt = "jsonl" if file_path.endswith(".jsonl") else "json"
 
     try:
-        with open(file_path) as f:
+        with open(file_path, encoding="utf-8-sig") as f:
+            try:
+                text = f.read()
+            except UnicodeDecodeError:
+                raise click.ClickException(f"{file_path} isn't UTF-8 text. Save it as UTF-8 and try again.") from None
             if fmt == "jsonl":
                 # MULTIPART, not a raw body. `POST /api/v1/traces/import` is
                 # declared `file: UploadFile = File(...)`, `agent_name: … = Form(…)`
@@ -1168,37 +1222,47 @@ def traces_import(file_path, fmt, agent_name, api_key, base_url):
                 with httpx.Client(
                     base_url=str(client._http.base_url),
                     headers=upload_headers,
-                    timeout=client._http.timeout,
+                    timeout=_IMPORT_TIMEOUT_S,
                 ) as upload:
-                    resp = upload.post(
-                        "/api/v1/traces/import",
-                        files={
-                            "file": (
-                                os.path.basename(file_path),
-                                f.read(),
-                                "application/x-ndjson",
-                            ),
-                        },
-                        data=data,
-                    )
+                    def send(lines):
+                        return upload.post(
+                            "/api/v1/traces/import",
+                            files={"file": (os.path.basename(file_path), "\n".join(lines), "application/x-ndjson")},
+                            data=data,
+                        )
+
+                    result = _send_in_parts(text.rstrip().split("\n"), send)
             else:
-                data = json_mod.load(f)
-                traces_data = data if isinstance(data, list) else data.get("traces", [data])
-                # Canonical path; `/api/v1/import/traces` is the deprecated alias.
-                resp = client._http.post("/api/v1/traces/import-bulk", json={"traces": traces_data})
-            # The server explains user errors well ("No agent_name provided.
-            # Pass an `agent_name` form field, or include `agent_name` in each
-            # JSONL row."); `raise_for_status()` alone threw that away and
-            # printed an httpx traceback instead, which tells the user only a
-            # status code. Show what the server said, and exit non-zero.
-            if resp.status_code >= 400:
                 try:
-                    detail = resp.json().get("detail") or resp.text
-                except Exception:
-                    detail = resp.text
-                raise click.ClickException(f"Import failed (HTTP {resp.status_code}): {detail}")
-            result = resp.json()
-            click.echo(f"Imported {result.get('imported_count', 0)} traces ({result.get('error_count', 0)} failed)")
+                    data = json_mod.loads(text)
+                except ValueError as exc:
+                    raise click.ClickException(
+                        f"{file_path} isn't valid JSON: {exc}. If it has one row per line, add --format jsonl."
+                    ) from None
+                traces_data = data.get("traces", [data]) if isinstance(data, dict) else data
+                if not isinstance(traces_data, list):
+                    raise click.ClickException(f"{file_path} should hold a list of traces.")
+                # Canonical path; `/api/v1/import/traces` is the deprecated alias.
+                result = _send_in_parts(traces_data, lambda part: client._http.post(
+                    "/api/v1/traces/import-bulk", json={"traces": part}, timeout=_IMPORT_TIMEOUT_S,
+                ))
+            failed, again, why = result["error_count"], result["skipped_duplicates"], result["errors"]
+            stopped = result["stopped"]
+            # The server explains user errors well ("No agent_name provided. Pass an `agent_name` form
+            # field, or include `agent_name` in each JSONL row."): show what it said.
+            if stopped and not result["imported_count"]:
+                raise click.ClickException(stopped)
+            there = f", {again} already there" if again else ""
+            click.echo(f"Imported {result['imported_count']} traces ({failed} failed{there})")
+            for error in why[:10]:
+                where = (f"line {error['line']}" if "line" in error else f"trace {error['index'] + 1}" if "index" in error
+                         else f"rows {error['rows']}")
+                click.echo(f"  {where}: {error.get('error')}")
+            named = sum(error.get("count", 1) for error in why[:10])
+            if why and failed > named:
+                click.echo(f"  and {failed - named} more")
+            if stopped:
+                raise click.ClickException(stopped)
     finally:
         client.close()
 

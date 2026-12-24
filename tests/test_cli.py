@@ -1,5 +1,6 @@
 """Tests for the CLI commands."""
 
+import pytest
 from click.testing import CliRunner
 
 import decimalai
@@ -346,6 +347,118 @@ class TestTracesImportWireFormat:
         assert "Invalid value for '--format'" in result.output
         assert "'josn' is not one of 'auto', 'json', 'jsonl'" in result.output
         make_client.assert_not_called()
+
+    def test_rows_that_failed_and_runs_already_there_are_named(self, tmp_path):
+        from unittest.mock import MagicMock, patch
+        import httpx
+
+        f = tmp_path / "old.json"
+        f.write_text('[{"agent_name": "a"}]')
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "imported_count": 2, "skipped_duplicates": 3, "error_count": 12,
+            "errors": [{"index": 0, "error": "'model_name' is required"}, {"line": 7, "error": "Invalid JSON"}],
+        }
+        asked = []
+        with patch.object(httpx.Client, "post", lambda self, url, **k: asked.append(self.timeout.read if "timeout" not in k else k["timeout"]) or resp):
+            result = CliRunner().invoke(cli, ["traces", "import", str(f), "--api-key", "dai_sk_x", "--base-url", "http://localhost:8000"])
+        assert result.output.splitlines() == [
+            "Imported 2 traces (12 failed, 3 already there)",
+            "  trace 1: 'model_name' is required",
+            "  line 7: Invalid JSON",
+            "  and 10 more",
+        ]
+        assert asked == [120], "250 rows take the server longer than the usual 30 s when it's busy"
+
+    def _in_parts(self, tmp_path, name, content, says):
+        """Import a file; `says(number, rows)` is the server's answer to that part, or what it raises."""
+        import json
+        from unittest.mock import patch
+        import httpx
+
+        f = tmp_path / name
+        f.write_text(content)
+        sent = []
+
+        def post(self, url, **asked):
+            rows = asked["json"]["traces"] if "json" in asked else asked["files"]["file"][1].split("\n")
+            sent.append(rows)
+            status, answer = says(len(sent), rows)
+            return httpx.Response(status, text=json.dumps(answer), request=httpx.Request("POST", "http://x" + url))
+
+        with patch.object(httpx.Client, "post", post):
+            result = CliRunner().invoke(cli, ["traces", "import", str(f), "--agent-name", "a", "--api-key", "dai_sk_x", "--base-url", "http://localhost:8000"])
+        return sent, result.exit_code, result.output.splitlines()
+
+    def test_a_big_file_goes_in_parts_and_a_bad_row_keeps_its_number(self, tmp_path):
+        import json
+
+        def took(_, rows):
+            bad = [n for n, row in enumerate(rows) if row in ("oops", {"id": "oops"})]
+            good = len([row for row in rows if row]) - len(bad)
+            return 200, {"imported_count": good, "error_count": len(bad), "skipped_duplicates": 1, "errors": [{at: n + first, "error": "bad"} for n in bad]}
+
+        lines = [f"row {n}" for n in range(1, 621)]
+        lines[300], lines[301] = "", "oops"
+        lines[500:500] = [""] * 250
+        at, first = "line", 1
+        sent, code, said = self._in_parts(tmp_path, "old.jsonl", "\n".join(lines) + "\n", took)
+        assert [len(part) for part in sent] == [250, 250, 120], "250 lines each; a part of blank lines alone isn't sent"
+        assert [row for part in sent for row in part if row] == [row for row in lines if row]
+        assert (code, said) == (0, ["Imported 618 traces (1 failed, 3 already there)", "  line 302: bad"])
+
+        at, first = "index", 0
+        runs = [{"id": str(n)} for n in range(1, 401)]
+        runs[299] = {"id": "oops"}
+        sent, code, said = self._in_parts(tmp_path, "old.json", json.dumps(runs), took)
+        assert [row for part in sent for row in part] == runs and len(sent) == 2
+        assert (code, said) == (0, ["Imported 399 traces (1 failed, 2 already there)", "  trace 300: bad"])
+
+    @pytest.mark.parametrize("status, answer, ends", [
+        (429, {"detail": "This month's traces are used up."}, ["Error: Import failed (HTTP 429): This month's traces are used up.", "Nothing from row 501 on was imported."]),
+        (502, "Bad gateway", ["Error: Import failed (HTTP 502): \"Bad gateway\"", "Rows 501 to 750 may have arrived; nothing after them was sent."]),
+        (None, None, ["Error: Could not reach DecimalAI: gone", "Rows 501 to 750 may have arrived; nothing after them was sent."]),
+    ])
+    def test_it_stops_where_it_goes_wrong_and_says_from_which_row_on(self, tmp_path, status, answer, ends):
+        import httpx
+
+        def third_fails(number, rows):
+            if number < 3:
+                return 200, {"imported_count": 250, "error_count": 0}
+            if status is None:
+                raise httpx.ConnectError("gone")
+            return status, answer
+
+        sent, code, said = self._in_parts(tmp_path, "old.jsonl", "\n".join(f"row {n}" for n in range(900)), third_fails)
+        assert (len(sent), code, said) == (3, 1, ["Imported 500 traces (0 failed)", *ends])
+
+    def test_a_part_without_one_usable_row_doesnt_end_it(self, tmp_path):
+        no_name = (400, {"detail": "No agent_name provided."})
+        took = (200, {"imported_count": 150, "error_count": 0})
+        rows = "\n".join(f"row {n}" for n in range(400))
+        _, code, said = self._in_parts(tmp_path, "old.jsonl", rows, lambda number, _: no_name if number == 1 else took)
+        assert (code, said) == (0, ["Imported 150 traces (250 failed)", "  rows 1 to 250: Import failed (HTTP 400): No agent_name provided."])
+        _, code, said = self._in_parts(tmp_path, "old.jsonl", rows, lambda *_: no_name)
+        assert (code, said) == (1, ["Error: Import failed (HTTP 400): No agent_name provided."])
+        sent, code, said = self._in_parts(tmp_path, "old.jsonl", "x\n" * 10_001, lambda *_: (400, {"detail": "Too many rows"}))
+        assert (len(sent), code, said) == (1, 1, ["Error: Import failed (HTTP 400): Too many rows"])
+        sent, _, _ = self._in_parts(tmp_path, "old.jsonl", "x\r\n" * 10_000 + "\n", lambda *_: took)
+        assert len(sent) == 40, "10,000 rows and an empty last line are not too many"
+
+    @pytest.mark.parametrize("name, content, says", [
+        ("broken.json", b'[{"id": 1,', "isn't valid JSON"),
+        ("lines.json", b'{"input": "a"}\n{"input": "b"}\n', "--format jsonl"),
+        ("text.json", b'"just text"', "a list of traces"),
+        ("one.json", b'{"traces": {"id": 1}}', "a list of traces"),
+        ("latin.jsonl", b'{"input": "caf\xe9"}\n', "UTF-8"),
+        ("latin.json", b'[{"user_input": "caf\xe9"}]', "UTF-8"),
+    ])
+    def test_a_file_that_cannot_be_read_says_why(self, tmp_path, name, content, says):
+        f = tmp_path / name
+        f.write_bytes(content)
+        result = CliRunner().invoke(cli, ["traces", "import", str(f), "--api-key", "dai_sk_x", "--base-url", "http://localhost:9"])
+        assert result.exit_code == 1 and isinstance(result.exception, SystemExit), result.exception
+        assert says in result.output and name in result.output
 
     def test_a_server_error_prints_what_the_server_said(self, tmp_path):
         from unittest.mock import MagicMock, patch

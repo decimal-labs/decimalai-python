@@ -17,6 +17,10 @@ and patch releases are fixes.
 
 ### Fixed
 
+- `decimalai traces import` gave up on a big file after 30 seconds while DecimalAI went on storing it, and a
+  second try stored rows without an id twice. It now sends 250 at a time, and says from which row on nothing
+  was sent when it can't go on. It names each row that failed, with the reason, and the runs that were already
+  there. A file that isn't UTF-8 or isn't valid JSON gets a sentence instead of a traceback.
 - `decimalai skills benchmark` on a skill with no test cases printed "✓ 0/0 passed · verdict: fail". It
   now says that nothing was tested, and where to write test cases. It also rounds a half up, as the
   skill's page does: 5 of 8 cases read 62% in the terminal and 63% on the page.
