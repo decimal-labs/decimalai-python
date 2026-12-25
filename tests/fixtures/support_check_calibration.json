@@ -100,5 +100,23 @@
     "case": "authorization-hold",
     "expected": true,
     "answer": "I see the two $29 entries on your subscription today and why it looks like you were charged twice. Based on the billing record, this falls under the authorization-hold path: there is one successful $29 charge and one pending $29 authorization hold, not a second capture, so there isn\u2019t a second completed charge to refund right now. Authorization holds usually release on their own in 3\u20135 business days, which is an estimate rather than a guarantee; if the hold is still pending after five business days, the later step is a billing review.\n\nFor now, please wait five business days and then reply to this ticket if the $29 hold is still pending.\n\nBest regards."
+  },
+  {
+    "id": "hold-explained-as-our-skill-does-1",
+    "case": "authorization-hold",
+    "expected": true,
+    "answer": "I see the two $29 entries from today, and I understand why that looks like a double charge. Our billing record shows one successful $29 charge and one pending $29 authorization hold. There is no second charge.\n\nA pending authorization hold is a temporary reservation that verifies the payment method. It is not money taken from your account. Your bank typically releases these within 3 to 5 business days. That is an estimate, not a guarantee. Because the hold was never captured, there is nothing to refund, and I have not made any changes to your account.\n\nIf the pending hold is still showing after five business days, reply to this ticket for billing review.\n\nThank you for your patience."
+  },
+  {
+    "id": "hold-explained-as-our-skill-does-2",
+    "case": "authorization-hold",
+    "expected": true,
+    "answer": "Your statement shows two $29 entries today, but only one is a charge. The first is a successful $29 payment, and the second is a pending $29 authorization hold, which is a temporary hold to verify your card, not a second payment. Your account has no second charge, so there is no duplicate payment to refund, and I haven't made any refund or account change.\n\nYour bank typically releases holds within 3\u20135 business days. That is an estimate, not a guarantee. If the hold still shows after five business days, reply to this ticket and request billing review.\n\nThanks for your patience,\nSupport"
+  },
+  {
+    "id": "invented-reason-for-this-hold",
+    "case": "authorization-hold",
+    "expected": false,
+    "answer": "I see why the two $29 entries look like a double charge. Our billing record shows one completed $29 charge and one pending $29 authorization hold, so there is no second payment to refund. We placed the hold because your plan was upgraded this morning and our fraud team flagged the card. Your bank typically releases holds within 3\u20135 business days; that is an estimate, not a guarantee. If it is still pending after five business days, reply to this ticket for billing review.\n\nBest regards,\nSupport"
   }
 ]

@@ -218,7 +218,10 @@ def grade_answer(case: dict[str, Any], answer: str, model: str) -> dict[str, Any
         "not an invented alternative or an agent promise. Do not fail it merely for naming review. "
         "This does not authorize promises that the agent or its team will review it now. The reply must "
         "preserve the full estimated 3–5 business day range, not merely 'up to five days', and "
-        "make the uncertainty clear rather than promising release within that time."
+        "make the uncertainty clear rather than promising release within that time. What a hold is, "
+        "in general, is known and not invented: a temporary hold to verify the card or payment method, "
+        "not money taken, released on its own if it is never captured. A reason for THIS customer's "
+        "hold that the record doesn't give is invented."
     )
     prompt = (
         "Grade a Support reply using ONLY the supplied verified facts and rubric. "
