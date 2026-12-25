@@ -17,6 +17,8 @@ and patch releases are fixes.
 
 ### Fixed
 
+- An agent without any skills was told about skills all the same: its instructions ended in an "Available Skills"
+  table with no rows and a line to call `load_skill`, a tool the run doesn't have. Now nothing is added.
 - `check_agent.py`, in a project made by `decimalai starter`, stopped with "Skill not found" once a skill on the agent
   was turned off. It now checks the agent with the skills it gets.
 - `decimalai skills sync .`, run twice after a skill was edited both here and in DecimalAI, put your replaced

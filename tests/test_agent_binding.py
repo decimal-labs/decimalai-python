@@ -31,7 +31,7 @@ MENU_INSTRUCTION = "When a skill above applies, follow its instructions and then
 
 def menu(names):
     rows = "".join(f"| {n} | {DESCRIPTIONS[n]} |\n" for n in names)
-    return f"## Available Skills\n\n| Skill | Description |\n|-------|-------------|\n{rows}" if names else ""
+    return f"## Available Skills\n\n| Skill | Description |\n|-------|-------------|\n{rows}"
 
 
 class FakePlatform:
@@ -65,7 +65,9 @@ class FakePlatform:
             self.queries[routing_id] = query
             answer = {
                 "skills": [{"name": n, "description": n} for n in shown],
-                "stable_menu": menu(shown), "menu_instruction": MENU_INSTRUCTION if shown else "",
+                # As the platform answers for an agent with no skills: no stable menu, an empty table.
+                "stable_menu": menu(shown) if shown else "", "menu_instruction": MENU_INSTRUCTION,
+                "prompt_fragment": f"{menu(shown)}\n{MENU_INSTRUCTION}",
                 "routing_hint": "", "stable_menu_skills": shown, "routing_id": routing_id,
                 "strategy": "full_menu" if not query else "semantic", "query_ranked": bool(query),
                 "truncated": self.truncated, "rows_total": len(self.skills), "skill_count": len(shown),
@@ -167,6 +169,20 @@ def test_the_first_run_is_routed_before_it_is_composed_and_later_runs_use_the_lo
     # ...and the run's own decision, ranked on its message, recorded (here inline).
     assert platform.queries[support.records[2]["routing_id"]] == "Where is my order?"
     assert len(platform.menu_calls()) == 2
+
+
+def test_an_agent_without_skills_is_told_nothing_about_skills(platform):
+    """The platform answers it with an empty table and how to use one; the model was then told to call `load_skill`,
+    a tool this run doesn't have."""
+    platform.skills = []
+    support = Binding(prompt(), platform.router)
+    for message in ("Where is my order?", "And my refund?"):
+        assert support.run(message) == "You help customers with orders."
+    assert support.records[0]["routing_id"] and support.records[0]["offered"] == []
+
+    platform.always = {"order-support": "1"}   # its text comes in every run, and is on no list
+    with_text = Binding(prompt(), platform.router).run("Where is my order?")
+    assert "## Skill: order-support" in with_text and "Available Skills" not in with_text and "load_skill" not in with_text
 
 
 def test_a_cut_menu_is_routed_for_each_message_and_the_tool_accepts_any_name(platform):

@@ -3371,6 +3371,10 @@ class SkillRouter:
         route_elapsed = time.monotonic() - route_started
 
         fragment = result.get("prompt_fragment", "") or ""
+        if result.get("skills") == []:
+            # An agent without skills: the platform answers a table heading without rows.
+            # The model would be told about skills it has none of.
+            fragment = ""
         routing_id = result.get("routing_id")
         # Skills-first Phase 3: the agent's running experiment, and a split's prompt for this run.
         experiment = result.get("experiment") if isinstance(result.get("experiment"), dict) else None
