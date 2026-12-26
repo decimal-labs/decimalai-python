@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import re
+import shlex
 import time
 import urllib.parse
 from pathlib import Path
@@ -315,7 +316,7 @@ def _scaffold_agent_file(
             click.echo("")
         click.echo("  Create it first, then run this again:")
         click.echo(f"    → {_dashboard_url(base_url)}/agents/new")
-        click.echo(f"    → decimalai agents create {agent_name} --pack <role>")
+        click.echo(f"    → decimalai agents create {shlex.quote(agent_name)} --pack <role>")
         click.echo("")
         raise SystemExit(1)
 
@@ -844,7 +845,7 @@ def agents_create(agent_name, pack, prompt_file, skill_refs, no_starters, descri
         click.echo(f"    ✗ {f.get('skill_id')}: {f.get('error')}", err=True)
     click.echo("")
     click.echo("  Next, write a runnable file that loads it:")
-    click.echo(f"    decimalai init {name}")
+    click.echo(f"    decimalai init {shlex.quote(name)}")
     click.echo(f"  → {_dashboard_url(base_url)}/agents/{urllib.parse.quote(name, safe='')}")
     click.echo("")
 
@@ -947,7 +948,7 @@ def agents_apply_pack(agent_name, pack, keep_prompt, no_starters, skill_refs, dr
         except DecimalAPIError as e:
             if e.status_code == 404:
                 click.echo(f"  ✗ No agent named {agent_name!r} in this workspace.", err=True)
-                click.echo(f"    Create one from the pack instead: decimalai agents create {agent_name} "
+                click.echo(f"    Create one from the pack instead: decimalai agents create {shlex.quote(agent_name)} "
                            f"--pack {pack_slug}")
                 raise SystemExit(1)
             if e.status_code == 422:
@@ -1020,7 +1021,7 @@ def agents_apply_pack(agent_name, pack, keep_prompt, no_starters, skill_refs, dr
             body = _error_body(e)
             if e.status_code == 409:
                 click.echo(f"  ✗ {body.get('message') or e.server_detail}", err=True)
-                click.echo(f"    Run `decimalai agents apply-pack {agent_name} {pack_slug}` again to review it.")
+                click.echo(f"    Run `decimalai agents apply-pack {shlex.quote(agent_name)} {pack_slug}` again to review it.")
                 raise SystemExit(1)
             if e.status_code in (403, 422):
                 click.echo(f"  ✗ {body.get('message') or e.server_detail or e}", err=True)

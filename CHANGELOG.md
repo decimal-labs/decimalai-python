@@ -10,7 +10,9 @@ and patch releases are fixes.
 
 **What you'll see after upgrading.** Most agents get one new version, because a version now records more of the
 agent: what each tool says it does, the model your code asks for, and the tools of the agents it can hand over to.
-There is nothing to act on. From then on runs are recorded more truly, so some numbers move: fewer runs count as
+There is nothing to act on, unless you trace by hand (`start_trace()`, `@decimalai.trace`): pass the agent's tools
+to `register_manifest()`, or a tool you remove goes unnoticed, because its runs only show the tools they called. From
+then on runs are recorded more truly, so some numbers move: fewer runs count as
 failed, failed runs give their reason, Claude runs with sub-agents show more tokens, plain LangChain chains show
 their full duration, and runs made in CI no longer count as real ones.
 
@@ -210,6 +212,8 @@ their full duration, and runs made in CI no longer count as real ones.
 - When DecimalAI doesn't take a skill you wrote, the first run with a key says why. It said "upload
   failed". And a skill deleted on DecimalAI can't be restored there: `decimalai skills add` now says
   to create one with its name.
+- The next command that `decimalai agents create`, `agents apply-pack` and `init` print holds an agent's name in quotes
+  where it needs them (`decimalai init 'Help Desk'`).
 - `decimalai skills install` no longer ends with "every skill matches the lock" after saying it
   left an edited one alone.
 

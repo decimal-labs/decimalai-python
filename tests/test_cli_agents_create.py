@@ -69,6 +69,12 @@ def test_a_pack_brings_its_starter_skills_and_leaves_the_prompt_to_the_server(ap
     assert "decimalai init triage" in result.output
 
 
+def test_the_next_command_holds_a_name_with_a_space_in_quotes(api):
+    result = run("Help Desk")
+    assert result.exit_code == 0, result.output
+    assert "decimalai init 'Help Desk'" in result.output
+
+
 def test_skill_slugs_resolve_to_your_own_skill_before_the_registry(api):
     routes, calls, posted = api
     routes[("GET", "/api/v1/skills")] = (200, lambda r: {"skills": [{"id": "own1"}]}
