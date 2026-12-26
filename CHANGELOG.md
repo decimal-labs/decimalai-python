@@ -10,11 +10,13 @@ and patch releases are fixes.
 
 **What you'll see after upgrading.** Most agents get one new version, because a version now records more of the
 agent: what each tool says it does, the model your code asks for, and the tools of the agents it can hand over to.
-There is nothing to act on, unless you trace by hand (`start_trace()`, `@decimalai.trace`): pass the agent's tools
-to `register_manifest()`, or a tool you remove goes unnoticed, because its runs only show the tools they called. From
-then on runs are recorded more truly, so some numbers move: fewer runs count as
-failed, failed runs give their reason, Claude runs with sub-agents show more tokens, plain LangChain chains show
-their full duration, and runs made in CI no longer count as real ones.
+There is nothing to act on, unless you trace by hand (`start_trace()`, `@decimalai.trace`): declare the agent's tools,
+with `@decimalai.tool` on each or with `register_manifest()`, or a tool you remove goes unnoticed, because the runs only
+show the tools they called.
+
+From then on runs are recorded more truly, so some numbers move: fewer runs count as failed, failed runs give their
+reason, Claude runs with sub-agents show more tokens, plain LangChain chains show their full duration, and runs made
+in CI no longer count as real ones.
 
 ### Changed
 
