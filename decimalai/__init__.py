@@ -397,7 +397,7 @@ def _verify_backend_at_init(
     base_url: str,
     api_key: str,
     timeout: float,
-) -> None:
+) -> bool:
     """Probe the backend with the configured key to fail loudly on bad setup.
 
     Hits ``GET {base_url}/api/v1/auth/verify``:
@@ -412,9 +412,11 @@ def _verify_backend_at_init(
       - 5xx          → log warning, do not raise (backend is up but
                        degraded; let the sender retry).
       - timeout      → log warning, do not raise (transient network).
-      - connection   → raise ``DecimalConfigError`` (base_url is wrong
-                       or backend is down; failing fast lets the caller
-                       see the URL they actually configured).
+      - connection   → log a warning that names the URL, do not raise. It
+                       raised until 0.32, so an outage of ours stopped every
+                       customer's program that started during it.
+
+    Returns whether the backend answered.
 
     Designed to be safe to call at every init; it does one GET and
     populates global config. No state otherwise.
@@ -459,7 +461,7 @@ def _verify_backend_at_init(
                 body.get("scope"),
                 body.get("require_manifest_on_ingest"),
             )
-            return
+            return True
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             raise DecimalConfigError(
@@ -478,7 +480,7 @@ def _verify_backend_at_init(
             exc.code,
             url,
         )
-        return
+        return True
     except urllib.error.URLError as exc:
         # A CONNECT-phase timeout arrives here, not in `except TimeoutError` below —
         # urllib wraps it as URLError(reason=TimeoutError). That is the dominant shape
@@ -492,15 +494,17 @@ def _verify_backend_at_init(
                 "Trace failures will be surfaced via decimalai.export_status().",
                 url,
             )
-            return
-        # Connection refused, DNS failure, etc. The base_url is wrong
-        # or the backend is down. Fail at init so the caller can fix it
-        # before launching a long-running agent.
-        raise DecimalConfigError(
-            f"Could not reach DecimalAI backend at {base_url!r}: {exc.reason!s}. "
-            "Check DECIMAL_BASE_URL and your network. "
-            "Pass init(verify=False) to skip this probe."
-        ) from exc
+            return False
+        # Connection refused, DNS failure, etc.: the base_url is wrong or
+        # the backend is down, and nothing here can tell which.
+        logger.warning(
+            "decimalai.init: could not reach DecimalAI at %s (%s). Your program goes on. Its runs are "
+            "held in memory and sent once DecimalAI answers; what it can't send before it ends is lost. "
+            "If this stays, check DECIMAL_BASE_URL and your network.",
+            base_url,
+            exc.reason,
+        )
+        return False
     except TimeoutError:
         # Transient network slowness — don't crash. The sender will
         # surface real failures later.
@@ -511,7 +515,7 @@ def _verify_backend_at_init(
             timeout,
             url,
         )
-        return
+        return False
     except Exception as exc:
         # Belt-and-suspenders. Init should never crash from the probe
         # except for the explicit raise branches above.
@@ -522,6 +526,7 @@ def _verify_backend_at_init(
             type(exc).__name__,
             exc,
         )
+        return False
 
 
 def _edit_distance_within(a: str, b: str, limit: int) -> bool:
@@ -966,9 +971,10 @@ def init(
             wrong/unreachable ``base_url``, and (c) cache the backend's
             strict-mode flag so the SDK can warn about
             ``manifest_id``-required misconfigurations at the source.
-            Raises ``DecimalConfigError`` on 401/403 or connection
-            failure — failing loud at init beats a silent day of
-            background-send 401s. Pass ``verify=False`` in CI / cold-
+            Raises ``DecimalConfigError`` on 401/403 — failing loud at
+            init beats a silent day of background-send 401s. When nothing
+            answers at all, it logs a warning and your program goes on.
+            Pass ``verify=False`` in CI / cold-
             start sensitive code paths where the ~50-200ms probe is
             unacceptable.
         verify_timeout: Seconds before the verify probe gives up.
@@ -1017,7 +1023,7 @@ def init(
         TypeError: If ``skills`` is not a bool.
         DecimalConfigError: If ``api_key`` is not provided and not in env,
             OR (when ``verify=True``) if the backend rejects the key
-            (401/403) or is unreachable.
+            (401/403).
     """
     import decimalai._config as _cfg
 
@@ -1109,11 +1115,12 @@ def init(
             api_key=config.api_key,
             base_url=config.base_url,
         )
-        # Verify before swapping global state so a bad key or unreachable backend
+        # Verify before swapping global state so a bad key
         # never leaves _cfg._config/_cfg._client half-updated or leaks the httpx pool.
+        answers = False
         if verify and not manifest_only and not skip_verify_env:
             try:
-                _verify_backend_at_init(
+                answers = _verify_backend_at_init(
                     base_url=config.base_url,
                     api_key=config.api_key,
                     timeout=verify_timeout,
@@ -1160,7 +1167,8 @@ def init(
 
         # Rides the same opt-out as the verify probe: anyone who turned
         # verify off did so to avoid exactly this kind of startup round-trip.
-        if verify and not manifest_only and not skip_verify_env and agent_name:
+        # Nor is a backend that just didn't answer asked again.
+        if answers and agent_name:
             _warn_on_near_miss_agent_name(
                 base_url=config.base_url,
                 api_key=config.api_key,

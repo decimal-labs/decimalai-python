@@ -96,7 +96,14 @@ from uuid import UUID, uuid4
 
 from . import _claude_skill_render as _render
 from ._native import Load, NativeLoads, record
-from .schema.common import CallRole, FinishReason, SourceType, SpanType, Status
+from .schema.common import (
+    CallRole,
+    FinishReason,
+    SourceType,
+    SpanType,
+    Status,
+    source_of_a_run,
+)
 from .schema.manifest import ManifestTracker
 from .schema.trace import (
     FINAL_OUTPUT_MAX_CHARS,
@@ -1320,7 +1327,7 @@ def _finalize(state: _RunState) -> None:
             parent_trace_id=state.parent_trace_id,
             session_id=state.session_id,
             status=state.status,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=state.started_at,
             ended_at=state.ended_at or _now(),
             user_input_preview=state.user_input_preview,

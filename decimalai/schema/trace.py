@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from .common import CallRole, FinishReason, SourceType, SpanType, Status
 
@@ -131,6 +131,10 @@ class RunTrace(BaseModel):
 
     Sent from SDK to platform via POST /api/v1/traces.
     """
+
+    #: The run's own settings keep its texts out of traces: it is sent as under
+    #: ``init(send_text=False)``, and in this process it keeps them.
+    _keeps_text_out: bool = PrivateAttr(default=False)
 
     id: UUID = Field(default_factory=uuid4)
     project: Optional[str] = None

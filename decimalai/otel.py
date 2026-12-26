@@ -49,7 +49,7 @@ from uuid import UUID, uuid4
 
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 from ._usage import anthropic_cache_split
-from .schema.common import FinishReason, SourceType, SpanType, Status
+from .schema.common import FinishReason, SourceType, SpanType, Status, source_of_a_run
 from .schema.manifest import (
     OWN_TOOLS,
     ManifestTracker,
@@ -1919,7 +1919,7 @@ class DecimalSpanExporter:
             id=uuid4(),
             agent_name=agent_name or "otel-agent",
             status=trace_status,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=root_started or now,
             ended_at=root_ended or now,
             user_input_preview=user_input,

@@ -50,7 +50,9 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import os
 import re
+import sys
 import threading
 import time
 import weakref
@@ -86,7 +88,7 @@ def _coerce_span_id(raw: Any) -> Optional[UUID]:
     except (ValueError, AttributeError):
         return uuid5(NAMESPACE_OID, s)
 
-from .schema.common import FinishReason, SourceType, SpanType, Status
+from .schema.common import FinishReason, SourceType, SpanType, Status, source_of_a_run
 from .schema.manifest import ManifestTracker, tool_definition
 from .schema.trace import (
     FINAL_OUTPUT_MAX_CHARS,
@@ -253,6 +255,45 @@ def _current_run_key() -> Optional[str]:
         # run, so it gets the unscoped path rather than one shared scope.
         return None
     return key
+
+
+def _default_keeps_text_out() -> bool:
+    """What a run that says nothing does, by ``OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA``."""
+    value = os.environ.get("OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", "true")
+    return value.strip().lower() not in ("1", "true", "yes", "on")
+
+
+#: How far up the runner is from a processor's hook (5 calls in openai-agents 0.23).
+_FRAMES_TO_THE_RUNNER = 15
+
+
+def _settings_keep_text_out() -> Optional[bool]:
+    """Whether the run now starting a trace or an agent keeps its texts out of traces.
+
+    That is ``RunConfig(trace_include_sensitive_data=False)``, which the Agents SDK gives to no
+    trace processor. It starts traces and agent spans from the function that holds the run's
+    settings, so they are read there. None when they aren't found: `_send_trace` then goes by
+    what the model steps hold.
+    """
+    frame = sys._getframe(1)
+    for _ in range(_FRAMES_TO_THE_RUNNER):
+        if frame is None:
+            return None
+        if str(frame.f_globals.get("__name__", "")).startswith("agents."):
+            include = getattr(frame.f_locals.get("run_config"), "trace_include_sensitive_data", None)
+            if isinstance(include, bool):
+                return not include
+        frame = frame.f_back
+    return None
+
+
+def _keeps_text_out(run_key: Optional[str]) -> bool:
+    """Whether the run now under way keeps its texts out of traces."""
+    processor = _tracing_processor
+    acc = processor._traces.get(run_key) if processor is not None and run_key is not None else None
+    if acc is None or acc.keeps_text_out is None:
+        return _default_keeps_text_out()
+    return bool(acc.keeps_text_out)
 
 
 def _rails_for(run_key: str) -> Dict[str, Any]:
@@ -1733,6 +1774,9 @@ class OpenAIAgentConfig(AgentBinding):
         it. Read only. Without it the agent still runs, with its skills in the
         platform's fixed order, and this says so once.
         """
+        if _keeps_text_out(_current_run_key()):
+            # The run keeps its texts to itself: its skills are listed, not ranked on the message.
+            return None
         raw = getattr(context, "turn_input", _NO_TURN_INPUT)
         if raw is _NO_TURN_INPUT:
             self._warn_once(agent, (
@@ -2200,6 +2244,9 @@ class _TraceAccumulator:
         self.agent_name: Optional[str] = None
         # Span id -> (its parent's id, its type), noted as each one starts.
         self.within: Dict[Any, Tuple[Any, Optional[str]]] = {}
+        # Whether the run's settings keep its texts out of traces; None when they weren't found.
+        self.keeps_text_out: Optional[bool] = None
+        self.textless_step = False
         self.user_input_preview: Optional[str] = None
         self.final_output_preview: Optional[str] = None
         self.final_output: Optional[str] = None
@@ -2345,6 +2392,7 @@ class DecimalTracingProcessor:
 
         acc = _TraceAccumulator(trace_id=trace_id, trace_name=trace_name)
         acc.started_at = datetime.now(timezone.utc)
+        acc.keeps_text_out = _settings_keep_text_out()
 
         with self._lock:
             self._traces[trace_id] = acc
@@ -2377,8 +2425,14 @@ class DecimalTracingProcessor:
         span_data = getattr(span, "span_data", None)
         kind = getattr(span_data, "type", None)
         acc.within[getattr(span, "span_id", None)] = (getattr(span, "parent_id", None), kind)
-        if kind == "agent" and acc.agent_name is None:
-            acc.agent_name = getattr(span_data, "name", None)
+        if kind == "agent":
+            if acc.agent_name is None:
+                acc.agent_name = getattr(span_data, "name", None)
+            # A trace the program opened itself has no settings; the runs in it do. One that
+            # keeps its texts out keeps out the trace's.
+            keeps = _settings_keep_text_out()
+            if keeps is not None:
+                acc.keeps_text_out = bool(acc.keeps_text_out) or keeps
 
     def on_span_end(self, span: Any) -> None:
         """Called when a span completes — extract data based on span type."""
@@ -2502,6 +2556,8 @@ class DecimalTracingProcessor:
         # Extract input/output
         raw_input = getattr(span_data, "input", None)
         raw_output = getattr(span_data, "output", None)
+        if raw_input is None and raw_output is None and not getattr(span, "error", None):
+            acc.textless_step = True
 
         if own:
             _note_user_input(acc, raw_input)
@@ -2748,6 +2804,8 @@ class DecimalTracingProcessor:
         ended_at = _parse_iso(getattr(span, "ended_at", None))
 
         response_obj = getattr(span_data, "response", None)
+        if response_obj is None and getattr(span_data, "input", None) is None and not getattr(span, "error", None):
+            acc.textless_step = True
         response_id = None
         model = None
         input_tokens = None
@@ -2857,8 +2915,11 @@ class DecimalTracingProcessor:
         # errors included. Fall back to the model the agent declared;
         # if even that is unknown, keep the error on the span and skip
         # the record rather than poison the trace with it.
+        # A run that keeps its texts out of traces shows its token counts and no
+        # Response: the same fallback names its model.
+        answered = response_obj is not None or input_tokens is not None
         call_model = model or acc.declared_model_name
-        if response_obj is not None or (span_error and call_model):
+        if response_obj is not None or ((span_error or answered) and call_model):
             call = LlmCallRecord(
                 id=uuid4(),
                 span_id=parent_id,
@@ -2886,7 +2947,7 @@ class DecimalTracingProcessor:
         trace_span = TraceSpan(
             id=span_id,
             parent_span_id=parent_id,
-            span_type=SpanType.LLM if response_obj is not None or span_error else SpanType.OTHER,
+            span_type=SpanType.LLM if answered or span_error else SpanType.OTHER,
             name=f"response:{model}" if model else "response",
             status=status,
             started_at=started_at,
@@ -3163,7 +3224,7 @@ class DecimalTracingProcessor:
             id=uuid4(),
             agent_name=agent_name,
             status=acc.status,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=acc.started_at or ended_at,
             ended_at=ended_at,
             user_input_preview=acc.user_input_preview or _preview(run_rail.get("user_input")),
@@ -3184,6 +3245,12 @@ class DecimalTracingProcessor:
                 acc.skills_delivered_versions, names=acc.skills_delivered,
             ),
         )
+
+        keeps = acc.keeps_text_out
+        if keeps is None:
+            # Answered steps without a question or an answer: the texts were kept out of them.
+            keeps = _default_keeps_text_out() or acc.textless_step
+        trace._keeps_text_out = keeps
 
         # What the sandbox's own Skills capability listed and loaded on this run, with
         # the version of the copy the model read (see `_observe_sandbox_load`).

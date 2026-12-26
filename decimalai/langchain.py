@@ -66,7 +66,7 @@ from .integrations._lc_compat import (
     extract_tool_calls,
     normalize_role,
 )
-from .schema.common import FinishReason, SpanType, Status
+from .schema.common import FinishReason, SpanType, Status, source_of_a_run
 from .schema.manifest import (
     OWN_TOOLS,
     ManifestTracker,
@@ -2874,7 +2874,7 @@ class CallbackHandler(_CallbackBase):
             # trace is the fallback, never an override.
             parent_trace_id=self.parent_trace_id or state.enclosing_trace_id,
             status=trace_status,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=state.trace_started_at,
             ended_at=datetime.now(timezone.utc),
             user_input_preview=state.user_input_preview,

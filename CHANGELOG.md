@@ -14,6 +14,18 @@ and patch releases are fixes.
   agents get one new version, with nothing to act on. A default written in a `@decimalai.tool` function
   that isn't a number or a switch is sent as a fingerprint, since only your code knows it. With
   `init(send_text=False)`, names, types and required fields are sent and the wording is not.
+- `decimalai.init()` no longer stops your program when DecimalAI can't be reached. It logs a warning with the address,
+  and your program goes on. Its runs are held in memory and sent once DecimalAI answers; what can't be sent before the
+  program ends is lost. Up to 0.31 it raised `DecimalConfigError`, so an outage of ours kept a restarted agent down.
+  A key that is refused still raises.
+- A run recorded in CI (`CI=true`, as GitHub Actions, GitLab, CircleCI, Travis, Buildkite and Bitbucket set it) is marked
+  as a test. DecimalAI leaves test runs out of an agent's numbers and alarms once the agent has real ones. If a
+  CI job is where your agent really runs, such as a scheduled GitHub Actions workflow, set `CI: "false"` for that step.
+- OpenAI Agents: `RunConfig(trace_include_sensitive_data=False)`, or `OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA=false`,
+  now keeps a run's texts out of DecimalAI too. Its question and instructions were sent all the same, and the question
+  was used to rank the agent's skills. Such a run keeps its timings, tools, skills and token counts, and gets the
+  agent's whole skill list instead of one ranked on the question. The agent's version still holds its prompt;
+  `init(send_text=False)` leaves that out as well.
 
 ### Fixed
 

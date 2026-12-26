@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 from uuid import UUID, uuid4
 
-from .schema.common import CallRole, FinishReason, SpanType, Status
+from .schema.common import CallRole, FinishReason, SpanType, Status, source_of_a_run
 from .schema.manifest import (
     ManifestSnapshot,
     ManifestTracker,
@@ -475,7 +475,7 @@ class TraceContext:
             agent_name=self.agent_name,
             session_id=self.session_id,
             status=self._status,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=self._started_at,
             ended_at=datetime.now(timezone.utc),
             user_input_preview=self._user_input,

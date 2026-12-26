@@ -161,7 +161,7 @@ class DecimalSpanExporter:
         client: Any,
     ) -> None:
         """Convert a batch of OTel spans to a RunTrace and send."""
-        from ..schema.common import FinishReason, SpanType, Status
+        from ..schema.common import FinishReason, SpanType, Status, source_of_a_run
         from ..schema.trace import LlmCallRecord, RunTrace, TraceSpan
 
         llm_calls: List[LlmCallRecord] = []
@@ -400,7 +400,7 @@ class DecimalSpanExporter:
             ) and all(
                 lc.status == Status.SUCCESS for lc in llm_calls
             ) else Status.ERROR,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=earliest_start,
             ended_at=latest_end,
             user_input_preview=user_input,

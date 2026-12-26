@@ -74,6 +74,9 @@ def pytest_configure(config):
     # .env) it would rename every agent the suite does not name explicitly —
     # the tests that want it set it themselves.
     os.environ.pop("DECIMAL_AGENT_NAME", None)
+    # A run recorded in CI is a test (schema/common.py). The suite checks what a program
+    # records, wherever the suite runs; the tests of that mark set it themselves.
+    os.environ["CI"] = "false"
     _check_test_environment()
     _check_openai2_environment()
 

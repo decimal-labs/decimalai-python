@@ -216,11 +216,12 @@ def _warn_if_strict_manifest_missing(payload_has_manifest: bool) -> None:
     )
 
 
-def _outgoing_trace(payload: Any) -> Any:
-    """A trace payload as it is sent: without its text under ``init(send_text=False)``."""
+def _outgoing_trace(payload: Any, trace: Any = None) -> Any:
+    """A trace payload as it is sent: without its text under ``init(send_text=False)``, or when
+    the run's own settings keep it out of traces."""
     from ._config import _sends_text
 
-    if _sends_text():
+    if _sends_text() and not getattr(trace, "_keeps_text_out", False):
         return payload
     from ._text_free import trace_without_text
 
@@ -783,7 +784,7 @@ class DecimalAIClient:
             skipped: IngestionSkipped = {"status": "skipped", "reason": "manifest_only_mode"}
             return skipped
         payload = _outgoing_trace(_with_skill_identity(
-            _scrub_surrogates(trace.model_dump(mode="json")), _skill_index()))
+            _scrub_surrogates(trace.model_dump(mode="json")), _skill_index()), trace)
         try:
             from .evidence import observe_trace
             observe_trace(self, trace)
@@ -813,7 +814,7 @@ class DecimalAIClient:
             return skipped
         index = _skill_index()
         payload = [
-            _outgoing_trace(_with_skill_identity(_scrub_surrogates(t.model_dump(mode="json")), index))
+            _outgoing_trace(_with_skill_identity(_scrub_surrogates(t.model_dump(mode="json")), index), t)
             for t in traces
         ]
         try:

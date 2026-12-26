@@ -785,7 +785,7 @@ class DecimalSpanHandler:
     def _build_and_send(self, root_id: str) -> None:
         """Assemble one buffered tree into a RunTrace and hand it to the sender."""
         from . import _config
-        from .schema.common import SpanType, Status
+        from .schema.common import SpanType, Status, source_of_a_run
         from .schema.trace import LlmCallRecord, RunTrace, TraceSpan
 
         if not _config._is_enabled():
@@ -952,7 +952,7 @@ class DecimalSpanHandler:
             id=uuid4(),
             agent_name=agent_name,
             status=Status.ERROR if has_error else Status.SUCCESS,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=root_data.get("started_at"),
             ended_at=root_data.get("ended_at"),
             user_input_preview=root_data.get("input_preview"),

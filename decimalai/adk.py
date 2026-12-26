@@ -106,7 +106,7 @@ from ._error_message import exception_message
 from ._native import Load, NativeLoads, record
 from ._skill_witness import copy_delivered_versions
 from ._usage import anthropic_cache_split
-from .schema.common import CallRole, FinishReason, SpanType, Status
+from .schema.common import CallRole, FinishReason, SpanType, Status, source_of_a_run
 from .schema.manifest import ManifestTracker
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
 
@@ -1493,7 +1493,7 @@ def _plugin_class() -> Any:
                     agent_name=state.agent_name,
                     parent_trace_id=state.parent_trace_id,
                     status=state.status,
-                    source_type="production",
+                    source_type=source_of_a_run(),
                     started_at=state.started_at,
                     ended_at=state.ended_at or _now(),
                     user_input_preview=state.user_input_preview,
