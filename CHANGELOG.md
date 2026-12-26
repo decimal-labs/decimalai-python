@@ -6,6 +6,14 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+## [0.32.0] — 2026-12-26
+
+**What you'll see after upgrading.** Most agents get one new version, because a version now records more of the
+agent: what each tool says it does, the model your code asks for, and the tools of the agents it can hand over to.
+There is nothing to act on. From then on runs are recorded more truly, so some numbers move: fewer runs count as
+failed, failed runs give their reason, Claude runs with sub-agents show more tokens, plain LangChain chains show
+their full duration, and runs made in CI no longer count as real ones.
+
 ### Changed
 
 - A version of an agent now holds what each tool says it does and the fields it takes, not only a
