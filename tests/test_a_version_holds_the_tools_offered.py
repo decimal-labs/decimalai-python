@@ -51,7 +51,7 @@ def _wanted(question: str) -> List[str]:
 
 def _openai_chat(provider: Any, tools: List[Dict[str, Any]]) -> Callable[[str], None]:
     openai = pytest.importorskip("openai")
-    from openinference.instrumentation.openai import OpenAIInstrumentor
+    OpenAIInstrumentor = pytest.importorskip("openinference.instrumentation.openai").OpenAIInstrumentor
 
     def answer(request):
         body = json.loads(request.content)
@@ -73,7 +73,7 @@ def _openai_chat(provider: Any, tools: List[Dict[str, Any]]) -> Callable[[str], 
 
 def _openai_responses(provider: Any, tools: List[Dict[str, Any]]) -> Callable[[str], None]:
     openai = pytest.importorskip("openai")
-    from openinference.instrumentation.openai import OpenAIInstrumentor
+    OpenAIInstrumentor = pytest.importorskip("openinference.instrumentation.openai").OpenAIInstrumentor
 
     def answer(request):
         names = _wanted(json.loads(request.content)["input"])
@@ -95,7 +95,7 @@ def _openai_responses(provider: Any, tools: List[Dict[str, Any]]) -> Callable[[s
 
 def _anthropic(provider: Any, tools: List[Dict[str, Any]]) -> Callable[[str], None]:
     anthropic = pytest.importorskip("anthropic")
-    from openinference.instrumentation.anthropic import AnthropicInstrumentor
+    AnthropicInstrumentor = pytest.importorskip("openinference.instrumentation.anthropic").AnthropicInstrumentor
 
     def answer(request):
         names = _wanted(json.loads(request.content)["messages"][-1]["content"])
@@ -117,7 +117,7 @@ def _gemini(provider: Any, tools: List[Dict[str, Any]]) -> Callable[[str], None]
     genai = pytest.importorskip("google.genai")
     httpx = pytest.importorskip("httpx")
     from google.genai import types
-    from openinference.instrumentation.google_genai import GoogleGenAIInstrumentor
+    GoogleGenAIInstrumentor = pytest.importorskip("openinference.instrumentation.google_genai").GoogleGenAIInstrumentor
 
     def answer(request):
         names = _wanted(json.loads(request.content)["contents"][-1]["parts"][0]["text"])

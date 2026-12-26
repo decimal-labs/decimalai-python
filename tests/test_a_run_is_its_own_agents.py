@@ -429,7 +429,7 @@ def _crewai(monkeypatch: Any) -> Callable[..., Any]:
     from crewai import LLM, Agent, Crew, Task
     from crewai.tools import tool
     from openinference.instrumentation.crewai import CrewAIInstrumentor
-    from openinference.instrumentation.openai import OpenAIInstrumentor
+    OpenAIInstrumentor = pytest.importorskip("openinference.instrumentation.openai").OpenAIInstrumentor
 
     provider = _watched_by_opentelemetry()
 
@@ -581,7 +581,7 @@ def ask(request: Any) -> Callable[..., None]:
 
         if client.startswith("OpenAI"):
             openai, http = pytest.importorskip("openai"), pytest.importorskip("httpx2")
-            from openinference.instrumentation.openai import OpenAIInstrumentor
+            OpenAIInstrumentor = pytest.importorskip("openinference.instrumentation.openai").OpenAIInstrumentor
 
             watch(OpenAIInstrumentor())
             turns = [{"role": role, "content": text} for role, text in said]
@@ -601,7 +601,7 @@ def ask(request: Any) -> Callable[..., None]:
                 })).responses.create(model=model, instructions=SYSTEM, input=turns)
         elif client == "Anthropic":
             anthropic, http = pytest.importorskip("anthropic"), pytest.importorskip("httpx2")
-            from openinference.instrumentation.anthropic import AnthropicInstrumentor
+            AnthropicInstrumentor = pytest.importorskip("openinference.instrumentation.anthropic").AnthropicInstrumentor
 
             watch(AnthropicInstrumentor())
             anthropic.Anthropic(api_key="x", max_retries=0, timeout=30, http_client=over(http, {

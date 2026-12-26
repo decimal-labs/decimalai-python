@@ -499,10 +499,11 @@ def grade(loader: str, item: str, obs: dict, ex: Expectation) -> Cell:
         return Cell("na", na.reason)
     v = verdict(item, obs, ex)
     gap = ledger.UPSTREAM_GAPS.get(key)
-    if gap is not None:
+    if gap is not None and not gap.closed(obs):
         if v.ok:
             raise ContractError(f"{key} PASSES now: the upstream gap ({gap.reason}) is closed. "
-                                f"Delete its line in ledger.UPSTREAM_GAPS (it cleans itself).")
+                                f"Name the release that closed it (fixed_in) in ledger.UPSTREAM_GAPS, or delete "
+                                f"the line if our floor is past the gap.")
         held, detail = gap.check(obs)
         if not held:
             raise ContractError(f"{key} fails, and not in the documented way ({gap.reason}; "

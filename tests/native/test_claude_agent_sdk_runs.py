@@ -94,7 +94,9 @@ def test_each_agent_has_read_what_it_was_told(runs):
     assert [_read(call)[2:] for call in _calls(runs[DIGGER_REFUSED], "support")] == [
         [], ["", launched], ["", launched, WAIT, "Agent terminated early du"]]
     assert [_read(call)[4:] for call in _calls(runs[COMMAND], "support")] == [[], [], [WAIT, 'Background command "dig" ']]
-    assert [_read(call)[3][:23] for call in _calls(runs[WAITED_FOR], "support")[1:]] == ["[Subagent hand-back] Th"]
+    # Newer releases of Claude Code put a line of their own above the report.
+    [reported] = [call["rendered_input"][3]["content"] for call in _calls(runs[WAITED_FOR], "support")[1:]]
+    assert "[Subagent hand-back] Th" in str(reported)
 
 
 @pytest.mark.parametrize("question, step", [(BACKGROUND, "Agent"), (WAITED_FOR, "Agent"), (SKILL, "Skill")])
