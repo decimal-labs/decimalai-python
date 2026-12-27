@@ -20,6 +20,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..schema.manifest import tools_offered
+
 logger = logging.getLogger("decimalai.langchain.compat")
 
 # ── Version Detection ──────────────────────────────────────────
@@ -96,6 +98,10 @@ def normalize_role(message: Any) -> str:
     return role_map.get(str(role), str(role))
 
 
+#: Parts of a message that are no words: what else a model sends in a list (Claude: every turn that asks for a tool).
+_WORDLESS = ("tool_use", "tool_call", "input_json_delta", "thinking", "redacted_thinking", "reasoning")
+
+
 def extract_message_content(message: Any) -> str:
     """Extract text content from a LangChain message.
 
@@ -120,7 +126,8 @@ def extract_message_content(message: Any) -> str:
                 text_parts.append(part)
             elif isinstance(part, dict) and part.get("type") == "text":
                 text_parts.append(part.get("text", ""))
-        return " ".join(text_parts) if text_parts else str(content)
+        rest = [part for part in content if not (isinstance(part, dict) and part.get("type") in _WORDLESS)]
+        return " ".join(text_parts) if text_parts else str(rest) if rest else ""
 
     return str(content)
 
@@ -329,6 +336,50 @@ def extract_provider(invocation_params: Optional[Dict[str, Any]], serialized: Op
                     return provider
 
     return None
+
+
+# ── What a Model Call Says About the Agent ─────────────────────
+
+def declared_model(
+    invocation_params: Optional[Dict[str, Any]], serialized: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """The model as an agent's version records it, or None when the call names none.
+
+    A run and the CI step (``langchain_introspect``) both take it from here, so an
+    unchanged agent reads as unchanged.
+    """
+    params = invocation_params or {}
+    name = extract_model_name(params)
+    if not name:
+        return None
+    return {
+        "provider": extract_provider(params, serialized) or "unknown",
+        "model": name,
+        "temperature": params.get("temperature"),
+        "max_tokens": params.get("max_tokens"),
+        "top_p": params.get("top_p"),
+    }
+
+
+def declared_tools_and_output(
+    invocation_params: Optional[Dict[str, Any]], options: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """The tools a call offers, and the format it asks the answer in, when it asks for one.
+
+    ``with_structured_output()`` has some models, Claude by default, answer by calling a
+    tool that stands for the answer. That one is the format, not a tool of the agent's.
+    """
+    params, how = invocation_params or {}, (options or {}).get("ls_structured_output_format") or {}
+    tools = tools_offered(params.get("tools"))
+    asked = params.get("response_format") or (params.get("output_config") or {}).get("format")
+    if tools and (how.get("kwargs") or {}).get("method") == "function_calling":
+        tools, asked = [], {"type": "json_schema", "json_schema": tools[0]}
+    elif hasattr(asked, "model_json_schema"):
+        try:
+            asked = {"type": "json_schema", "json_schema": asked.model_json_schema()}
+        except Exception:       # a format no JSON schema describes
+            asked = None
+    return tools, asked if isinstance(asked, dict) and asked else None
 
 
 # ── Output Extraction ──────────────────────────────────────────

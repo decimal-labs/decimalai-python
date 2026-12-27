@@ -13,7 +13,8 @@ Every hazard here is silent, which is why N1 (set equality) is the only detector
   symlink lists ZERO skills;
 * with no ``Manifest()`` the skills vanish;
 * ``load_skill`` of an unlisted name raises mid-run;
-* lazy materialization copies a skill to ``.agents/<name>`` and drops the exec bit.
+* lazy materialization copies a skill to ``.agents/<name>`` and drops the exec bit
+  (until openai-agents 0.30).
 
 On macOS commands run under ``sandbox-exec``, where only a ``python3`` on ``PATH``
 from a granted venv can start (the parent puts this venv's ``bin/`` first).

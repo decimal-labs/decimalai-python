@@ -149,7 +149,8 @@ class TestStillFailsWhenNoRunStarted:
         # 503 means the request never reached the backend: nothing to follow.
         unavailable = _response({}, status_code=503)
         unavailable.raise_for_status.side_effect = httpx.HTTPStatusError(
-            "Server error '503 Service Unavailable'", request=MagicMock(), response=MagicMock())
+            "Server error '503 Service Unavailable'", request=MagicMock(),
+            response=httpx.Response(503, request=httpx.Request("POST", "http://localhost:8000")))
         client = _client(unavailable, _reads([OLD], [OLD], {}))
         result = _invoke(client)
         assert result.exit_code == 1

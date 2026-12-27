@@ -8,11 +8,12 @@ Trace entities.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from .common import CallRole, FinishReason, SourceType, SpanType, Status
 
@@ -27,6 +28,12 @@ class ToolCallRecord(BaseModel):
     args: Dict[str, Any] = Field(default_factory=dict)
     result: Optional[Any] = None
     latency_ms: Optional[int] = None
+
+
+def chat_tool_call(name: str, args: Any, call_id: Optional[str] = None) -> Dict[str, Any]:
+    """A tool call inside a recorded message, in the Chat Completions shape every integration writes there."""
+    return {**({"id": str(call_id)} if call_id else {}), "type": "function",
+            "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args or {}, default=str)}}
 
 
 class LlmCallRecord(BaseModel):
@@ -124,6 +131,10 @@ class RunTrace(BaseModel):
 
     Sent from SDK to platform via POST /api/v1/traces.
     """
+
+    #: The run's own settings keep its texts out of traces: it is sent as under
+    #: ``init(send_text=False)``, and in this process it keeps them.
+    _keeps_text_out: bool = PrivateAttr(default=False)
 
     id: UUID = Field(default_factory=uuid4)
     project: Optional[str] = None

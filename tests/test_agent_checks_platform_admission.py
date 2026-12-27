@@ -58,6 +58,29 @@ def test_eight_uncached_skill_reads_recover_from_free_tier_burst():
         client.close()
 
 
+@pytest.mark.parametrize("off, left", [({"paused"}, ["kept"]), ({"paused", "kept"}, None)])
+def test_a_skill_that_is_turned_off_does_not_stop_the_check(off, left):
+    """It stays on the agent, and the server answers 404 for its text: the agent isn't given it."""
+    def handler(request):
+        if request.url.path.endswith("/prompt"):
+            return httpx.Response(200, json={"system_prompt": "You help.", "content_hash": "p"})
+        if request.url.path.endswith("/agents/support/skills"):
+            return httpx.Response(200, json={"skills": [{"skill_name": "kept"}, {"skill_name": "paused"}]})
+        name = request.url.path.split("/")[-2]
+        if name in off:
+            return httpx.Response(404, json={"detail": "Skill not found"})
+        return httpx.Response(200, json={"body": f"# {name}", "version": 1, "content_hash": name})
+    client = client_for(handler)
+    try:
+        if left is None:
+            with pytest.raises(ValueError, match="No skills"):
+                configuration_snapshot(client, "support")
+        else:
+            assert [skill["name"] for skill in configuration_snapshot(client, "support")["skills"]] == left
+    finally:
+        client.close()
+
+
 def test_confirmation_recovers_same_immutable_result_and_polls_without_agent_calls():
     attempts = []
     def handler(request):

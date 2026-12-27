@@ -12,11 +12,12 @@ import os
 import queue
 import sys
 import threading
+from collections import OrderedDict
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 logger = logging.getLogger("decimalai")
 
@@ -86,6 +87,20 @@ def _api_key_from_env() -> str:
         if value:
             return value
     return ""
+
+
+def checked_key(key: str) -> str:
+    """``key`` without the line break or space a copy picks up. DecimalConfigError, which
+    doesn't repeat it, for a character no key has: the request's header can't carry a curly
+    quote, and httpx's own error prints the whole header."""
+    key = key.strip()
+    odd = next((c for c in key if not "!" <= c <= "~"), None)
+    if odd is not None:
+        raise DecimalConfigError(
+            f"The API key holds {ascii(odd)}, a character no DecimalAI key has. Copy the key again, "
+            "or make a new one, at https://app.decimal.ai/settings (Settings → API keys)."
+        )
+    return key
 
 
 def _base_url_from_env(default: str = "https://api.decimal.ai") -> str:
@@ -915,6 +930,10 @@ def _extract_trace_id(args: tuple) -> Optional[str]:
 # Global sender instance
 _sender = BackgroundSender()
 
+# The newest run this process delivered for each agent, so a replay links the run it made and not
+# one the live agent recorded in the same second.
+delivered_runs: Dict[str, str] = {}
+
 
 # ---- deferred manifest registration ------------------------------------
 #
@@ -994,6 +1013,169 @@ def _ingest_when_manifest_lands(
             getattr(trace, "id", "?"),
         )
     )
+
+
+# ---- versions registered by hand ----------------------------------------
+
+#: What ``register_manifest()`` was told of each agent in this process.
+_declared: Dict[str, Dict[str, Any]] = {}
+
+
+def declare(agent_name: str, **parts: Any) -> None:
+    """From now on the agent's runs go under what a person wrote down of it, see :func:`version_of`."""
+    _declared[agent_name] = {name: part for name, part in parts.items() if part}
+
+
+def declared(agent_name: str) -> Dict[str, Any]:
+    """What a person wrote down of this agent, by the names of ``register_manifest()``'s arguments."""
+    return _declared.get(agent_name, {})
+
+
+#: The kinds of parts an agent can have, as a version names those it may not hold all of, and the type
+#: of such a part. ``flush_manifest_for_ci()`` names what it couldn't read by the same words.
+_KINDS = {
+    "tools": "tool", "model": "model", "prompt": "prompt", "subagents": "subagent", "skills": "skill", "guardrails": "guardrail",
+    **{kind: kind for kind in ("output_schema", "context_config", "workflow", "behavioral_policy", "environment")},
+}
+
+
+def version_of(agent_name: str, *, shows: Iterable[str] = (), **shown: Any) -> Any:
+    """The version of the agent that a run belongs to: what its runs show of it, unless somebody declared it.
+
+    A kind of part that ``register_manifest()`` was given counts as given, also when a run uses
+    another tool or model. That run breaks the contract; the agent is the same. The version used
+    to be what the run showed, so the first run replaced the contract and nothing was ever held
+    to it.
+
+    Runs don't show everything. Traced by hand, they show the tools they called and never the prompt.
+    So the version says under ``not_shown`` which kinds it may not hold all of. Without that, an agent
+    nobody had touched was told that a tool was gone, each time it was started again and asked
+    something else first. ``shows`` names the kinds that these runs show whenever there are any: one
+    that isn't there doesn't exist. Any other kind counts as shown once there is one, except the
+    tools, which may be only those that were called.
+    """
+    from .schema.manifest import extract_from_config
+
+    said = declared(agent_name)
+    version = extract_from_config(agent_name=agent_name, **{**shown, **said})
+    by_hand = {part.component_type for part in extract_from_config(agent_name=agent_name, **said).components}
+    held = {part.component_type for part in version.components}
+    summary = {**(version.component_summary_json or {}), "not_shown": [
+        word for word, kind in _KINDS.items()
+        if word not in shows and kind not in by_hand and (kind == "tool" or kind not in held)]}
+    if version.is_closed_world and held - by_hand:  # nobody promised these, so no run is held to them
+        summary["observed"] = sorted(held - by_hand)
+    version.component_summary_json = summary
+    return version
+
+
+# ---- versions the platform refused to store ------------------------------
+#
+# What waits is a run for ITS version. Until 2026-12-24 most adapters kept one
+# refused registration per AGENT, so an agent that went back and forth between two
+# versions (two models tried side by side) had the runs of its other version held
+# as well, and what had waited was filed under whichever version came last, or
+# given up together with it.
+
+def _is_final(refusal: Optional[BaseException]) -> bool:
+    """Whether waiting cannot change this answer: a wrong key, a used-up plan, a version the platform won't take.
+
+    There is one sender. While it waits a minute for nothing, every other run waits behind.
+    """
+    from ._client import DecimalQuotaExceededError
+
+    if isinstance(refusal, DecimalQuotaExceededError):
+        return True
+    status = getattr(getattr(refusal, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return 400 <= status < 500 and status not in (408, 409, 425, 429)
+    return "401" in str(refusal) or "403" in str(refusal)
+
+
+class _RefusedVersion:
+    """A version of an agent that the platform refused to store, shared by every run that waits for it."""
+
+    def __init__(
+        self, snapshot: Any, refusal: BaseException, remember: Callable[[Any, str], None]
+    ) -> None:
+        self.snapshot = snapshot
+        self.refusal = refusal
+        self.remember = remember
+        self.stored_id: Optional[str] = None
+
+    def ask_again(self) -> Optional[str]:
+        """Ask the platform once more: the id it stored the version under, or None while it can't."""
+        try:
+            answer = _get_client().register_manifest(self.snapshot)
+        except Exception as exc:  # noqa: BLE001 - whatever it is, the run goes on waiting
+            self.refusal = exc
+            if _is_final(exc):
+                raise self.given_up() from exc
+            return None
+        stored = answer.get("manifest_id") if isinstance(answer, dict) else None
+        if not stored:
+            return None
+        self.stored_id = str(stored)
+        self.remember(self.snapshot, self.stored_id)
+        return self.stored_id
+
+    def given_up(self) -> RuntimeError:
+        return RuntimeError(
+            "decimalai: the platform won't store this version of agent %r (%s: %s); its trace was NOT sent. "
+            "See decimalai.export_status()."
+            % (self.snapshot.agent_name, type(self.refusal).__name__, str(self.refusal)[:200])
+        )
+
+
+#: The id a run carries while its version is refused -> that version.
+_refused_versions: "OrderedDict[str, _RefusedVersion]" = OrderedDict()
+_refused_lock = threading.Lock()
+_MOST_REFUSED_VERSIONS = 1_000
+
+
+def version_refused(
+    snapshot: Any, refusal: BaseException, remember: Callable[[Any, str], None]
+) -> str:
+    """The platform refused to store this version. Returns the id its run carries until it is stored.
+
+    The platform doesn't know that id: send the run with :func:`submit_trace`, which holds it
+    and has the background sender ask again. ``remember(snapshot, manifest_id)`` runs there once
+    the version is stored, so that the agent's next run doesn't register it again.
+    """
+    _sender.record_manifest_error(refusal)
+    local_id = str(snapshot.id)
+    shape = (snapshot.agent_name, snapshot.manifest_hash)
+    with _refused_lock:
+        version = next((known for known in reversed(_refused_versions.values())
+                        if (known.snapshot.agent_name, known.snapshot.manifest_hash) == shape), None)
+        if version is None:
+            version = _RefusedVersion(snapshot, refusal, remember)
+        else:
+            version.refusal, version.remember, version.stored_id = refusal, remember, None
+        _refused_versions[local_id] = version
+        while len(_refused_versions) > _MOST_REFUSED_VERSIONS:
+            _refused_versions.popitem(last=False)
+    return local_id
+
+
+def submit_trace(client: Any, trace: Any) -> None:
+    """Queue one finished trace. It waits for its version when the platform refused to store that."""
+    with _refused_lock:
+        version = _refused_versions.get(str(trace.manifest_id))
+    if version is None:
+        _sender.submit(client.ingest_trace, trace)
+    else:
+        _sender.submit(_ingest_when_stored, client, trace, version)
+
+
+def _ingest_when_stored(client: Any, trace: Any, version: _RefusedVersion) -> Any:
+    if version.stored_id is None:
+        if _is_final(version.refusal):
+            raise version.given_up()
+        return _ingest_when_manifest_lands(client, trace, version.ask_again)
+    # A run that waited before this one got it stored.
+    trace.manifest_id = version.stored_id
+    return client.ingest_trace(trace)
 
 
 # ---- atexit summary ----------------------------------------------------

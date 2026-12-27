@@ -106,8 +106,8 @@ from ._error_message import exception_message
 from ._native import Load, NativeLoads, record
 from ._skill_witness import copy_delivered_versions
 from ._usage import anthropic_cache_split
-from .schema.common import CallRole, FinishReason, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config
+from .schema.common import CallRole, FinishReason, SpanType, Status, source_of_a_run
+from .schema.manifest import ManifestTracker
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
 
 logger = logging.getLogger("decimalai.adk")
@@ -127,45 +127,15 @@ logger = logging.getLogger("decimalai.adk")
 # how the backend itself scopes manifest hashes.
 _manifest_trackers: Dict[str, ManifestTracker] = {}
 _manifest_ids: Dict[str, str] = {}
-_manifest_lock = threading.Lock()
-
-#: agent -> (snapshot, refusing exception) for a registration the platform REFUSED.
-#: Without it the trace ships under `snapshot.id` — an id the platform never stored —
-#: and ingest answers 400 "manifest_id ... does not exist", losing the trace. The
-#: caller-thread ladder cannot outlast a Cloud Run revision with no available
-#: instance, so the retry belongs on the background sender. Same shape as
-#: langchain.py and generic.py; ADK needed it too the moment `decimalai init
-#: --framework adk` started writing agents people run.
-_pending_manifests: Dict[str, tuple] = {}
+_manifest_lock = threading.RLock()
 
 
-def _reregister_refused(agent: str) -> Optional[str]:
-    """Re-attempt ONE agent's refused registration, on the sender's thread.
-
-    Returns the id the platform stored, or None to keep holding the trace.
-    """
-    # `_config` is imported per-function in this module, never at module level.
-    from . import _config
-
+def _remember_version(snapshot: Any, manifest_id: str) -> None:
+    """The platform stored this version: its next run doesn't register it again."""
     with _manifest_lock:
-        pending = _pending_manifests.get(agent)
-    if not pending:
-        return _manifest_ids.get(agent)
-    snapshot, exc = pending
-    # A credential refusal will not become a different answer by waiting.
-    if exc is not None and ("401" in str(exc) or "403" in str(exc)):
-        return None
-    try:
-        result = _config._get_client().register_manifest(snapshot)
-    except Exception:  # noqa: BLE001 — the sender retries; a raise here would drop it
-        return None
-    manifest_id = result.get("manifest_id")
-    if not manifest_id:
-        return None
-    with _manifest_lock:
-        _manifest_ids[agent] = manifest_id
-        _pending_manifests.pop(agent, None)
-    return manifest_id
+        _manifest_ids[snapshot.agent_name] = manifest_id
+        _manifest_trackers.setdefault(snapshot.agent_name, ManifestTracker()).registered_as(snapshot, manifest_id)
+
 
 # Cached plugin class (built lazily so importing this module never requires
 # google-adk to be installed).
@@ -627,8 +597,12 @@ class _ModelToolCall:
 
 
 def _introspect_agent(agent: Any) -> Dict[str, Any]:
-    """Pull manifest-relevant config off an ADK agent (best-effort, never raises)."""
-    info: Dict[str, Any] = {}
+    """Pull manifest-relevant config off an ADK agent (best-effort, never raises).
+
+    ``shows`` names the kinds of parts this is all of, see ``_config.version_of``. The tools of
+    sub-agents, and those behind a toolset, are not on the agent.
+    """
+    info: Dict[str, Any] = {"shows": []}
     try:
         model = getattr(agent, "model", None)
         # ADK models can be a string id or a model object with a `.model` attr.
@@ -645,6 +619,8 @@ def _introspect_agent(agent: Any) -> Dict[str, Any]:
             instruction = owner._template() if isinstance(owner, ADKAgentConfig) else None
         if isinstance(instruction, str) and instruction.strip():
             info["prompts"] = {"system": instruction.strip()}
+        elif instruction == "" and not getattr(agent, "static_instruction", None):
+            info["shows"].append("prompt")
 
         tools = []
         for t in getattr(agent, "tools", None) or []:
@@ -666,6 +642,9 @@ def _introspect_agent(agent: Any) -> Dict[str, Any]:
                 subagents.append({"name": str(sub_name)})
         if subagents:
             info["subagents"] = subagents
+        elif len(tools) == len(getattr(agent, "tools", None) or ()) and hasattr(agent, "tools"):
+            info["shows"].append("tools")
+        info["shows"].append("subagents")
     except Exception:
         logger.debug("ADK agent introspection failed (non-fatal)", exc_info=True)
     return info
@@ -731,6 +710,11 @@ _live_runs_lock = threading.Lock()
 #: An invocation normally outlasts that request by seconds; this covers one faster
 #: than one HTTP round trip, which would otherwise ship with no routing id.
 _PENDING_ROUTING_WAIT_S = 3.0
+
+
+#: The invocation whose tool is running in this context. An agent offered as a tool (ADK's
+#: `AgentTool`) runs in an invocation of its own, with the plugins of the one that asks.
+_ASKED_BY: "ContextVar[Optional[str]]" = ContextVar("decimalai_adk_asked_by", default=None)
 
 
 def _live_run(run_key: Optional[str]) -> Optional["_RunState"]:
@@ -957,6 +941,15 @@ def _plugin_class() -> Any:
             if output and span.output_preview is None:
                 span.output_preview = output[:500]
 
+        @staticmethod
+        def _note_failure(state: _RunState, error: BaseException) -> None:
+            """A model or an agent failed, which fails the run, unless a tool is running:
+            then it is a helper's, and what the tool says of it is up to the agent."""
+            if state.pending_tools:
+                return
+            state.status = Status.ERROR
+            state.error_message = exception_message(error)
+
         def _close_open_spans(self, state: _RunState) -> None:
             """Ship the spans of an invocation that ended abnormally.
 
@@ -989,15 +982,27 @@ def _plugin_class() -> Any:
             if not _config._is_enabled():
                 return None
             agent = getattr(invocation_context, "agent", None)
+            own_name = getattr(agent, "name", None)
+            asked_by = _live_run(_ASKED_BY.get())
+            if asked_by is not None and not asked_by.pending_tools:
+                asked_by = None
             # The DecimalAI agent the trace is filed under, unless an agent config
             # names it during the run: this plugin's label, else the agent
             # init() named (or DECIMAL_AGENT_NAME), else ADK's own agent name (a
-            # constrained Python identifier).
+            # constrained Python identifier). Those names are the asking agent's
+            # when this one runs as its tool: then it goes under its own, as a run
+            # of its own linked to the one that asked.
             from ._config import default_agent_name
-            agent_name = self.agent_name or default_agent_name(None) or getattr(agent, "name", None)
+            if asked_by is None:
+                agent_name = self.agent_name or default_agent_name(None) or own_name
+                parent_trace_id = self.parent_trace_id
+            else:
+                own_plugin = self._get_run(_ASKED_BY.get()) is None
+                agent_name = (self.agent_name if own_plugin else None) or own_name
+                parent_trace_id = (self.parent_trace_id if own_plugin else None) or str(asked_by.trace_id)
             state = _RunState(agent_name=agent_name, started_at=_now())
             state.on_trace = self.on_trace
-            state.parent_trace_id = self.parent_trace_id
+            state.parent_trace_id = parent_trace_id
             if not state.parent_trace_id:
                 # The caller's enclosing generic trace, read from the context
                 # this callback runs in. That holds for the sync entry point
@@ -1008,7 +1013,7 @@ def _plugin_class() -> Any:
                 enclosing = _get_current_trace()
                 if enclosing is not None:
                     state.parent_trace_id = enclosing.get_trace_id()
-            state.root_agent_name = getattr(agent, "name", None)
+            state.root_agent_name = own_name
             state.user_input_preview = _content_to_text(
                 getattr(invocation_context, "user_content", None)
             ) or None
@@ -1116,9 +1121,7 @@ def _plugin_class() -> Any:
             if state is None:
                 return None
             self._close_agent_span(state, agent, error=error)
-            state.status = Status.ERROR
-            if not state.error_message:
-                state.error_message = exception_message(error)
+            self._note_failure(state, error)
             return None
 
         async def after_run_callback(self, *, invocation_context: Any):  # noqa: ANN001
@@ -1142,8 +1145,8 @@ def _plugin_class() -> Any:
             if state is None:
                 return None
             state.status = Status.ERROR
-            if not state.error_message:
-                state.error_message = exception_message(error)
+            state.error_message = exception_message(error)
+            state.final_output_preview = None  # what it said on the way is not an answer
             await self._complete(inv_id)
             return None
 
@@ -1287,8 +1290,7 @@ def _plugin_class() -> Any:
                 state.llm_calls.append(rec)
                 self._close_span(span, output=exception_message(error), error=True)
                 state.spans.append(span)
-            state.status = Status.ERROR
-            state.error_message = exception_message(error)
+            self._note_failure(state, error)
             return None
 
         # ── tool boundary ──────────────────────────────────
@@ -1300,6 +1302,7 @@ def _plugin_class() -> Any:
             state = self._get_run(getattr(tool_context, "invocation_id", None))
             if state is None:
                 return None
+            _ASKED_BY.set(getattr(tool_context, "invocation_id", None))
             started = _now()
             tool_name = getattr(tool, "name", None) or "tool"
             rec = ToolCallRecord(
@@ -1433,8 +1436,8 @@ def _plugin_class() -> Any:
                     "DecimalAI ADK: could not record the error of tool %r; the trace "
                     "will not carry it", getattr(tool, "name", None), exc_info=True,
                 )
-            state.status = Status.ERROR
-            state.error_message = exception_message(error)
+            # Not the run's failure: another plugin or the agent may answer for the tool,
+            # and a failure nobody answers ends the run (`on_run_error_callback`).
             return None
 
         # ── finalize (runs in executor thread) ─────────────
@@ -1473,13 +1476,11 @@ def _plugin_class() -> Any:
                 loaded_hashes = dict(state.loaded_hashes)
                 prompts = {k: dict(v) for k, v in state.decimal_prompts.items()}
                 versions = sorted(state.skills_delivered_versions)
-            manifest_prepared = True
             try:
                 manifest_id = self._maybe_register_manifest(state)
             except Exception as exc:
                 # Manifest metadata is optional. A failed current extraction
                 # must neither lose a completed run nor attach an older shape.
-                manifest_prepared = False
                 manifest_id = None
                 logger.warning(
                     "ADK manifest preparation failed for trace %s (%s); exporting without manifest",
@@ -1492,7 +1493,7 @@ def _plugin_class() -> Any:
                     agent_name=state.agent_name,
                     parent_trace_id=state.parent_trace_id,
                     status=state.status,
-                    source_type="production",
+                    source_type=source_of_a_run(),
                     started_at=state.started_at,
                     ended_at=state.ended_at or _now(),
                     user_input_preview=state.user_input_preview,
@@ -1538,14 +1539,7 @@ def _plugin_class() -> Any:
                         state.on_trace(trace.model_copy(deep=True))
                     except Exception:
                         logger.exception("ADK trace observer failed for %s", trace.id)
-                if manifest_prepared and state.agent_name in _pending_manifests:
-                    # Registration was refused: hold the trace, re-register on the
-                    # sender's thread, and stamp the real id before it ships.
-                    _config.submit_trace_pending_manifest(
-                        client, trace, lambda: _reregister_refused(state.agent_name)
-                    )
-                else:
-                    _config._sender.submit(client.ingest_trace, trace)
+                _config.submit_trace(client, trace)
                 logger.debug(
                     "Queued ADK trace %s (%d spans, %d llm_calls, manifest=%s)",
                     trace.id, len(trace.spans), len(trace.llm_calls),
@@ -1572,13 +1566,14 @@ def _plugin_class() -> Any:
             prompts = man.get("prompts")
             model = man.get("model")
             subagents = man.get("subagents")
-            if not (tools or prompts or model or subagents):
+            if not (tools or prompts or model or subagents or _config.declared(agent)):
                 # Nothing to declare — ride whatever THIS agent already has
                 # rather than re-declaring a shape we did not observe.
                 return _manifest_ids.get(agent)
 
-            snapshot = extract_from_config(
-                agent_name=agent,
+            snapshot = _config.version_of(
+                agent,
+                shows=man.get("shows", ()),
                 tools=tools,
                 prompts=prompts,
                 models={"default": model} if model else None,
@@ -1588,16 +1583,19 @@ def _plugin_class() -> Any:
                 tracker = _manifest_trackers.get(agent)
                 if tracker is None:
                     tracker = _manifest_trackers[agent] = ManifestTracker()
-                if not tracker.check_and_update(snapshot):
-                    return _manifest_ids.get(agent)  # same hash, already registered
+                registered = tracker.id_of(snapshot)
+                if registered:
+                    # Same shape, already registered. Not always the latest one: an agent
+                    # that goes back to a model it ran before goes back to that version.
+                    _manifest_ids[agent] = registered
+                    return registered
                 try:
                     client = _config._get_client()
-                    result = client.register_manifest(snapshot)
-                    _manifest_ids[agent] = result.get("manifest_id", snapshot.id)
-                    _pending_manifests.pop(agent, None)
+                    manifest_id = client.register_manifest(snapshot).get("manifest_id", snapshot.id)
+                    _remember_version(snapshot, manifest_id)
                     logger.info(
                         "Registered ADK manifest %s for %s (hash=%s, components=%d)",
-                        _manifest_ids[agent], agent, snapshot.manifest_hash[:12],
+                        manifest_id, agent, snapshot.manifest_hash[:12],
                         len(snapshot.components),
                     )
                 except Exception as exc:
@@ -1608,15 +1606,10 @@ def _plugin_class() -> Any:
                         agent, type(exc).__name__, str(exc)[:200],
                     )
                     logger.debug("ADK manifest registration for %s failed", agent, exc_info=True)
-                    _manifest_ids[agent] = snapshot.id
-                    # Hand the send side something to retry WITH, so the trace is held
-                    # rather than posted under an id the platform never stored.
-                    _pending_manifests[agent] = (snapshot, exc)
-                    # The hash is already committed to this agent's tracker;
-                    # without the reset every later run short-circuits on it and
-                    # registration is never retried.
-                    tracker.reset()
-            return _manifest_ids.get(agent)
+                    # The tracker learns nothing, so the agent's next run tries again.
+                    manifest_id = _config.version_refused(snapshot, exc, _remember_version)
+                    _manifest_ids[agent] = manifest_id
+                return manifest_id
 
     _PluginClass = _DecimalAIPlugin
     return _PluginClass

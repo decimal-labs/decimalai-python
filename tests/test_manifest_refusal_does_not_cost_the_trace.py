@@ -126,9 +126,6 @@ def prod(monkeypatch):
     monkeypatch.setattr(lc, "_unregistered_agents", set())
     monkeypatch.setattr(lc, "_manifest_adoption_probed", set())
     monkeypatch.setattr(lc, "_explicit_manifest_config", None)
-    for name in ("_pending_snapshots", "_last_registration_error"):
-        if hasattr(lc, name):
-            monkeypatch.setattr(lc, name, {})
 
     yield _Prod
 
@@ -208,11 +205,7 @@ def test_a_healthy_platform_is_untouched(prod):
 def generic_state(monkeypatch):
     import decimalai.generic as g
 
-    monkeypatch.setattr(g, "_manifest_id", None)
     monkeypatch.setattr(g, "_manifest_tracker", ManifestTracker())
-    for name in ("_pending_snapshot", "_last_registration_error"):
-        if hasattr(g, name):
-            monkeypatch.setattr(g, name, None)
     return g
 
 
@@ -231,60 +224,48 @@ def test_the_generic_tracer_also_holds_the_trace(prod, generic_state):
         f"the platform answered 400 for {prod.rejected}"
     )
     assert len(prod.accepted) == 1, "the trace was lost instead of held"
-    assert generic_state._manifest_id == "mf-real"
+    with decimalai.start_trace(agent_name="native-bot", auto_send=False) as later:
+        pass
+    assert later.build_trace().manifest_id == "mf-real"
 
 
-# ── The other four adapters, extended 2026-09-05 ────────────────────────────────
-#
-# langchain and generic were fixed first because they are what the fleet runs. ADK,
-# LlamaIndex, OpenAI Agents and the Claude Agent SDK had the SAME defect with NO
-# retry ladder at all — a single attempt — so a customer on any of them lost a trace
-# one-for-one on any admission abort. ADK especially: this release is the one that
-# started writing ADK agents for people to run.
-#
-# Two shapes of loss, one cause. adk and llamaindex stamped the local snapshot id and
-# the platform answered `400 manifest_id ... does not exist`; openai_agents and
-# claude_agent_sdk shipped no manifest_id at all and a strict backend answered
-# `400 manifest_id is required`. Both lose the trace.
-
-import importlib
-
-import pytest
+# ── every run of an outage is held, not only the first ───────────────────────
 
 
-@pytest.mark.parametrize("module_name", [
-    "decimalai.adk",
-    "decimalai.llamaindex",
-    "decimalai.openai_agents",
-    "decimalai.claude_agent_sdk",
-])
-def test_every_adapter_can_rereg_ister_on_the_sender_thread(module_name):
-    """Each adapter carries the hold: somewhere to remember a refused registration,
-    and a retry that runs off the caller's thread.
+def _outage(prod, monkeypatch, one_run):
+    """Four runs end while the platform refuses every version. Then it is back, and the sender gets to them."""
+    waiting = []
+    monkeypatch.setattr(cfg._sender, "submit", lambda job, *args: waiting.append((job, args)))
+    _WINDOW[0] = 1e9
+    for _ in range(4):
+        one_run()
+    assert len(waiting) == 4 and not prod.accepted, "the stub never actually refused a registration"
+    _WINDOW[0] = 0.0
+    for job, args in waiting:
+        job(*args)
 
-    A static check on purpose. Driving four adapters' real registration paths needs
-    four framework fixtures; what must never silently disappear is the pair itself,
-    and its absence is exactly what the 1,315 lost traces were made of.
-    """
-    mod = importlib.import_module(module_name)
-    src = open(mod.__file__).read()
 
-    assert "_pending_manifests" in src, (
-        f"{module_name} has nowhere to remember a refused registration, so a trace "
-        f"ships under an id the platform never stored"
-    )
-    assert "_reregister_refused" in src, (
-        f"{module_name} cannot re-attempt a refused registration off the caller's thread"
-    )
-    assert "submit_trace_pending_manifest" in src, (
-        f"{module_name} does not hold the trace — it hands it to the plain sender, which "
-        f"posts it immediately under whatever id it has"
-    )
-    # The retry must not spin on a credential refusal: 401/403 will not become a
-    # different answer by waiting, and five jittered attempts of it is just latency.
-    assert '"401"' in src and '"403"' in src, (
-        f"{module_name} retries a credential refusal, which cannot succeed"
-    )
+def test_every_langchain_run_of_an_outage_arrives(prod, monkeypatch):
+    """The first held trace got the version stored; the others then found nothing left to register, took that
+    for a refusal and were given up."""
+    handler = lc.CallbackHandler(auto_send=False, agent_name="support-bot")
+    _outage(prod, monkeypatch, lambda: handler._auto_send(_one_run()))
+    assert len(prod.accepted) == 4
+    assert prod.rejected == []
+
+
+def test_every_generic_run_of_an_outage_arrives(prod, generic_state, monkeypatch):
+    def one_run():
+        with decimalai.start_trace(agent_name="native-bot") as t:
+            t.log_llm_call(model="gemini-3.6-flash", input=[], output={"content": "hello"})
+
+    _outage(prod, monkeypatch, one_run)
+    assert len(prod.accepted) == 4
+    assert prod.rejected == []
+
+
+# The same outage, through the frameworks of every adapter:
+# `test_a_run_goes_under_the_version_it_ran.py`.
 
 
 # ── A refusal must not be multiplied ─────────────────────────────────────────

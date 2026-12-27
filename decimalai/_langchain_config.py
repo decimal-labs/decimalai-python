@@ -577,6 +577,8 @@ def _build_middleware(config: LangChainAgentConfig) -> Any:
         def __init__(self) -> None:
             super().__init__()
             self.tools = list(config.tools)
+            #: Read by the CI step, which describes the built agent without running it.
+            self.agent_config = config
 
         @property
         def name(self) -> str:

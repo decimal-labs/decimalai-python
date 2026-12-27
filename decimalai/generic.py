@@ -19,14 +19,20 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 from uuid import UUID, uuid4
 
-from .schema.common import CallRole, FinishReason, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config
+from .schema.common import CallRole, FinishReason, SpanType, Status, source_of_a_run
+from .schema.manifest import (
+    ManifestSnapshot,
+    ManifestTracker,
+    add_tools,
+    known_agent,
+)
 from .schema.trace import LlmCallRecord, RunTrace, TraceSpan
 
 logger = logging.getLogger("decimalai")
@@ -36,17 +42,54 @@ _current_trace: ContextVar[Optional["TraceContext"]] = ContextVar(
     "decimal_current_trace", default=None
 )
 
-# Global manifest state for the generic tracer
+
+class _Agent:
+    """What this process knows of one agent: the versions it registered, and the parts its runs showed.
+
+    Kept per agent. A version's hash says nothing of whose it is, so with one slot for the
+    process each agent's runs were filed under whichever agent had registered last, and an
+    agent made of the same parts as another never got a version of its own.
+    """
+
+    def __init__(self) -> None:
+        self.tracker = ManifestTracker()
+        #: The version its latest run is filed under.
+        self.manifest_id: Optional[str] = None
+        #: Every tool its runs called. A run shows the tools it called, not the ones the
+        #: agent has: recorded run by run, an unchanged agent got another version, "tool
+        #: removed", each time a run called something else.
+        self.tools: Dict[str, Dict[str, Any]] = {}
+        #: The models of each version, the one used last at the end.
+        self.models: List[Dict[str, Dict[str, Any]]] = []
+
+    def models_with(self, used: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """The models of the version that a run which used ``used`` belongs to.
+
+        A run that needed only some of the models another run needed is the same agent. One
+        that used a model those runs didn't is another version, so two models tried side by
+        side stay two versions.
+        """
+        def within(some: Dict[str, Dict[str, Any]], others: Dict[str, Dict[str, Any]]) -> bool:
+            return all(others.get(name) == config for name, config in some.items())
+
+        models = next((known for known in reversed(self.models) if within(used, known)), used)
+        others = [known for known in self.models if not within(known, models)]
+        self.models = [*others[1 - ManifestTracker._MAX_REMEMBERED:], models]
+        return models
+
+
+# The versions of every agent this process traces. `_manifest_tracker` holds the last shape
+# registered, whoever's it was; a `reset()` of it makes the process forget all of them.
+_agents: Dict[str, _Agent] = {}
 _manifest_tracker = ManifestTracker()
-_manifest_id: Optional[str] = None
-# The snapshot whose registration was REFUSED, and the exception that refused
-# it. Kept so the background sender can re-attempt the registration before it
-# ships the trace: without them the send side has nothing to retry with, so the
-# trace went out under the synthetic id and ingest answered 400 "manifest_id
-# ... does not exist". See `_config.submit_trace_pending_manifest`.
-_pending_snapshot: Optional[Any] = None
-_last_registration_error: Optional[BaseException] = None
-_manifest_lock = __import__("threading").Lock()
+_manifest_lock = threading.Lock()
+
+
+def _known(agent_name: str) -> _Agent:
+    """This agent's state. Call it with ``_manifest_lock`` held."""
+    if _manifest_tracker.last_hash is None:
+        _agents.clear()
+    return known_agent(_agents, agent_name, _Agent)
 
 
 class TraceContext:
@@ -104,6 +147,8 @@ class TraceContext:
         self._seen_tools: Dict[str, Dict[str, Any]] = {}  # tool_name -> {name, ...}
         self._active_skills: Dict[str, Optional[str]] = {}  # skill_name -> optional hash
         self._skills_registry: Optional[List[Dict[str, Any]]] = None
+        # The version this run is filed under.
+        self._manifest_id: Optional[str] = None
         # SkillRouter: the `rt_<24-hex>` routing-decision id for this trace.
         # Stamped onto the RunTrace so the platform's
         # `routing_decision × trace_skill_activation` join (offered-vs-
@@ -430,7 +475,7 @@ class TraceContext:
             agent_name=self.agent_name,
             session_id=self.session_id,
             status=self._status,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=self._started_at,
             ended_at=datetime.now(timezone.utc),
             user_input_preview=self._user_input,
@@ -449,12 +494,20 @@ class TraceContext:
             skills_delivered_versions=[dict(v) for v in self._skills_delivered_versions],
             session_metadata=self.session_metadata,
             turn_index=self.turn_index,
-            manifest_id=_manifest_id,
+            manifest_id=self._manifest_id or self._version_known(),
             parent_trace_id=self.parent_trace_id,
         )
         if self._native:
             self._native.apply(trace)
         return trace
+
+    def _version_known(self) -> Optional[str]:
+        """The version this agent's last run went under, for a trace that isn't being sent.
+
+        Read without the lock: a run of another agent holds it while the platform answers.
+        """
+        agent = _agents.get(self.agent_name or "unknown") if _manifest_tracker.last_hash else None
+        return agent.manifest_id if agent else None
 
     def _native_loads(self) -> Any:
         """This trace's :class:`decimalai._native.NativeLoads`, created on first use."""
@@ -480,18 +533,7 @@ class TraceContext:
         try:
             client = _config._get_client()
             trace = self.build_trace()
-            # Use background sender for non-blocking send. When registration
-            # was REFUSED, `trace.manifest_id` is the snapshot's synthetic id --
-            # one the platform never stored, which ingest answers 400
-            # "manifest_id ... does not exist", losing the trace. Hold it
-            # instead: the sender re-registers on its own thread (where waiting
-            # costs the customer's agent nothing) and stamps the real id first.
-            if _pending_snapshot is not None:
-                _config.submit_trace_pending_manifest(
-                    client, trace, _reregister_refused
-                )
-            else:
-                _config._sender.submit(client.ingest_trace, trace)
+            _config.submit_trace(client, trace)
             logger.debug(
                 "Queued trace %s (%d spans, %d llm_calls, %d active_skills, manifest=%s)",
                 trace.id,
@@ -576,157 +618,97 @@ class TraceContext:
         Merges auto-detected tools/models with @decimalai.tool registry.
         Thread-safe via _manifest_lock.
         """
-        global _manifest_id, _pending_snapshot, _last_registration_error
         from . import _config
         from .decorators import get_registered_tools
 
         if not _config._is_enabled():
             return
 
-        # Merge auto-detected tools with @decimalai.tool registry
-        tools_dict = dict(self._seen_tools)
-        for registered_tool in get_registered_tools():
-            name = registered_tool["name"]
-            if name not in tools_dict:
-                tools_dict[name] = registered_tool
-            else:
-                # @decimalai.tool has richer schema — prefer it
-                tools_dict[name] = registered_tool
-
-        tools = list(tools_dict.values()) if tools_dict else None
-        models = self._seen_models if self._seen_models else None
-        subagents = self.subagents
-
-        # Always register a manifest, even a minimal one (agent name only).
-        # The backend requires a manifest_id on ingest, so a trace with no
-        # tools/models/skills/subagents still needs one — do not early-return
-        # here when the accumulators are empty.
         agent_name = self.agent_name or "unknown"
-        snapshot = extract_from_config(
-            agent_name=agent_name,
-            tools=tools,
-            models=models,
-            subagents=subagents,
-            skills=self._skills_registry,
-        )
-
         with _manifest_lock:
-            if not _manifest_tracker.check_and_update(snapshot):
-                return  # Same hash — already registered
+            agent = _known(agent_name)
+            add_tools(agent.tools, self._seen_tools)
+            # Merge auto-detected tools with @decimalai.tool registry, whose
+            # entries have the richer schema.
+            decorated = {tool["name"]: tool for tool in get_registered_tools()}
+            tools_dict = {**agent.tools, **decorated}
+            # Runs show the tools they call. An agent whose tools are all decorated has no others.
+            shows = {"tools": bool(decorated) and agent.tools.keys() <= decorated.keys(),
+                     "skills": self._skills_registry is not None}
+
+            # Always register a manifest, even a minimal one (agent name only).
+            # The backend requires a manifest_id on ingest, so a trace with no
+            # tools/models/skills/subagents still needs one — do not early-return
+            # here when the accumulators are empty.
+            snapshot = _config.version_of(
+                agent_name,
+                shows=[kind for kind, shown in shows.items() if shown],
+                tools=list(tools_dict.values()) or None,
+                models=agent.models_with(self._seen_models) or None,
+                subagents=self.subagents,
+                skills=self._skills_registry,
+            )
+            _manifest_tracker.check_and_update(snapshot)
+            stored = agent.tracker.id_of(snapshot)
+            if stored:
+                self._manifest_id = agent.manifest_id = stored
+                return  # Same agent, same hash — already registered
 
             client = _config._get_client()
-            # Retry transient failures (network blip, brief backend
-            # restart) so a single hiccup doesn't poison every subsequent
-            # trace with a "manifest_id required" 400. We DO NOT retry
-            # 4xx auth errors since they'll never resolve on their own —
-            # falling through to the synthetic-id branch is the right
-            # behavior there, and the actual cause (401/403) is captured
-            # so export_status() can surface it. Nor a refusal (429,
-            # 502-504): the client has already been through its own retries
-            # for those, and another attempt here would re-run all of them
-            # (`_client._retry_is_futile`).
+            # Retry transient failures (network blip, brief backend restart)
+            # here, so a single hiccup doesn't hold the trace. Not an answer
+            # that another attempt can't change (`_config._is_final`), nor a
+            # refusal (429, 502-504): the client has already been through its
+            # own retries for those, and another attempt here would re-run all
+            # of them (`_client._retry_is_futile`).
             from ._client import _retry_is_futile
 
             _backoffs_s = (0.0, 0.1, 0.5)
             last_exc: Optional[BaseException] = None
-            registered = False
             for attempt, delay in enumerate(_backoffs_s):
                 if delay:
                     import time
                     time.sleep(delay)
                 try:
-                    result = client.register_manifest(snapshot)
-                    mid = result.get("manifest_id", snapshot.id) if isinstance(result, dict) else snapshot.id
-                    _manifest_id = str(mid)
+                    answer = client.register_manifest(snapshot)
+                    self._manifest_id = str(
+                        answer.get("manifest_id", snapshot.id) if isinstance(answer, dict) else snapshot.id)
+                    agent.manifest_id = self._manifest_id
+                    agent.tracker.registered_as(snapshot, self._manifest_id)
                     logger.info(
-                        "Registered manifest %s from generic tracer (hash=%s, components=%d, attempt=%d)",
-                        _manifest_id,
+                        "Registered manifest %s for %s from generic tracer (hash=%s, components=%d, attempt=%d)",
+                        self._manifest_id,
+                        agent_name,
                         snapshot.manifest_hash[:12],
                         len(snapshot.components),
                         attempt + 1,
                     )
-                    registered = True
-                    _pending_snapshot = None
-                    _last_registration_error = None
-                    break
+                    return
                 except Exception as exc:
                     last_exc = exc
-                    # Don't retry on permanent failures — 401/403 won't
-                    # come back to life and burning the retry budget
-                    # delays the trace POST that's about to surface the
-                    # real error to export_status().
-                    msg = str(exc)
-                    if "401" in msg or "403" in msg:
+                    if _config._is_final(exc) or _retry_is_futile(exc):
                         break
-                    if _retry_is_futile(exc):
-                        break
-            if not registered and last_exc is not None:
-                # Final fallback: synthetic id. The trace POST that
-                # follows will likely 400 with "manifest_id required"
-                # against a strict backend, but the underlying cause
-                # is now captured on the sender so export_status()
-                # surfaces "your manifest registration failed" instead
-                # of leaving the user with a confusing trace-side error.
-                logger.warning(
-                    "Failed to register manifest after %d attempt(s); "
-                    "trace will use synthetic id. Last error: %s: %s",
-                    len(_backoffs_s),
-                    type(last_exc).__name__,
-                    str(last_exc)[:200],
-                )
-                try:
-                    _config._sender.record_manifest_error(last_exc)
-                except Exception:
-                    pass
-                _manifest_id = snapshot.id
-                # Hand the send side something to retry WITH: `_send` holds the
-                # trace and re-runs this registration on the background thread
-                # rather than posting an id the platform never stored.
-                _pending_snapshot = snapshot
-                _last_registration_error = last_exc
-                # Roll back the tracker so a transient first-trace failure
-                # doesn't permanently poison ingestion: check_and_update
-                # already committed this hash, so without a reset every
-                # subsequent trace with the same manifest would early-return
-                # and registration would never be re-attempted even after
-                # the backend recovers.
-                _manifest_tracker.reset()
+            logger.warning(
+                "Failed to register manifest for %s after %d attempt(s); this trace is held "
+                "and retried in the background. Last error: %s: %s",
+                agent_name,
+                attempt + 1,
+                type(last_exc).__name__,
+                str(last_exc)[:200],
+            )
+            # Nothing is remembered for this shape, so the agent's next run
+            # tries again: a transient first-trace failure must not poison
+            # every later one.
+            self._manifest_id = _config.version_refused(snapshot, last_exc, _remember_version)
 
 
-def _reregister_refused() -> Optional[str]:
-    """Re-attempt the REFUSED registration. Returns the stored id, or None.
-
-    Runs on the background sender (see `_config.submit_trace_pending_manifest`),
-    never on the caller's thread -- which is the point: the ladder in
-    `_maybe_register_manifest` is three attempts because it runs at trace end in
-    front of the user's agent, and that cannot outlast a Cloud Run revision with
-    no available instance.
-    """
-    global _manifest_id, _pending_snapshot, _last_registration_error
-    from . import _config
-
+def _remember_version(snapshot: ManifestSnapshot, manifest_id: str) -> None:
+    """The platform stored this version: the agent's next run doesn't register it again."""
     with _manifest_lock:
-        snapshot = _pending_snapshot
-        exc = _last_registration_error
-    if snapshot is None:
-        return None
-    if exc is not None and ("401" in str(exc) or "403" in str(exc)):
-        return None  # Will not come back to life; do not burn the ladder.
-    try:
-        result = _config._get_client().register_manifest(snapshot)
-    except Exception as e:  # noqa: BLE001 -- the caller decides whether to retry
-        with _manifest_lock:
-            _last_registration_error = e
-        return None
-    mid = result.get("manifest_id", snapshot.id) if isinstance(result, dict) else snapshot.id
-    with _manifest_lock:
-        _manifest_id = str(mid)
-        _pending_snapshot = None
-        _last_registration_error = None
-        # Re-commit the hash the failure branch rolled back, so the NEXT trace
-        # with this shape dedupes instead of registering a second time.
-        _manifest_tracker.check_and_update(snapshot)
-    return str(mid)
+        agent = _known(snapshot.agent_name)
+        agent.tracker.registered_as(snapshot, manifest_id)
+        # It may have gone on to another version while this one waited.
+        agent.manifest_id = agent.manifest_id or manifest_id
 
 
 def _get_current_trace() -> Optional[TraceContext]:
@@ -794,7 +776,7 @@ def start_trace(
     if not resolved_skills:
         try:
             from .skills import discover_skills
-            resolved_skills = discover_skills(skill_dirs) or None
+            resolved_skills = discover_skills(skill_dirs)  # an empty list: there are none
         except Exception:
             logger.debug("Skill auto-discovery failed", exc_info=True)
     ctx._skills_registry = resolved_skills

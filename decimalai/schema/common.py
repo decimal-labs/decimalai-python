@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from enum import Enum
 
 
@@ -35,9 +36,22 @@ class SourceType(str, Enum):
     SYNTHETIC = "synthetic"
     DISTILLATION = "distillation"
     MANUAL = "manual"
+    #: A run made while a pull request or a commit is checked, see :func:`source_of_a_run`.
+    TEST = "test"
     #: An evaluation run (decimalai.evaluate(), an override block): its own prompt version or
     #: skill list, kept out of the agent's own numbers.
     EVALUATION = "evaluation"
+
+
+def source_of_a_run() -> SourceType:
+    """What a run recorded in this process is: a test in CI, else production.
+
+    DecimalAI leaves test runs out of an agent's numbers and alarms once the agent has real ones.
+    GitHub Actions, GitLab, CircleCI, Travis, Buildkite and Bitbucket set ``CI``. A job that is the
+    real thing, such as an agent run on a schedule by GitHub Actions, sets ``CI=false`` for its step.
+    """
+    in_ci = os.environ.get("CI", "").strip().lower() not in ("", "0", "false", "no", "off")
+    return SourceType.TEST if in_ci else SourceType.PRODUCTION
 
 
 class CallRole(str, Enum):

@@ -240,7 +240,7 @@ class TestManifestNeverDropsATrace:
         tool = types.SimpleNamespace(name="get_weather", params_json_schema={"type": "object"})
         agent = _FakeAgent("guarded", instructions="be terse",
                            model="gpt-4.1-mini", tools=[tool])
-        oa._rails_for("trace_guard")["agent"] = agent
+        oa._rails_for("trace_guard")["agents"]["guarded"] = agent
 
         proc = DecimalTracingProcessor(agent_name="guarded")
         trace = _Trace("trace_guard")
@@ -337,7 +337,7 @@ class TestManifestNeverDropsATrace:
         proc = DecimalTracingProcessor(agent_name="pinned")
 
         for trace_id in ("t1", "t2"):
-            oa._rails_for(trace_id)["agent"] = agent
+            oa._rails_for(trace_id)["agents"]["pinned"] = agent
             trace = _Trace(trace_id)
             proc.on_trace_start(trace)
             proc.on_span_end(_Span(trace_id, _SpanData(
@@ -369,7 +369,7 @@ class TestManifestNeverDropsATrace:
         oa._register_manifest_from_agent(agent, "dual", skills)
 
         proc = DecimalTracingProcessor(agent_name="dual", skills_registry=skills)
-        oa._rails_for("t")["agent"] = agent
+        oa._rails_for("t")["agents"]["dual"] = agent
         trace = _Trace("t")
         proc.on_trace_start(trace)
         proc.on_span_end(_Span("t", _SpanData(
@@ -409,7 +409,7 @@ class TestManifestNeverDropsATrace:
         import decimalai.openai_agents as oa
         from decimalai.openai_agents import DecimalTracingProcessor
 
-        oa._rails_for("t")["agent"] = _FakeAgent(
+        oa._rails_for("t")["agents"]["broken"] = _FakeAgent(
             "broken", instructions="hi", model="gpt-does-not-exist-9x")
 
         proc = DecimalTracingProcessor(agent_name="broken")

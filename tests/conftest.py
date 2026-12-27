@@ -74,6 +74,9 @@ def pytest_configure(config):
     # .env) it would rename every agent the suite does not name explicitly —
     # the tests that want it set it themselves.
     os.environ.pop("DECIMAL_AGENT_NAME", None)
+    # A run recorded in CI is a test (schema/common.py). The suite checks what a program
+    # records, wherever the suite runs; the tests of that mark set it themselves.
+    os.environ["CI"] = "false"
     _check_test_environment()
     _check_openai2_environment()
 
@@ -109,6 +112,7 @@ OPENAI2_UNIT_TESTS = (
     "unit/test_llm_evals.py",    # litellm, through decimalai.evals
     "unit/test_prebuilt_evals.py",
     "test_llamaindex_*.py",      # llama-index-core beside llama-index-llms-openai
+    "test_a_run_is_its_own_agents.py",  # its CrewAI cases
     "test_version_floors_phase1.py",  # the extras admit what THIS environment runs
     # The native skill loaders: CrewAI and Strands are graded here, the other six in
     # openai3 (tests/conformance/environments.py:LOADER_ENVS).
@@ -329,6 +333,7 @@ def _restore_sdk_config():
         cfg = sys.modules.get("decimalai._config") if cfg is None else cfg
         if cfg is not None:
             cfg._config, cfg._client = saved[0], saved[1]
+            cfg._declared.clear()  # what register_manifest() was told of an agent holds for its runs
         if pkg is not None:
             pkg._global_client = saved[2]
 

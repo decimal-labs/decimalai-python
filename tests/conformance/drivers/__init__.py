@@ -241,7 +241,8 @@ CAPABILITY_ITEMS: Mapping[str, Tuple[str, ...]] = {
     # refuses a registered rail driver without the two hooks that run them.
     "has_skills_rail": ("C8", "C13", "C13b", "C14", "C18", "C19"),
     "supports_concurrency": ("C9",),
-    "supports_error_path": ("C10",),
+    "supports_error_path": ("C10", "C10b"),
+    "failed_call_holds_its_input": ("C10b",),
     "supports_degenerate": ("C7b",),
     # Ordered AFTER has_skills_rail on purpose: na_reason() returns the FIRST
     # False flag that gates the item, so a framework with no rail at all keeps
@@ -343,6 +344,9 @@ class Capabilities:
     rail_can_deliver_bodies: bool = True
     supports_concurrency: bool = True
     supports_error_path: bool = True
+    #: Whether what the framework records of a model call that FAILED still says what the
+    #: model was asked. False: nothing an adapter gets to see holds the run's question.
+    failed_call_holds_its_input: bool = True
     supports_degenerate: bool = True
     #: Whether the adapter hands its caller each run's trace — an ``on_trace``
     #: observer on its ``instrument()`` — and so owes C15 (the observer's

@@ -137,11 +137,10 @@ def test_a_failed_manifest_registration_is_one_warning_line(monkeypatch, caplog)
     monkeypatch.setattr(cfg, "_client", client)
     monkeypatch.setattr(oa, "_manifest_ids", {})
     monkeypatch.setattr(oa, "_manifest_hashes", {})
-    monkeypatch.setattr(oa, "_pending_manifests", {})
 
     snapshot = extract_from_config(agent_name="order-support", tools=[{"name": "lookup_order"}])
     with caplog.at_level(logging.DEBUG, logger="decimalai"):
-        assert oa._register_snapshot("order-support", snapshot) is None
+        held_as = oa._register_snapshot("order-support", snapshot)
 
     loud = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(loud) == 1, [r.getMessage() for r in loud]
@@ -153,7 +152,7 @@ def test_a_failed_manifest_registration_is_one_warning_line(monkeypatch, caplog)
     assert "background" in message  # says what happens to the trace
     # The traceback is still there for whoever turns on DEBUG.
     assert any(r.exc_info for r in caplog.records if r.levelno == logging.DEBUG)
-    assert "order-support" in oa._pending_manifests
+    assert held_as in cfg._refused_versions
 
 
 def test_a_send_that_raises_its_own_timeout_is_a_failure_not_a_stall():

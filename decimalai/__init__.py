@@ -24,7 +24,7 @@ Quick start::
         return resp.choices[0].message.content
 """
 
-__version__ = "0.30.0"
+__version__ = "0.32.0"
 
 import atexit
 import logging
@@ -33,6 +33,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
@@ -396,7 +397,7 @@ def _verify_backend_at_init(
     base_url: str,
     api_key: str,
     timeout: float,
-) -> None:
+) -> bool:
     """Probe the backend with the configured key to fail loudly on bad setup.
 
     Hits ``GET {base_url}/api/v1/auth/verify``:
@@ -411,9 +412,11 @@ def _verify_backend_at_init(
       - 5xx          → log warning, do not raise (backend is up but
                        degraded; let the sender retry).
       - timeout      → log warning, do not raise (transient network).
-      - connection   → raise ``DecimalConfigError`` (base_url is wrong
-                       or backend is down; failing fast lets the caller
-                       see the URL they actually configured).
+      - connection   → log a warning that names the URL, do not raise. It
+                       raised until 0.32, so an outage of ours stopped every
+                       customer's program that started during it.
+
+    Returns whether the backend answered.
 
     Designed to be safe to call at every init; it does one GET and
     populates global config. No state otherwise.
@@ -458,7 +461,7 @@ def _verify_backend_at_init(
                 body.get("scope"),
                 body.get("require_manifest_on_ingest"),
             )
-            return
+            return True
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             raise DecimalConfigError(
@@ -477,7 +480,7 @@ def _verify_backend_at_init(
             exc.code,
             url,
         )
-        return
+        return True
     except urllib.error.URLError as exc:
         # A CONNECT-phase timeout arrives here, not in `except TimeoutError` below —
         # urllib wraps it as URLError(reason=TimeoutError). That is the dominant shape
@@ -491,15 +494,17 @@ def _verify_backend_at_init(
                 "Trace failures will be surfaced via decimalai.export_status().",
                 url,
             )
-            return
-        # Connection refused, DNS failure, etc. The base_url is wrong
-        # or the backend is down. Fail at init so the caller can fix it
-        # before launching a long-running agent.
-        raise DecimalConfigError(
-            f"Could not reach DecimalAI backend at {base_url!r}: {exc.reason!s}. "
-            "Check DECIMAL_BASE_URL and your network. "
-            "Pass init(verify=False) to skip this probe."
-        ) from exc
+            return False
+        # Connection refused, DNS failure, etc.: the base_url is wrong or
+        # the backend is down, and nothing here can tell which.
+        logger.warning(
+            "decimalai.init: could not reach DecimalAI at %s (%s). Your program goes on. Its runs are "
+            "held in memory and sent once DecimalAI answers; what it can't send before it ends is lost. "
+            "If this stays, check DECIMAL_BASE_URL and your network.",
+            base_url,
+            exc.reason,
+        )
+        return False
     except TimeoutError:
         # Transient network slowness — don't crash. The sender will
         # surface real failures later.
@@ -510,7 +515,7 @@ def _verify_backend_at_init(
             timeout,
             url,
         )
-        return
+        return False
     except Exception as exc:
         # Belt-and-suspenders. Init should never crash from the probe
         # except for the explicit raise branches above.
@@ -521,6 +526,7 @@ def _verify_backend_at_init(
             type(exc).__name__,
             exc,
         )
+        return False
 
 
 def _edit_distance_within(a: str, b: str, limit: int) -> bool:
@@ -725,7 +731,11 @@ def _activate_crewai_instrumentation(
 # The two spellings of the key variable live in `_config`, next to the other
 # defaults (`SkillRouter` falls back to them too); re-exported here because the
 # CLI's skillpkg client and the tests import them from the package.
-from ._config import _API_KEY_ENV_VARS, _api_key_from_env  # noqa: E402, F401
+from ._config import (  # noqa: E402, F401
+    _API_KEY_ENV_VARS,
+    _api_key_from_env,
+    checked_key,
+)
 
 
 def _router_inputs(config: Any) -> tuple:
@@ -961,9 +971,10 @@ def init(
             wrong/unreachable ``base_url``, and (c) cache the backend's
             strict-mode flag so the SDK can warn about
             ``manifest_id``-required misconfigurations at the source.
-            Raises ``DecimalConfigError`` on 401/403 or connection
-            failure — failing loud at init beats a silent day of
-            background-send 401s. Pass ``verify=False`` in CI / cold-
+            Raises ``DecimalConfigError`` on 401/403 — failing loud at
+            init beats a silent day of background-send 401s. When nothing
+            answers at all, it logs a warning and your program goes on.
+            Pass ``verify=False`` in CI / cold-
             start sensitive code paths where the ~50-200ms probe is
             unacceptable.
         verify_timeout: Seconds before the verify probe gives up.
@@ -1012,7 +1023,7 @@ def init(
         TypeError: If ``skills`` is not a bool.
         DecimalConfigError: If ``api_key`` is not provided and not in env,
             OR (when ``verify=True``) if the backend rejects the key
-            (401/403) or is unreachable.
+            (401/403).
     """
     import decimalai._config as _cfg
 
@@ -1036,21 +1047,13 @@ def init(
     # DECIMALAI_API_KEY (alias), matching the CLI.
     resolved_key = api_key or _api_key_from_env()
     if isinstance(resolved_key, str):
-        resolved_key = resolved_key.strip()
+        resolved_key = checked_key(resolved_key) if enabled else resolved_key.strip()
     if not resolved_key and enabled:
         raise DecimalConfigError(
             "No API key provided. Pass api_key= to decimalai.init() "
             "or set the DECIMAL_API_KEY environment variable."
         )
     if enabled and resolved_key:
-        # Reject keys that contain control characters / non-printable bytes —
-        # they cause obscure 400/401 failures at the backend rather than a
-        # clear auth error the caller can fix.
-        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in resolved_key):
-            raise DecimalConfigError(
-                "API key contains non-printable characters. "
-                "Check for stray \\n, \\t, or binary bytes in DECIMAL_API_KEY."
-            )
         # Warn (don't raise) on unrecognized key shape — keeps custom-deployment
         # keys working while flagging obvious typos like 'sk-...' (OpenAI key).
         if not (resolved_key.startswith("dai_sk_") or resolved_key.startswith("dai_pk_")):
@@ -1112,11 +1115,12 @@ def init(
             api_key=config.api_key,
             base_url=config.base_url,
         )
-        # Verify before swapping global state so a bad key or unreachable backend
+        # Verify before swapping global state so a bad key
         # never leaves _cfg._config/_cfg._client half-updated or leaks the httpx pool.
+        answers = False
         if verify and not manifest_only and not skip_verify_env:
             try:
-                _verify_backend_at_init(
+                answers = _verify_backend_at_init(
                     base_url=config.base_url,
                     api_key=config.api_key,
                     timeout=verify_timeout,
@@ -1163,7 +1167,8 @@ def init(
 
         # Rides the same opt-out as the verify probe: anyone who turned
         # verify off did so to avoid exactly this kind of startup round-trip.
-        if verify and not manifest_only and not skip_verify_env and agent_name:
+        # Nor is a backend that just didn't answer asked again.
+        if answers and agent_name:
             _warn_on_near_miss_agent_name(
                 base_url=config.base_url,
                 api_key=config.api_key,
@@ -1395,9 +1400,13 @@ def register_manifest(
 ) -> dict:
     """Register an agent manifest for version tracking.
 
-    Call this once at app startup to declare your agent's contract.
-    DecimalAI will hash the manifest and auto-detect changes across
-    deployments, triggering compatibility reports.
+    Call this once at startup, in the program that runs the agent, to declare
+    your agent's contract. DecimalAI will hash the manifest and auto-detect
+    changes across deployments, triggering compatibility reports.
+
+    The agent's runs then go under this version. Each kind of part you pass
+    (tools, models, prompts, ...) counts as you passed it, also when a run
+    uses another one. What you leave out is filled in from what the runs show.
 
     This is the **explicit** manifest registration method — for full
     control over what gets tracked. For automatic detection, use
@@ -1432,11 +1441,12 @@ def register_manifest(
         version_label: Human-readable version label (e.g., ``"v2.1"``).
         contract_mode: ``"closed"`` (default) or ``"descriptive"``.
 
-            * ``"closed"`` — the registered manifest is treated as a complete
-              contract. The backend flags production traces that exercise
-              components outside the manifest as contract violations
-              (undeclared tools, out-of-scope models, off-schema outputs,
-              undeclared context sources, missing/failed guardrails). This
+            * ``"closed"`` — each kind of part you pass is a complete
+              list, a contract the agent's runs are held to. The backend flags
+              production traces that exercise components outside the manifest
+              as contract violations (undeclared tools, out-of-scope models,
+              off-schema outputs, undeclared context sources, missing/failed
+              guardrails). A kind you leave out isn't checked. This
               is the default because explicit declaration IS the act of
               declaring a contract.
             * ``"descriptive"`` — the manifest records what the agent has,
@@ -1469,11 +1479,10 @@ def register_manifest(
             f"contract_mode must be 'closed' or 'descriptive', got {contract_mode!r}"
         )
 
-    from ._config import _get_client
+    from . import _config
     from .schema.manifest import extract_from_config
 
-    snapshot = extract_from_config(
-        agent_name=agent_name,
+    declared = dict(
         tools=tools,
         prompts=prompts,
         models=models,
@@ -1488,9 +1497,22 @@ def register_manifest(
         version_label=version_label,
         is_closed_world=(contract_mode == "closed"),
     )
+    snapshot = extract_from_config(agent_name=agent_name, **declared)
+    if _config._is_manifest_only():
+        # A pull request's step. What production's runs are held to is up to the code that runs, and
+        # this may be the very version it runs, with another contract_mode.
+        snapshot.is_closed_world = False
+    else:
+        snapshot.contract_mode = contract_mode
 
-    client = _get_client()
-    return client.register_manifest(snapshot)
+    try:
+        response = _config._get_client().register_manifest(snapshot)
+    except Exception as exc:
+        if not _config._is_final(exc):  # else the agent's runs would wait for a version that never comes
+            _config.declare(agent_name, **declared)
+        raise
+    _config.declare(agent_name, **declared)
+    return response
 
 
 def export_manifest(
@@ -1629,9 +1651,23 @@ def flush_manifest_for_ci(
 
     Args:
         agent_name: Name of the agent.
+        chain: Your built LangChain or LangGraph agent. Its tools, prompt, model
+            and answer format are read from it, without running it. What the
+            object doesn't show, such as a prompt a middleware writes for each
+            question, is recorded as unknown rather than absent, and a warning
+            names the argument to pass for it.
         tools, prompts, models, subagents, output_schema, guardrails,
         context_config, skills, workflow, behavioral_policy, environment,
-        version_label: Same as register_manifest().
+        version_label: Same as register_manifest(). With ``chain``, each one
+            passed here is used instead of what ``chain`` shows. What your app
+            passed to register_manifest() when it was imported counts too, so
+            CI describes the agent as production does. A kind of part you leave
+            out is recorded as unknown, and an empty list says there are none.
+            Agents traced with start_trace() or decimalai.otel.instrument() list
+            the skills in the project's folders: pass
+            ``skills=decimalai.skills.discover_skills()`` to have those compared.
+            This call never makes a contract: a pull request doesn't change what
+            production's runs are held to.
         output_path: Optional explicit file path to write the manifest_id.
             If not provided, falls back to $GITHUB_OUTPUT or
             ./decimal_manifest_id.txt.
@@ -1644,6 +1680,9 @@ def flush_manifest_for_ci(
 
     Raises:
         DecimalConfigError: if SDK is not initialized.
+        DecimalAPIError: if DecimalAI refuses the version, for example because of a wrong key.
+            While DecimalAI can't be reached it tries for about a minute, then logs an error and
+            returns the id anyway, so that the check can say that it did not run.
 
     Example::
 
@@ -1661,38 +1700,15 @@ def flush_manifest_for_ci(
             models={...},
         )
 
-        # Or via LangChain introspection (no explicit dicts needed):
-        from langchain.agents import create_react_agent
-        agent = create_react_agent(llm, tools, prompt)
-        decimalai.flush_manifest_for_ci(
-            agent_name="support-agent",
-            chain=agent,  # introspect tools/prompts/models from the agent object
-        )
-
-        # langgraph `create_react_agent` users: tools auto-detect, but
-        # model + prompt are closure-captured and not extractable.
-        # Pass them explicitly:
-        from langgraph.prebuilt import create_react_agent
-        agent = create_react_agent(model=llm, tools=tools, prompt=prompt_text)
-        decimalai.flush_manifest_for_ci(
-            agent_name="support-agent",
-            chain=agent,
-            prompts={"system": prompt_text},
-            models={"default": {"provider": "openai", "model": "gpt-4o"}},
-        )
+        # LangChain and LangGraph: read from the agent, no dicts needed.
+        from langchain.agents import create_agent
+        agent = create_agent("openai:gpt-4o", tools=[...], system_prompt="...")
+        decimalai.flush_manifest_for_ci(agent_name="support-agent", chain=agent)
     """
-    # If a LangChain chain is provided, introspect it for tools/prompts/models.
-    # Explicit args override anything introspection finds — that's the escape
-    # hatch when introspection picks up the wrong thing.
-    if chain is not None:
-        from .integrations.langchain_introspect import introspect_chain
-        i_tools, i_prompts, i_models = introspect_chain(chain)
-        tools = tools or i_tools
-        prompts = prompts or i_prompts
-        models = models or i_models
+    from . import _config
+    from .schema.manifest import extract_from_config
 
-    response = register_manifest(
-        agent_name=agent_name,
+    passed = dict(
         tools=tools,
         prompts=prompts,
         models=models,
@@ -1706,6 +1722,35 @@ def flush_manifest_for_ci(
         environment=environment,
         version_label=version_label,
     )
+    # What this step was told, else what the app declares when it is imported, as in production.
+    parts = {**_config.declared(agent_name), **{name: part for name, part in passed.items() if part}}
+    # A kind of part nobody told it of may well be there, such as the skills in the project's folders. It
+    # says which kinds, so that the check doesn't call them removed. An empty list says there are none.
+    unread = [{"prompts": "prompt", "models": "model"}.get(name, name) for name, part in passed.items()
+              if part is None and name not in parts and name != "version_label"]
+    if chain is not None:
+        from .integrations.langchain_introspect import read_agent
+
+        read = read_agent(chain, agent_name)
+        parts = {"tools": read.tools, "prompts": read.prompts, "models": read.models,
+                 "output_schema": read.output_schema, **parts}
+        shown = {"tools", "model", "prompt", "output_schema"}.difference(read.unread)
+        unread = [part for part in unread if part not in shown]
+        arguments = {"tools": "tools=", "model": "models=", "prompt": "prompts="}
+        missing = [part for part in arguments if part in unread]
+        if missing:
+            logger.warning(
+                "chain= doesn't show this agent's %s, so the check can't tell when that changes. "
+                "Pass %s to flush_manifest_for_ci() as well to have it compared.",
+                " or ".join(missing), " and ".join(arguments[part] for part in missing),
+            )
+
+    # Never a contract, whatever it was made of: a version is one and the same wherever it is
+    # registered, and a check on a pull request must not change what production's runs are held to.
+    snapshot = extract_from_config(agent_name=agent_name, **{**parts, "is_closed_world": False})
+    if unread:
+        snapshot.component_summary_json = {**(snapshot.component_summary_json or {}), "not_recorded": unread}
+    response = _register_for_ci(snapshot)
 
     manifest_id = response.get("manifest_id")
     if not manifest_id:
@@ -1729,6 +1774,36 @@ def flush_manifest_for_ci(
         "output_path": written_to,
         "registration_response": response,
     }
+
+
+def _register_for_ci(snapshot: Any) -> dict:
+    """Register a pull request's version, or let the job go on without it while DecimalAI is down.
+
+    An outage of ours isn't a fault of the pull request. The check itself says so ("check did not run")
+    and passes, or fails the job if the workflow sets ``on-error: fail``. This step comes before it, so
+    after a minute it hands on the id the version would have had, for the check to come to that.
+    """
+    import httpx
+
+    from . import _config
+    from ._client import DecimalRateLimitError, _one_attempt_per_request
+
+    for pause in (*_config._MANIFEST_RETRY_BACKOFFS_S, None):
+        try:
+            with _one_attempt_per_request():
+                return _config._get_client().register_manifest(snapshot)
+        except (httpx.HTTPError, DecimalRateLimitError) as refusal:
+            if isinstance(refusal, httpx.HTTPStatusError) and refusal.response.status_code < 500:
+                raise  # a wrong key, a plan's limit, a version it won't take: waiting changes nothing
+            if pause is None:
+                logger.error(
+                    "DecimalAI can't be reached (%s: %s), so this version isn't registered and the check "
+                    "can't run. This is not your change: run the job again later.", type(refusal).__name__, refusal,
+                )
+                return {"manifest_id": str(snapshot.id), "action": "unreachable"}
+            logger.warning("DecimalAI can't take this version right now (%s). Trying again in %.0fs.", refusal, pause)
+            time.sleep(pause)
+    raise AssertionError("unreachable")
 
 
 def _read_github_pr_context() -> dict:

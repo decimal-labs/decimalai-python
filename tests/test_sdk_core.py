@@ -92,7 +92,6 @@ class TestTrace:
         # Reset module-level manifest state so stale MagicMock values
         # from previous tests don't cause Pydantic validation errors
         import decimalai.generic as _gen
-        _gen._manifest_id = None
         _gen._manifest_tracker = _gen.ManifestTracker()
 
     def test_trace_decorator_sends_on_return(self):
@@ -446,7 +445,6 @@ class TestTraceOnCoroutines:
         cfg._client = MagicMock()
 
         import decimalai.generic as _gen
-        _gen._manifest_id = None
         _gen._manifest_tracker = _gen.ManifestTracker()
 
     def _sent(self):

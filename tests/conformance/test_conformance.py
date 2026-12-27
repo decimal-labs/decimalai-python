@@ -292,26 +292,33 @@ def test_journey(
 def _backend_validator_fingerprint(source: str) -> str:
     """Hash the backend functions/constants ``probe.py`` mirrors.
 
-    Deliberately narrow: the two validators plus the four allowlist/bound
-    constants they read. Hashing the whole 200-line ``ingest_trace`` would churn
-    on every unrelated edit and the guard would be turned off within a month.
+    Deliberately narrow: the validators plus the constants they read. Hashing the
+    whole 200-line ``ingest_trace`` would churn on every unrelated edit and the
+    guard would be turned off within a month.
     """
     tree = ast.parse(source)
-    want_fn = {"validate_element_shapes", "_validate_payload"}
+    want_fn = {"validate_element_shapes", "_wrong_kinds", "_validate_payload"}
     want_const = {
         "_TRACE_STATUS_ALLOWED",
         "_TRACE_SOURCE_TYPE_ALLOWED",
         "_TRACE_TIMESTAMP_MAX_PAST_DAYS",
         "_TRACE_TIMESTAMP_MAX_FUTURE_DAYS",
+        "_OBJECT",
+        "_NOT_A_NUMBER",
+        "_CANT_BE",
     }
     chunks: List[tuple] = []
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in want_fn:
             chunks.append((node.name, ast.get_source_segment(source, node)))
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id in want_const:
-                    chunks.append((target.id, ast.get_source_segment(source, node)))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                names = target.elts if isinstance(target, ast.Tuple) else [target]
+                chunks += [(name.id, ast.get_source_segment(source, node)) for name in names
+                           if isinstance(name, ast.Name) and name.id in want_const]
+    missing = (want_fn | want_const) - {name for name, _ in chunks}
+    assert not missing, f"the backend no longer has {sorted(missing)}: this recipe hashes less than it says"
     chunks.sort()
     blob = "\n".join(c[1] for c in chunks)
     return hashlib.sha256(blob.encode()).hexdigest()

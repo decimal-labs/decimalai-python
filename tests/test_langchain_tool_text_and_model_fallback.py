@@ -1,4 +1,4 @@
-"""Two LangChain adapter record defects.
+"""Three LangChain adapter record defects.
 
 * A tool's result was recorded as ``str(output)``. From a LangGraph tool node
   (``create_agent``, ``create_react_agent``) the output is a ``ToolMessage``, so
@@ -9,6 +9,10 @@
   chat model that names no model there (a custom model class, or a wrapper
   that drops the field) produced ``model_name=None``, and ingest rejects the
   whole trace for that (``llm_calls[i]: 'model_name' is required``).
+
+* A run's answer was recorded with every content block that is not text as its
+  repr. Claude puts its thinking first, with a signature longer than the
+  preview, so the reply was cut off and evaluators graded the signature.
 """
 
 from __future__ import annotations
@@ -100,6 +104,43 @@ class TestToolResultIsWhatTheToolSaid:
 
         assert record.result == "hits"
         assert span.output_preview == "hits"
+
+
+class TestAnswerIsWhatTheModelSaid:
+    @staticmethod
+    def _run(question, answer):
+        from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+        from langchain_core.messages import HumanMessage
+        from langgraph.graph import END, START, MessagesState, StateGraph
+
+        from decimalai.langchain import CallbackHandler
+
+        model = FakeMessagesListChatModel(responses=[AIMessage(content=answer)])
+        graph = StateGraph(MessagesState)
+        graph.add_node("model", lambda state: {"messages": [model.invoke(state["messages"])]})
+        graph.add_edge(START, "model")
+        graph.add_edge("model", END)
+        handler = CallbackHandler(agent_name="graph-agent", auto_send=False)
+        graph.compile().invoke({"messages": [HumanMessage(content=question)]}, config={"callbacks": [handler]})
+        return handler.build_trace()
+
+    @pytest.mark.parametrize("thought", [
+        {"type": "thinking", "thinking": "", "signature": "CAQSvxYKEAgk" * 300},
+        {"type": "redacted_thinking", "data": "CAQSvxYKEAgk" * 300},
+        {"type": "reasoning", "id": "rs_1", "encrypted_content": "gAAAAABp" * 400},
+        {"type": "reasoning_content", "reasoning_content": {"text": "Let me see. " * 300}},
+    ], ids=lambda block: block["type"])
+    def test_the_reply_is_recorded_without_the_thinking_before_it(self, thought):
+        trace = self._run("What do 21 pens cost?", [thought, {"type": "text", "text": "They cost $28."}])
+
+        assert trace.final_output_preview == "They cost $28."
+        assert {s.output_preview for s in trace.spans if s.name in ("LangGraph", "model")} == {"They cost $28."}
+
+    def test_a_question_is_recorded_when_a_photo_comes_before_it(self):
+        photo = {"type": "image", "source_type": "base64", "mime_type": "image/png", "data": "iVBORw0K" * 400}
+        trace = self._run([photo, {"type": "text", "text": "What is in this photo?"}], "A cat.")
+
+        assert trace.user_input_preview.startswith("What is in this photo?")
 
 
 class TestEveryLlmCallHasAModelName:

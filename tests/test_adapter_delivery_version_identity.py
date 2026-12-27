@@ -45,9 +45,8 @@ def sdk(monkeypatch):
     client.list_manifests.return_value = {"manifests": []}
     monkeypatch.setattr(cfg, "_client", client)
     for module in (lc, oa):
-        for field in ("_manifest_ids", "_manifest_hashes", "_pending_manifests", "_pending_snapshots"):
-            if hasattr(module, field):
-                monkeypatch.setattr(module, field, {})
+        for field in ("_manifest_ids", "_manifest_hashes"):
+            monkeypatch.setattr(module, field, {})
     for field in ("_skills_delivered_ctx", "_skills_offered_ctx", "_skills_delivered_versions_ctx", "_routing_id_ctx"):
         getattr(lc, field).set(None)
     monkeypatch.setattr(lc, "_manifest_adoption_probed", set())

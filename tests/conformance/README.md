@@ -262,7 +262,7 @@ a property of one driver's run, not something another framework may inject.
 | `repeat` | the same agent again | C7 |
 | `second_agent` | `run` with a *differently named* agent | C6 |
 | `degenerate` | no model, no tools | C7b |
-| `error` | a run that fails | C10 |
+| `error` | a run that fails | C10, C10b |
 | `concurrent` | N lanes, distinct agents | C9 |
 | `nested` | the snippet inside a `decimalai.start_trace()` the harness opens, with the suite's observer as `on_trace` | C4 C15 C16 |
 | `skills` | the rail, N lanes, one agent | C8 |
@@ -357,13 +357,14 @@ run* — and is what C18 and C19 join traces against.
 | C2 `ingest_valid` | every trace passes the backend's own validation |
 | C3 `llm_calls` | model name present; token fields present and plausible |
 | C4 `content` | previews and `rendered_input` carry the real prompt/completion text, and every model call of a run (`main`, `nested`) is recorded with the question it was given, not only the first |
-| C5 `structure` | >1 span, ≥1 parent link, distinguishable names |
+| C5 `structure` | >1 span, ≥1 parent link, distinguishable names; a tool's step goes by the name the agent's version lists the tool under |
 | C6 `identity` | the trace names the agent asked for, carrying *that* agent's manifest |
 | C7 `manifest_stable` | the same agent run twice mints one manifest version |
 | C7b `manifest_no_fabrication` | a degenerate run fabricates no manifest change |
 | C8 `skills_rail` | `routing_id` present and per-run; offered names recorded and actually in the prompt |
 | C9 `isolation` | N concurrent runs, N traces, no cross-contamination |
-| C10 `error_path` | a failing run produces exactly one trace, marked errored |
+| C10 `error_path` | a failing run produces exactly one trace, marked errored, that says why it failed and gives no answer |
+| C10b `error_question` | a failing run says what it was asked |
 | C11 `no_side_effects` | nothing written into the working directory |
 | C12 `loud_failure` | a phase that emits nothing, or a trace the backend refuses, is never silent |
 | C13 `skills_activation` | nothing is recorded as activated that the model did not itself ask for |
@@ -379,7 +380,9 @@ run* — and is what C18 and C19 join traces against.
 | J1 `journey` | the whole path: an agent on the platform → `decimalai init` → a file that runs → its prompt and a skill body in front of the model |
 
 C7b is the second clause of C7, split out so a framework with no degenerate form
-can declare that one clause N/A without silencing the first.
+can declare that one clause N/A without silencing the first. C10b is split from
+C10 the same way, for a framework that writes a request down only once it is
+answered.
 
 C13 and C13b grade the third rung of the skills ladder — *offered*, *delivered*,
 *activated* — from opposite sides, and the asymmetry is deliberate. A fabricated

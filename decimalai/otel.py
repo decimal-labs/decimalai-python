@@ -49,9 +49,21 @@ from uuid import UUID, uuid4
 
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 from ._usage import anthropic_cache_split
-from .schema.common import FinishReason, SourceType, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config
-from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
+from .schema.common import FinishReason, SourceType, SpanType, Status, source_of_a_run
+from .schema.manifest import (
+    OWN_TOOLS,
+    ManifestTracker,
+    add_tools,
+    known_agent,
+    tools_offered,
+)
+from .schema.trace import (
+    FINAL_OUTPUT_MAX_CHARS,
+    LlmCallRecord,
+    RunTrace,
+    ToolCallRecord,
+    TraceSpan,
+)
 
 logger = logging.getLogger("decimalai.otel")
 
@@ -71,6 +83,9 @@ _GENAI_FINISH_REASON = "gen_ai.response.finish_reasons"
 # OpenInference convention (Arize Phoenix instrumentations — CrewAI, LlamaIndex,
 # etc.); without it those spans carry no model and never become LLM calls.
 _ALT_MODEL_KEYS = ("llm.request.model", "llm.model", "llm.model_name", "model")
+#: The model a call asked for, kept by `_AgentNameStamper` when the call begins. OpenInference's
+#: Gemini instrumentor writes the build that answered over it.
+_DECIMAL_ASKED_MODEL = "decimal.asked_model"
 # `gen_ai.provider.name` is what current GenAI semconv calls the provider
 # (`gen_ai.system` is the older spelling); AG2 emits only the new one, so
 # without it every AG2 span fell through to guessing from the model id.
@@ -645,7 +660,7 @@ SESSION_ID_ATTRIBUTE = "decimal.session_id"
 
 
 class _AgentNameStamper:
-    """A span processor that records, at span START, whose agent the span is.
+    """A span processor that records, at span START, whose agent the span is, and the model it asks for.
 
     Start, not export: by export time the span is sitting on the
     ``BatchSpanProcessor`` worker thread, which has no idea which run produced
@@ -663,10 +678,13 @@ class _AgentNameStamper:
         _note_span_started(span)
         _note_run_trace(span)
         try:
+            existing = getattr(span, "attributes", None) or {}
+            asked = existing.get("llm.model_name")
+            if asked:
+                span.set_attribute(_DECIMAL_ASKED_MODEL, asked)
             name = _active_agent_name.get()
             if not name:
                 return
-            existing = getattr(span, "attributes", None) or {}
             if existing.get(_DECIMAL_AGENT_NAME):
                 return  # an explicit name on the span outranks the context
             span.set_attribute(_DECIMAL_AGENT_NAME, name)
@@ -870,7 +888,7 @@ def instrument(
     if not resolved_skills:
         try:
             from .skills import discover_skills
-            resolved_skills = discover_skills(skill_dirs) or None
+            resolved_skills = discover_skills(skill_dirs)  # an empty list: there are none
         except Exception:
             logger.debug("Skill auto-discovery failed", exc_info=True)
 
@@ -942,6 +960,11 @@ class _ManifestRegistry:
     Accumulating monotonically means the snapshot can grow (a genuine
     addition, which the diff calls minor/non-breaking) but never shrink.
 
+    Another process starts from nothing, though, and its first runs may call
+    other tools. So the tools the model was OFFERED are the agent's wherever a
+    span says them (:func:`_tools_offered`), and the ones runs were seen to
+    call count only for an agent none of whose spans does.
+
     Same reason a "nothing observed" trace that follows a populated one
     reuses the last manifest instead of registering the empty snapshot: an
     empty snapshot ON TOP of a populated one is exactly the "everything was
@@ -971,10 +994,12 @@ class _ManifestRegistry:
         agent_name: str,
         *,
         model: Optional[Dict[str, Any]] = None,
-        tools: Optional[Dict[str, Dict[str, Any]]] = None,
+        tools: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
         prompts: Optional[Dict[str, str]] = None,
     ) -> Optional[str]:
         """Fold one trace's observations in and return the manifest id to stamp.
+
+        ``tools`` is ``{"offered": {name: tool}, "called": {name: tool}}``.
 
         Returns None when the SDK is disabled, or when registration failed: the
         platform has stored no id for this trace yet, so the caller must hold it
@@ -986,25 +1011,25 @@ class _ManifestRegistry:
             return None
 
         with self._lock:
-            state = self._by_agent.get(agent_name)
-            if state is None:
-                state = _AgentManifestState()
-                self._by_agent[agent_name] = state
+            state = known_agent(self._by_agent, agent_name, _AgentManifestState)
 
             # Monotonic merge — first observation of each component wins, and
             # nothing is ever dropped. See the class docstring.
-            for tool_name, tool in (tools or {}).items():
-                state.tools.setdefault(tool_name, tool)
+            for how, seen in (tools or {}).items():
+                known = state.tools[how]
+                add_tools(known, {name: tool for name, tool in seen.items()
+                                  if name not in OWN_TOOLS and name not in known})
             if state.model is None and model:
                 state.model = model
             for prompt_name, prompt_text in (prompts or {}).items():
                 state.prompts.setdefault(prompt_name, prompt_text)
 
-            declared_tools = list(state.tools.values()) or None
+            declared_tools = list((state.tools["offered"] or state.tools["called"]).values()) or None
             declared_models = {"default": state.model} if state.model else None
             declared_prompts = self._explicit_prompts or (state.prompts or None)
             undeclared = not (
                 declared_tools or declared_models or declared_prompts or self._skills
+                or _config.declared(agent_name)
             )
 
             if undeclared:
@@ -1025,8 +1050,9 @@ class _ManifestRegistry:
                         )
                         return adopted
 
-            snapshot = extract_from_config(
-                agent_name=agent_name,
+            snapshot = _config.version_of(
+                agent_name,
+                shows=[*(["tools"] if state.tools["offered"] else []), *(["skills"] if self._skills is not None else [])],
                 tools=declared_tools,
                 models=declared_models,
                 prompts=declared_prompts,
@@ -1040,13 +1066,17 @@ class _ManifestRegistry:
             )
 
             if not state.tracker.check_and_update(snapshot):
-                return state.manifest_id  # Same hash — already registered
+                # Already registered. Not always the latest one: what a person declared
+                # (`register_manifest()`) can go back to what it was.
+                state.manifest_id = state.tracker.id_of(snapshot) or state.manifest_id
+                return state.manifest_id
 
             try:
                 client = _config._get_client()
                 result = client.register_manifest(snapshot)
                 state.manifest_id = result.get("manifest_id", snapshot.id)
-                state.pending = None
+                state.tracker.registered_as(snapshot, state.manifest_id)
+                state.refused = None
                 logger.info(
                     "Registered manifest %s from OTel spans (agent=%s, hash=%s, "
                     "components=%d)",
@@ -1074,49 +1104,46 @@ class _ManifestRegistry:
                 # cost exactly one trace per failed registration (a ReadTimeout on
                 # 2026-11-17, answered 400 "manifest_id ... does not exist").
                 state.tracker.reset()
-                state.pending = (snapshot, exc)
+                state.refused = _config._RefusedVersion(snapshot, exc, self._remember)
                 return None
             return state.manifest_id
 
     def reregister_refused(self, agent_name: str) -> Optional[str]:
-        """Re-attempt ``agent_name``'s failed registration; the stored id, or None.
+        """Ask for ``agent_name``'s refused version again: the id it is stored under, or None while it isn't.
 
         Runs on the background sender (`_config.submit_trace_pending_manifest`),
         once per step of its ladder. The network call is made OUTSIDE the lock:
-        the exporter thread takes it for every trace it finalizes.
+        the exporter thread takes it for every trace it finalizes. Raises when
+        waiting can't change the platform's answer.
         """
         from . import _config
 
         with self._lock:
             state = self._by_agent.get(agent_name)
-            if state is None:
-                return None
-            if state.pending is None:
+            if state is None:  # see `known_agent`: hundreds of other agents ran while this trace was held
+                raise RuntimeError(f"decimalai: the version of agent '{agent_name}' that a trace waited for is forgotten")
+            if state.refused is None:
                 # Registered since (by a later trace, or an earlier held one).
                 return state.manifest_id
-            snapshot, exc = state.pending
-        if exc is not None and ("401" in str(exc) or "403" in str(exc)):
-            return None  # a credential refusal does not change by waiting
-        try:
-            result = _config._get_client().register_manifest(snapshot)
-        except Exception:  # noqa: BLE001 — the sender retries; raising would drop it
-            return None
-        manifest_id = result.get("manifest_id")
-        if not manifest_id:
-            return None
+            version = state.refused
+        if _config._is_final(version.refusal):
+            raise version.given_up()
+        return version.ask_again()
+
+    def _remember(self, snapshot: Any, manifest_id: str) -> None:
+        """The platform took a version it had refused."""
         with self._lock:
+            state = self._by_agent.get(snapshot.agent_name)
             # Only if nothing newer replaced it while the request was out: a later
             # trace that grew the manifest owns the agent's id from then on.
-            if (state.pending is not None
-                    and state.pending[0].manifest_hash == snapshot.manifest_hash):
-                state.pending = None
+            if state and state.refused and state.refused.snapshot.manifest_hash == snapshot.manifest_hash:
+                state.refused = None
                 state.manifest_id = manifest_id
-                state.tracker.check_and_update(snapshot)
+                state.tracker.registered_as(snapshot, manifest_id)
         logger.info(
             "Registered manifest %s from OTel spans on retry (agent=%s, hash=%s)",
-            manifest_id, agent_name, snapshot.manifest_hash[:12],
+            manifest_id, snapshot.agent_name, snapshot.manifest_hash[:12],
         )
-        return manifest_id
 
     def _adopt_active_manifest(self, agent_name: str) -> Optional[str]:
         """The id of ``agent_name``'s already-active manifest, if it has one."""
@@ -1146,16 +1173,16 @@ class _AgentManifestState:
     """One agent's cumulative manifest view inside a :class:`_ManifestRegistry`."""
 
     __slots__ = (
-        "tracker", "manifest_id", "pending", "tools", "model", "prompts", "adoption_checked",
+        "tracker", "manifest_id", "refused", "tools", "model", "prompts", "adoption_checked",
     )
 
     def __init__(self) -> None:
         self.tracker = ManifestTracker()
         self.manifest_id: Optional[str] = None
-        #: (snapshot, exception) of a registration that failed and has not landed
-        #: since; the traces it was for are held until it does.
-        self.pending: Optional[tuple] = None
-        self.tools: Dict[str, Dict[str, Any]] = {}
+        #: The version the platform refused and has not stored since
+        #: (`_config._RefusedVersion`); the traces it was for are held until it does.
+        self.refused: Any = None
+        self.tools: Dict[str, Dict[str, Dict[str, Any]]] = {"offered": {}, "called": {}}
         self.model: Optional[Dict[str, Any]] = None
         self.prompts: Dict[str, str] = {}
         self.adoption_checked = False
@@ -1549,17 +1576,15 @@ class DecimalSpanExporter:
         agent_name = self.default_agent_name
         root_started: Optional[datetime] = None
         root_ended: Optional[datetime] = None
-        user_input: Optional[str] = None
-        final_output: Optional[str] = None
-        # Whether the root span supplied the trace-level previews; if so its
-        # values win over the per-LLM-span fallbacks below.
-        root_set_input = False
-        root_set_output = False
+        # What the run was asked and answered: by its top step, else by its agent's own
+        # step, else by the calls to the model.
+        asked: Dict[str, Optional[str]] = {}
+        answered: Dict[str, Optional[str]] = {}
+        calls: List[_ModelCall] = []
         trace_status = Status.SUCCESS
-        # Manifest auto-detection accumulators
-        seen_model: Optional[Dict[str, Any]] = None
-        seen_tools: Dict[str, Dict[str, Any]] = {}
-        seen_prompts: Dict[str, str] = {}
+        error_message: Optional[str] = None
+        # Manifest auto-detection accumulator
+        seen_tools: Dict[str, Dict[str, Dict[str, Any]]] = {"offered": {}, "called": {}}
         # Skill tracking — merge from OTEL span attributes + auto-detection
         active_skills: Dict[str, Optional[str]] = {}
 
@@ -1614,10 +1639,7 @@ class DecimalSpanExporter:
         llm_attrs: Dict[str, Dict[str, Any]] = {}
         for otel_span in otel_spans:
             _a = dict(getattr(otel_span, "attributes", None) or {})
-            _op = str(_a.get("gen_ai.operation.name") or "").lower()
-            if _op in _NON_LLM_OPERATIONS or _is_anthropic_sdk_non_call(otel_span, _op):
-                continue
-            if not _get_first(_a, _GENAI_MODEL, *_ALT_MODEL_KEYS):
+            if not _model_called(otel_span, _a):
                 continue
             _sid = _get_span_id(otel_span)
             if _sid is not None:
@@ -1671,10 +1693,17 @@ class DecimalSpanExporter:
         # the model's request. Unjoined, a tool call stays RUNNING: requested, unseen.
         requested_calls: Dict[str, ToolCallRecord] = {}
         tool_outcomes: List[tuple] = []
+        by_id = {_get_span_id(span): span for span in otel_spans}
+        others = _steps_of_others(by_id, llm_span_ids)
 
         for otel_span in otel_spans:
             attrs = _get_attributes(otel_span)
             name = _get_span_name(otel_span)
+            inside_a_tool = _inside_a_tool(otel_span, by_id)
+            its_own = _get_span_id(otel_span) not in others
+            if not inside_a_tool:
+                for tool in _tools_offered(attrs):
+                    seen_tools["offered"].setdefault(tool["name"], tool)
             parent_id = _get_parent_span_id(otel_span)
             span_id_str = _get_span_id(otel_span)
             started_at = _ns_to_datetime(getattr(otel_span, "start_time", None))
@@ -1698,21 +1727,19 @@ class DecimalSpanExporter:
                     agent_name = _extract_service_name(otel_span) or name
                 # Prefer the root span's own input/output for the trace-level
                 # previews — the root span is the agent's overall turn.
-                root_input = _preview_from_attrs(attrs, "input")
-                if root_input is not None:
-                    user_input = root_input
-                    root_set_input = True
-                root_output = _preview_from_attrs(attrs, "output")
-                if root_output is not None:
-                    final_output = root_output
-                    root_set_output = True
+                asked["top"] = _question(attrs)
+                answered["top"] = _answer(attrs)
 
-            # Check OTEL status
-            otel_status = getattr(otel_span, "status", None)
-            if otel_status and hasattr(otel_status, "status_code"):
-                status_code_name = str(otel_status.status_code)
-                if "ERROR" in status_code_name:
-                    trace_status = Status.ERROR
+            # Did the run fail? What ends a run reaches its top step. A failure further down
+            # is the run's when its agent's own step failed, not when a tool did or somebody
+            # the agent asked: it was told, and went on.
+            span_status = _status_of(otel_span)
+            failure = _why_it_failed(otel_span) if span_status == Status.ERROR else None
+            is_top = parent_id not in by_id
+            if span_status == Status.ERROR and (is_top or (its_own and not _runs_a_tool(attrs))):
+                trace_status = Status.ERROR
+                if is_top or error_message is None:
+                    error_message = failure or error_message
 
             # Preserve active_skills from external OTEL span attributes
             span_skills = attrs.get("decimal.active_skills") or attrs.get("active_skills")
@@ -1725,14 +1752,7 @@ class DecimalSpanExporter:
                         if sname and sname not in active_skills:
                             active_skills[sname] = entry.get("hash")
 
-            # Determine if this is an LLM span. An explicit non-LLM
-            # gen_ai.operation.name wins over the model attribute — see
-            # _NON_LLM_OPERATIONS.
-            model = _get_first(attrs, _GENAI_MODEL, *_ALT_MODEL_KEYS)
-            operation = str(attrs.get("gen_ai.operation.name") or "").lower()
-            if operation in _NON_LLM_OPERATIONS or _is_anthropic_sdk_non_call(otel_span, operation):
-                model = None
-
+            model = _model_called(otel_span, attrs)
             if model and _get_span_id(otel_span) in wrapper_llm_span_ids:
                 # A wrapper around another LLM span, not a second call to the
                 # model. Skipped so the nested instrumentor pair above counts
@@ -1755,43 +1775,39 @@ class DecimalSpanExporter:
                 thread_input, thread_record = _thread_input(attrs)
                 if thread_input is not None:
                     llm_call.rendered_input = thread_input
+                if failure and not llm_call.output:
+                    llm_call.output = {"error": failure}
                 llm_calls.append(llm_call)
 
                 # Harvest tools for manifest auto-detection. Frameworks that
                 # inline tool calls in the LLM span (OpenInference — CrewAI,
-                # LlamaIndex, …) emit no dedicated tool spans, so the declared
-                # tool set and the tools actually invoked both live here.
-                for tname in _extract_declared_tools(attrs):
-                    seen_tools.setdefault(tname, {"name": tname})
-                for tc in llm_call.tool_calls:
-                    seen_tools.setdefault(tc.tool_name, {"name": tc.tool_name})
+                # LlamaIndex, …) emit no dedicated tool spans, so the tools
+                # actually invoked live here.
+                for_the_answer = _made_up_for_the_answer(attrs)
+                for tc in llm_call.tool_calls if not inside_a_tool else ():
+                    if tc.tool_name not in for_the_answer:
+                        seen_tools["called"].setdefault(tc.tool_name, {"name": tc.tool_name})
                 for tc, (part_name, call_id) in zip(
                     llm_call.tool_calls, _semconv_tool_call_ids(attrs)
                 ):
                     if call_id and tc.tool_name == part_name:
                         requested_calls[call_id] = tc
 
-                # Accumulate model for manifest auto-detection
-                if seen_model is None:
-                    provider = _get_first(attrs, _GENAI_SYSTEM, *_ALT_PROVIDER_KEYS)
-                    if not provider:
-                        provider = _infer_provider(model)
-                    seen_model = {
-                        "provider": provider,
-                        "model": model,
-                        "temperature": _get_float(attrs, _GENAI_TEMPERATURE),
-                        "max_tokens": _get_int(attrs, _GENAI_MAX_TOKENS),
-                    }
-
-                # Harvest the system prompt for the manifest.
-                # Capture only the FIRST system prompt per trace: it's the
-                # RENDERED prompt, so re-capturing a later (dynamically-built)
-                # one would flip the manifest hash mid-trace. Pass an explicit
-                # static template via instrument(prompts=...) to override.
-                if "system" not in seen_prompts:
-                    sys_prompt = _extract_system_prompt(attrs)
-                    if sys_prompt:
-                        seen_prompts["system"] = sys_prompt
+                # What this call says about the run and its agent, read below.
+                calls.append(_ModelCall(
+                    its_own=its_own,
+                    inside_a_tool=inside_a_tool,
+                    question=_question(attrs, llm_call.rendered_input),
+                    answer=_answer(attrs),
+                    asked_for_a_tool=bool(llm_call.tool_calls),
+                    model={
+                        "provider": llm_call.provider,
+                        "model": _asked_model(attrs) or model,
+                        "temperature": llm_call.temperature,
+                        "max_tokens": llm_call.max_output_tokens,
+                    },
+                    prompt=_extract_system_prompt(attrs),
+                ))
 
                 # Also create a wrapper TraceSpan
                 trace_span = TraceSpan(
@@ -1807,49 +1823,26 @@ class DecimalSpanExporter:
                     output_preview=_preview_from_attrs(attrs, "output"),
                 )
                 trace_spans.append(trace_span)
-
-                # Fallback trace-level previews when the root span carried
-                # none: first LLM call's input, last LLM call's output. Root
-                # values (when present) take precedence.
-                #
-                # The ASK is the last USER message of the rendered request, not
-                # the whole request joined and truncated — see
-                # _ask_from_rendered_input. The joined preview stays as the
-                # fallback's fallback, for a span that carries prompt content
-                # but no messages to pick from.
-                if not root_set_input and user_input is None:
-                    user_input = (
-                        _ask_from_rendered_input(llm_call.rendered_input)
-                        or trace_span.input_preview
-                    )
-                if not root_set_output:
-                    llm_output = trace_span.output_preview
-                    if llm_output is not None:
-                        final_output = llm_output
             else:
                 # Non-LLM span — classify by name/kind
                 span_type = (SpanType.OTHER if _is_anthropic_token_count(otel_span)
                              else _classify_span(name, attrs))
-                span_status = Status.SUCCESS
-                if otel_status and hasattr(otel_status, "status_code"):
-                    if "ERROR" in str(otel_status.status_code):
-                        span_status = Status.ERROR
 
-                # Accumulate tools for manifest auto-detection. Prefer the
-                # declared tool name over the span name: AG2 names its tool
-                # spans "execute_tool <fn>", which would put the operation
-                # prefix into the manifest's tool registry and re-key every
-                # tool if the framework ever renames its spans.
+                # A tool's step goes by the tool's own name, and so does the tool in the
+                # version: that is how anybody can tell which runs used it. Spans are named
+                # after the operation: "execute_tool refund", "refund.run".
                 if span_type == SpanType.TOOL:
-                    tool_name = str(
-                        attrs.get("gen_ai.tool.name") or attrs.get("tool.name") or name
-                    )
-                    seen_tools.setdefault(tool_name, {"name": tool_name})
+                    name = str(attrs.get("gen_ai.tool.name") or attrs.get("tool.name") or name)
+                    if not inside_a_tool:
+                        seen_tools["called"].setdefault(name, {"name": name})
                     call_id = attrs.get("gen_ai.tool.call.id")
                     if call_id and "gen_ai.tool.call.result" in attrs:
                         tool_outcomes.append(
                             (str(call_id), attrs["gen_ai.tool.call.result"], span_status)
                         )
+                elif its_own and _runs_an_agent(attrs):
+                    asked["agent"] = _question(attrs) or asked.get("agent")
+                    answered["agent"] = _answer(attrs) or answered.get("agent")
 
                 trace_span = TraceSpan(
                     id=span_uuid,
@@ -1861,9 +1854,18 @@ class DecimalSpanExporter:
                     started_at=started_at,
                     ended_at=ended_at,
                     input_preview=_preview_from_attrs(attrs, "input"),
-                    output_preview=_preview_from_attrs(attrs, "output"),
+                    output_preview=_preview_from_attrs(attrs, "output") or failure,
                 )
                 trace_spans.append(trace_span)
+
+        # CrewAI runs "Search the web" for what its model was offered, and asked for, as "search_the_web".
+        # The version and the calls say the second, so the step does too.
+        said = {*seen_tools["offered"], *(tc.tool_name for call in llm_calls for tc in call.tool_calls)}
+        for step in trace_spans:
+            same = [each for each in said if _letters(each) == _letters(step.name)] if step.span_type == SpanType.TOOL else []
+            if step.name not in said and len(same) == 1:
+                seen_tools["called"].pop(step.name, None)
+                step.name = same[0]
 
         for call_id, outcome, outcome_status in tool_outcomes:
             record = requested_calls.get(call_id)
@@ -1874,6 +1876,26 @@ class DecimalSpanExporter:
 
         if not trace_spans and not llm_calls:
             return None
+
+        # The run is described by what its own agent asked a model, and only a run that has no
+        # such call by what others asked. The question is the first call's, the answer the last
+        # one's: a conversation handed to another agent ends there, so that one's counts too. A run
+        # that failed after its model asked for a tool has no answer.
+        own = [call for call in calls if call.its_own] or calls
+        answers = [call.answer for call in ([c for c in calls if not c.inside_a_tool] or calls)
+                   if call.answer and not (call.asked_for_a_tool and trace_status == Status.ERROR)]
+        user_input = (
+            asked.get("top")
+            or next((call.question for call in own if call.question), None)
+            or asked.get("agent")
+        )
+        final_output = answered.get("top") or answered.get("agent") or (answers[-1] if answers else None)
+        # The FIRST system prompt: it's the RENDERED one, so taking a later (dynamically-built)
+        # one would flip the manifest hash mid-trace. Pass an explicit static template via
+        # instrument(prompts=...) to override.
+        prompt = next((call.prompt for call in own if call.prompt), None)
+        seen_model = own[0].model if own else None
+        seen_prompts = {"system": prompt} if prompt else {}
 
         # No prompt-matching here. Inferring the offered/delivered rungs is
         # done by `_infer_skill_rungs` in the caller, STRICTLY AFTER the run's
@@ -1897,11 +1919,13 @@ class DecimalSpanExporter:
             id=uuid4(),
             agent_name=agent_name or "otel-agent",
             status=trace_status,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=root_started or now,
             ended_at=root_ended or now,
             user_input_preview=user_input,
-            final_output_preview=final_output,
+            final_output_preview=final_output[:200] if final_output else None,
+            final_output=final_output,
+            error_message=error_message,
             spans=trace_spans,
             llm_calls=llm_calls,
             active_skills=active_skills_list,
@@ -1955,13 +1979,8 @@ class DecimalSpanExporter:
             latency_ms = int((ended_at - started_at).total_seconds() * 1000)
 
         # Check for errors
-        otel_status = getattr(otel_span, "status", None)
-        status = Status.SUCCESS
-        finish_reason = FinishReason.STOP
-        if otel_status and hasattr(otel_status, "status_code"):
-            if "ERROR" in str(otel_status.status_code):
-                status = Status.ERROR
-                finish_reason = FinishReason.ERROR
+        status = _status_of(otel_span)
+        finish_reason = FinishReason.ERROR if status == Status.ERROR else FinishReason.STOP
 
         # Try to extract finish reason from attributes
         finish_reasons = attrs.get(_GENAI_FINISH_REASON)
@@ -2044,7 +2063,7 @@ class DecimalSpanExporter:
         self,
         agent_name: str,
         seen_model: Optional[Dict[str, Any]],
-        seen_tools: Dict[str, Dict[str, Any]],
+        seen_tools: Dict[str, Dict[str, Dict[str, Any]]],
         seen_prompts: Optional[Dict[str, str]] = None,
     ) -> Optional[str]:
         """Fold this trace's observations into the agent's manifest.
@@ -2216,6 +2235,21 @@ def _get_span_name(span: Any) -> str:
     return getattr(span, "name", "unknown") or "unknown"
 
 
+def _status_of(span: Any) -> Status:
+    status_code = getattr(getattr(span, "status", None), "status_code", None)
+    return Status.ERROR if "ERROR" in str(status_code) else Status.SUCCESS
+
+
+def _why_it_failed(span: Any) -> Optional[str]:
+    """What ended a failed step: its status's own words, else the exception it recorded."""
+    said = getattr(getattr(span, "status", None), "description", None)
+    if not isinstance(said, str) or not said.strip():
+        said = next((": ".join(str(attrs[key]) for key in ("exception.type", "exception.message") if attrs.get(key))
+                     for event in getattr(span, "events", None) or () if getattr(event, "name", None) == "exception"
+                     for attrs in [_get_attributes(event)]), None)
+    return said[:2000] if said else None
+
+
 def _get_attributes(span: Any) -> Dict[str, Any]:
     """Extract attributes dict from an OTEL span."""
     attrs = getattr(span, "attributes", None)
@@ -2261,6 +2295,39 @@ def _get_first(attrs: Dict[str, Any], *keys: str) -> Optional[str]:
         if val is not None:
             return str(val)
     return None
+
+
+def _model_called(span: Any, attrs: Dict[str, Any]) -> Optional[str]:
+    """The model ``span`` is a call to. None for a step that is no call to a model.
+
+    An explicit non-LLM ``gen_ai.operation.name`` wins over the model attribute, see
+    ``_NON_LLM_OPERATIONS``. The model is the one that answered, where one did: OpenInference's
+    spans of OpenAI's chat API name none after a call that failed, only the one asked for.
+    """
+    operation = str(attrs.get("gen_ai.operation.name") or "").lower()
+    if operation in _NON_LLM_OPERATIONS or _is_anthropic_sdk_non_call(span, operation):
+        return None
+    model = _get_first(attrs, _GENAI_MODEL, *_ALT_MODEL_KEYS)
+    if model is None and str(attrs.get("openinference.span.kind") or "").upper() == "LLM":
+        model = _asked_model(attrs)
+    return model
+
+
+def _asked_model(attrs: Dict[str, Any]) -> Optional[str]:
+    """The model the agent asked for, where its span says so.
+
+    A provider answers with the build it ran, ``gpt-4o-mini-2024-07-18`` for ``gpt-4o-mini``. A run's call
+    keeps that name. The agent's version holds what its code says, as CI registers it: the provider's
+    next build is no change of the agent.
+    """
+    asked = _get_first(attrs, _GENAI_MODEL, "llm.request.model_name", _DECIMAL_ASKED_MODEL)
+    if asked:
+        return asked
+    try:
+        asked = json.loads(attrs.get("llm.invocation_parameters") or "{}").get("model")
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return asked if isinstance(asked, str) else None
 
 
 def _get_int(attrs: Dict[str, Any], *keys: str) -> Optional[int]:
@@ -2407,24 +2474,101 @@ def _extract_tool_calls(attrs: Dict[str, Any]) -> List[ToolCallRecord]:
     return records or _semconv_tool_calls(attrs)
 
 
-def _extract_declared_tools(attrs: Dict[str, Any]) -> List[str]:
-    """Pull declared tool names from OpenInference ``llm.tools.*.tool.json_schema``
-    attributes — the tool set the agent was given, i.e. the manifest's tools."""
-    names: List[str] = []
-    for key, val in attrs.items():
-        if not (key.startswith("llm.tools.") and key.endswith(".tool.json_schema")):
-            continue
-        schema = val
-        if isinstance(schema, str):
-            try:
-                schema = json.loads(schema)
-            except (ValueError, TypeError):
-                continue
-        if isinstance(schema, dict):
-            tname = schema.get("name")
-            if tname:
-                names.append(str(tname))
-    return names
+def _tools_offered(attrs: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The tools a span says its model was given: the agent's, as ``tools_offered`` reads them.
+
+    OpenInference writes one ``llm.tools.{i}.tool.json_schema`` per tool, each in the form its
+    provider takes; the GenAI semconv (Pydantic AI) one list, ``gen_ai.tool.definitions``.
+    """
+    definitions: List[Any] = [
+        _from_json(value) for key, value in attrs.items()
+        if key.startswith("llm.tools.") and key.endswith(".tool.json_schema")
+    ]
+    listed = _from_json(attrs.get("gen_ai.tool.definitions"))
+    if isinstance(listed, (list, tuple)):
+        definitions += [_from_json(tool) for tool in listed]
+    for_the_answer = _made_up_for_the_answer(attrs)
+    return [tool for tool in tools_offered(definitions) if tool["name"] not in for_the_answer]
+
+
+def _made_up_for_the_answer(attrs: Dict[str, Any]) -> List[Any]:
+    """The tools that aren't the agent's: Pydantic AI has its model hand a typed answer over by calling one."""
+    asked = _from_json(attrs.get("model_request_parameters"))
+    made_up = asked.get("output_tools") if isinstance(asked, dict) else None
+    return [tool.get("name") for tool in made_up if isinstance(tool, dict)] if isinstance(made_up, list) else []
+
+
+def _from_json(value: Any) -> Any:
+    """An attribute's value, read when it is JSON text. None when it can't be."""
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except (ValueError, RecursionError):
+        return None
+
+
+class _ModelCall(NamedTuple):
+    """What one call to a model says about the run it was made in, and about the run's agent."""
+
+    its_own: bool  # made by the run's agent, not by another one it had at work
+    inside_a_tool: bool
+    question: Optional[str]
+    answer: Optional[str]
+    asked_for_a_tool: bool
+    model: Dict[str, Any]
+    prompt: Optional[str]
+
+
+def _letters(name: str) -> str:
+    """A tool's name without what a framework changes to make it fit for a model: spaces, signs, capitals."""
+    return re.sub(r"[\W_]", "", name).lower()
+
+
+def _runs_a_tool(attrs: Dict[str, Any]) -> bool:
+    kind = str(attrs.get("openinference.span.kind") or attrs.get("gen_ai.operation.name") or "").lower()
+    return "tool" in kind or bool(attrs.get("gen_ai.tool.name") or attrs.get("tool.name"))
+
+
+def _runs_an_agent(attrs: Dict[str, Any]) -> bool:
+    return "agent" in str(attrs.get("openinference.span.kind") or attrs.get("gen_ai.operation.name") or "").lower()
+
+
+def _steps_of_others(by_id: Dict[Any, Any], model_calls: set) -> set:
+    """The ids of the steps another agent took while the run's agent was at work.
+
+    Those inside a tool, and those of an agent inside one that asks a model itself: it checks the
+    question or the answer, or was handed the conversation. An agent's step without a call of its own
+    only groups others, as a crew's or "Agent workflow" does.
+    """
+    agents: Dict[Any, List[Any]] = {}  # the agents a step is part of, innermost first
+    for span_id in by_id:
+        agents[span_id], seen, at = [], set(), span_id
+        while at in by_id and at not in seen:
+            seen.add(at)
+            if _runs_an_agent(_get_attributes(by_id[at])):
+                agents[span_id].append(at)
+            at = _get_parent_span_id(by_id[at])
+    asking = {agents[call][0] for call in model_calls if agents.get(call)}
+    return {span_id for span_id, span in by_id.items()
+            if _inside_a_tool(span, by_id) or asking.intersection(agents[span_id][1:])}
+
+
+def _inside_a_tool(span: Any, by_id: Dict[Any, Any]) -> bool:
+    """Whether ``span`` was recorded while a tool of the agent ran.
+
+    A model asked there is a sub-agent's, and so are its tools: whether a run gets to them
+    depends on what it is asked. A run that is itself a tool (an MCP server's) is no such case.
+    """
+    above = by_id.get(_get_parent_span_id(span))
+    for _ in by_id:
+        if above is None:
+            return False
+        over = by_id.get(_get_parent_span_id(above))
+        if over is not None and _runs_a_tool(_get_attributes(above)):
+            return True
+        above = over
+    return False
 
 
 # OpenInference carries the chat messages on the LLM span as
@@ -2506,13 +2650,23 @@ _SEMCONV_MSG_KEYS = {
 }
 
 
-def _text_from_parts(parts: Any) -> str:
-    """Flatten a GenAI-semconv message ``parts`` list to plain text.
+def _calls_from_parts(parts: Any) -> List[Dict[str, Any]]:
+    """The tool calls among a GenAI-semconv message's ``parts``, as :func:`_chat_tool_calls` gives them."""
+    calls: Dict[int, Dict[str, str]] = {}
+    for part in parts if isinstance(parts, (list, tuple)) else ():
+        if isinstance(part, dict) and part.get("type") == "tool_call":
+            args = part.get("arguments")
+            calls[len(calls)] = {
+                "id": str(part.get("id") or ""), "function.name": str(part.get("name") or ""),
+                "function.arguments": args if isinstance(args, str) else json.dumps(args, default=str) if args else ""}
+    return _chat_tool_calls(calls)
 
-    Text parts contribute their content; a tool-call part contributes a compact
-    ``name(arguments)`` rendering and a tool result its response, so a turn that
-    only called tools still previews as something a human can read instead of
-    an empty string.
+
+def _text_from_parts(parts: Any) -> str:
+    """What a GenAI-semconv message says: its text, and a tool result's response.
+
+    Not the tools it calls: ``name(arguments)`` was written here for them, and in a training
+    row the model then said that text beside making the call.
     """
     if isinstance(parts, str):
         return parts
@@ -2526,12 +2680,9 @@ def _text_from_parts(parts: Any) -> str:
         if not isinstance(part, dict):
             continue
         ptype = part.get("type")
-        if ptype == "tool_call":
-            args = part.get("arguments")
-            if not isinstance(args, str):
-                args = json.dumps(args, default=str) if args else ""
-            chunks.append(f"{part.get('name', 'tool')}({args})")
-        elif ptype == "tool_call_response":
+        if ptype in ("reasoning", "thinking", "tool_call"):  # what the model thought or did, not what it said
+            continue
+        if ptype == "tool_call_response":
             # The semconv field is `response`; Pydantic AI (2.x) writes `result`.
             response = part.get("response", part.get("result", ""))
             chunks.append(response if isinstance(response, str)
@@ -2561,18 +2712,25 @@ def _system_instructions_text(value: Any) -> Optional[str]:
     return str(value) if value else None
 
 
-def _semconv_role(entry: Dict[str, Any], direction: str) -> str:
-    """A semconv message's role, with a turn that only answers tool calls as ``tool``.
+def _semconv_messages(entry: Dict[str, Any], direction: str) -> List[Dict[str, Any]]:
+    """One semconv message, with the results of tools in it as a ``tool`` message of their own.
 
     Pydantic AI sends tool results as a ``user`` message inside its next model
-    request; the other adapters record them as ``tool`` messages, which is what the
-    delivery signals read for a ``load_skill`` result.
+    request, with what the user said next in the same one; the other adapters record
+    them as ``tool`` messages, which is what the delivery signals read for a
+    ``load_skill`` result.
     """
-    parts = entry.get("parts")
-    if (isinstance(parts, (list, tuple)) and parts
-            and all(isinstance(p, dict) and p.get("type") == "tool_call_response" for p in parts)):
-        return "tool"
-    return str(entry.get("role") or _DEFAULT_ROLE[direction])
+    parts = entry.get("parts", entry.get("content", ""))
+    results: List[Any] = []
+    if isinstance(parts, (list, tuple)):
+        results = [p for p in parts if isinstance(p, dict) and p.get("type") == "tool_call_response"]
+        parts = [p for p in parts if p not in results]
+    messages = [{"role": "tool", "content": _text_from_parts(results)}] if results else []
+    if parts or not results:
+        message = {"role": str(entry.get("role") or _DEFAULT_ROLE[direction]), "content": _text_from_parts(parts)}
+        calls = _calls_from_parts(parts)
+        messages.append({**message, "tool_calls": calls} if calls else message)
+    return messages
 
 
 def _semconv_messages_from_attrs(
@@ -2605,12 +2763,7 @@ def _semconv_messages_from_attrs(
             if isinstance(entry, str):
                 messages.append({"role": _DEFAULT_ROLE[direction], "content": entry})
             elif isinstance(entry, dict):
-                messages.append({
-                    "role": _semconv_role(entry, direction),
-                    "content": _text_from_parts(
-                        entry.get("parts", entry.get("content", ""))
-                    ),
-                })
+                messages.extend(_semconv_messages(entry, direction))
         if messages and direction == "input":
             system = _system_instructions_text(attrs.get("gen_ai.system_instructions"))
             if system and not any(m["role"].lower() in ("system", "developer")
@@ -2937,6 +3090,32 @@ def _ask_from_rendered_input(
     return fallback
 
 
+def _question(attrs: Dict[str, Any], messages: Optional[Sequence[Any]] = None) -> Optional[str]:
+    """What a step was asked: the last user message of its request, else whatever input it has.
+
+    An agent's step in Pydantic AI has its conversation under a name of its own. That is all there
+    is to read when its model failed: the call's step then holds no messages.
+    """
+    messages = messages or _messages_from_attrs(attrs, "input") or _messages_from_attrs(
+        {"gen_ai.input.messages": attrs.get("pydantic_ai.all_messages")}, "input")
+    return _ask_from_rendered_input(messages) or _preview_from_attrs(attrs, "input")
+
+
+def _answer(attrs: Dict[str, Any]) -> Optional[str]:
+    """What a step answered, up to FINAL_OUTPUT_MAX_CHARS. None when it doesn't say."""
+    answer = attrs.get("final_result")  # Pydantic AI's agents; a typed answer is its JSON
+    result = attrs.get("output.value")
+    if isinstance(result, str) and '"raw"' in result:
+        crews = _from_json(result)
+        if isinstance(crews, dict) and "raw" in crews and "pydantic" in crews:
+            answer = crews["raw"]  # CrewAI's result holds this, and every task on the way to it
+    if isinstance(answer, str) and answer.strip():
+        return answer[:FINAL_OUTPUT_MAX_CHARS]
+    if _only_calls_tools(attrs, "output"):
+        return None
+    return _preview_from_attrs(attrs, "output", FINAL_OUTPUT_MAX_CHARS)
+
+
 def _output_message_from_attrs(attrs: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """The response message for ``LlmCallRecord.output``."""
     messages = _messages_from_attrs(attrs, "output")
@@ -3065,6 +3244,16 @@ def _content_from_attrs(attrs: Dict[str, Any], direction: str) -> Optional[str]:
     return None
 
 
+def _only_calls_tools(attrs: Dict[str, Any], direction: str) -> List[Dict[str, str]]:
+    """The calls of semconv messages that say nothing beside them, each ``{"name", "arguments"}``."""
+    if not any(attrs.get(key) for key in _SEMCONV_MSG_KEYS[direction]):
+        return []
+    messages = _messages_from_attrs(attrs, direction) or []
+    if any(message["content"] for message in messages):
+        return []
+    return [call["function"] for message in messages for call in message.get("tool_calls", ())]
+
+
 def _preview_from_attrs(
     attrs: Dict[str, Any], direction: str, max_len: int = 200
 ) -> Optional[str]:
@@ -3074,6 +3263,8 @@ def _preview_from_attrs(
         joined = "\n".join(m["content"] for m in messages if m["content"])
         if joined:
             return joined[:max_len]
+        if calls := _only_calls_tools(attrs, direction):
+            return "\n".join(f"{call['name']}({call['arguments']})" for call in calls)[:max_len]
     content = _content_from_attrs(attrs, direction)
     return content[:max_len] if content is not None else None
 

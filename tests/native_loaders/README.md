@@ -155,7 +155,7 @@ CLI from the probe, which serves the platform's bytes verbatim.
 | kind | today | rule |
 |---|---|---|
 | `DECLARED_NA` | CrewAI N4 (no resource reader), N5 (no script runner) | skipped only after its proof holds this run; the day CrewAI ships the capability, the cell fails |
-| `UPSTREAM_GAPS` | N7 on the seven loaders that ignore `disable-model-invocation`; openai-agents N10 (materialization drops the exec bit) | xfail while the strict check fails *in the documented way*; if it passes, the cell fails until the line is deleted |
+| `UPSTREAM_GAPS` | N7 on the seven loaders that ignore `disable-model-invocation`; openai-agents N10 before 0.30 (materialization drops the exec bit) | xfail while the strict check fails *in the documented way*; if it passes, the cell fails until the line is deleted or names the release that fixed it (`fixed_in`) |
 | `PROOFS` | MAF ships no runner (N5 uses the suite's); openai-agents and pydantic expose no metadata (N6 reads the file the loader reports); Strands' strict parse (N1) | checked inside the cell |
 | `NOISE_ALLOWLIST` | pydantic-ai-harness's "Ignoring unsupported ... frontmatter fields" | must still occur on the graded project |
 

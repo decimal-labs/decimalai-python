@@ -8,8 +8,256 @@ and patch releases are fixes.
 
 ### Fixed
 
-- `decimalai eval push` reports malformed `--score` values as one-line errors before
-  creating a client, instead of raising a traceback.
+- `decimalai eval push` validates scores before creating a client, so malformed or missing scores are
+  reported even without an API key.
+
+## [0.32.0] — 2026-12-26
+
+**What you'll see after upgrading.** Most agents get one new version, because a version now records more of the
+agent: what each tool says it does, the model your code asks for, and the tools of the agents it can hand over to.
+There is nothing to act on, unless you trace by hand (`start_trace()`, `@decimalai.trace`): declare the agent's tools,
+with `@decimalai.tool` on each or with `register_manifest()`, or a tool you remove goes unnoticed, because the runs only
+show the tools they called.
+
+From then on runs are recorded more truly, so some numbers move: fewer runs count as failed, failed runs give their
+reason, Claude runs with sub-agents show more tokens, plain LangChain chains show their full duration, and runs made
+in CI no longer count as real ones.
+
+### Changed
+
+- A version of an agent now holds what each tool says it does and the fields it takes, not only a
+  fingerprint of them. DecimalAI can then say which field was renamed, added or removed, and offer to
+  repair older runs; before, every change to a tool read "traces will break". After upgrading, most
+  agents get one new version, with nothing to act on. A default written in a `@decimalai.tool` function
+  that isn't a number or a switch is sent as a fingerprint, since only your code knows it. With
+  `init(send_text=False)`, names, types and required fields are sent and the wording is not.
+- `decimalai.init()` no longer stops your program when DecimalAI can't be reached. It logs a warning with the address,
+  and your program goes on. Its runs are held in memory and sent once DecimalAI answers; what can't be sent before the
+  program ends is lost. Up to 0.31 it raised `DecimalConfigError`, so an outage of ours kept a restarted agent down.
+  A key that is refused still raises.
+- A run recorded in CI (`CI=true`, as GitHub Actions, GitLab, CircleCI, Travis, Buildkite and Bitbucket set it) is marked
+  as a test. DecimalAI leaves test runs out of an agent's numbers and alarms once the agent has real ones. If a
+  CI job is where your agent really runs, such as a scheduled GitHub Actions workflow, set `CI: "false"` for that step.
+- OpenAI Agents: `RunConfig(trace_include_sensitive_data=False)`, or `OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA=false`,
+  now keeps a run's texts out of DecimalAI too. Its question and instructions were sent all the same, and the question
+  was used to rank the agent's skills. Such a run keeps its timings, tools, skills and token counts, and gets the
+  agent's whole skill list instead of one ranked on the question. The agent's version still holds its prompt;
+  `init(send_text=False)` leaves that out as well.
+
+### Fixed
+
+- An agent without any skills was told about skills all the same: its instructions ended in an "Available Skills"
+  table with no rows and a line to call `load_skill`, a tool the run doesn't have. Now nothing is added.
+- `check_agent.py`, in a project made by `decimalai starter`, stopped with "Skill not found" once a skill on the agent
+  was turned off. It now checks the agent with the skills it gets.
+- `decimalai skills sync .`, run twice after a skill was edited both here and in DecimalAI, put your replaced
+  text back over your colleague's: the second run took the backup in `.decimal/` for a skill of yours. The same
+  happened with `skills sync` in your home folder. Backups are now left out.
+- `decimalai skills sync --no-apply-pulls` left your file alone, but the next plain sync then put it over your colleague's
+  newer text. That sync now takes DecimalAI's copy and saves yours first, as it always said it would. If your file
+  can't be saved to `.decimal/backup/`, it is no longer overwritten.
+- `decimalai skills sync` now says which files, test cases and details didn't go up, and why. It said nothing.
+  A sync that changed only those reads "updated" instead of "metadata".
+- `decimalai skills sync` names the files it leaves behind and why: one in a folder inside `references/`, one that
+  isn't UTF-8 text, one over 500 KB, and one outside the four folders that `SKILL.md` points at. It said nothing,
+  and agents were pointed at files they don't have.
+- `decimalai skills sync` sent nothing at all when one skill was refused, for example for its name. It now names
+  the file and the reason, sends the others, and exits 1. Two files that give one skill different texts are both
+  left out and named: each run used to put one over the other. A file that isn't UTF-8 is named and skipped,
+  where `sync`, `status`, `scan` and `benchmark` ended in a traceback.
+- A key copied with a space or a line break around it works on the command line too, as it did in `init()`.
+  A key holding a character no key has, such as a curly quote, is refused with a sentence that doesn't repeat it;
+  it was a traceback that did.
+- A request DecimalAI refuses now says which field and why ("limit: Input should be less than or equal to 100"),
+  in the command line's sentence and in `DecimalAPIError`. It was only "Request validation failed".
+- `decimalai init` said "Test trace sent successfully" also when it wasn't stored. It now waits for the answer
+  and gives the reason.
+- `decimalai eval push --score` with no number, no name, or `nan` is a usage error with an example. It was a
+  traceback, or sent as it was.
+- `decimalai datasets build` that finds no runs said "Built version …: 0 rows". It now says that nothing was built and
+  that the current version stays, and exits 1. `datasets export -o` makes the folder it is told to write
+  in, and ends the file with a line break.
+- `replay.run()`, `replay.run_sessions()` and `decimalai replay run` could compare a replay with a customer's run that
+  your live agent recorded at the same moment. They now take the run your own process sent.
+- `decimalai replay run` printed a replay that scored "fail" with a ✓, counted no failure and exited 0. It now counts as
+  failed, and the command exits 1.
+- `decimalai replay run` counted a task as completed when your agent recorded no run for it. That is now a failure that
+  says so, and the command waits until the run has been sent before it looks for it. A wrong `--agent-fn` gets a
+  sentence instead of a traceback.
+- `decimalai repair preview` said "7 eligible" for the runs it had looked at. It now says how many of them can be
+  repaired. `decimalai compat-check` prints the repair command with the two versions filled in.
+- `decimalai traces import` gave up on a big file after 30 seconds while DecimalAI went on storing it, and a
+  second try stored rows without an id twice. It now sends 250 at a time, and says from which row on nothing
+  was sent when it can't go on. It names each row that failed, with the reason, and the runs that were already
+  there. A file that isn't UTF-8 or isn't valid JSON gets a sentence instead of a traceback.
+- `decimalai skills benchmark` on a skill with no test cases printed "✓ 0/0 passed · verdict: fail". It
+  now says that nothing was tested, and where to write test cases. It also rounds a half up, as the
+  skill's page does: 5 of 8 cases read 62% in the terminal and 63% on the page.
+- A check that returned NaN, as dividing by an empty total with numpy does, was recorded as 100%, passed.
+  It now records no score, and the log names the check. The same for an infinite score.
+- The pull-request check, set up as the guide says (`flush_manifest_for_ci(chain=agent)`), failed pull
+  requests that changed nothing: CI recorded a LangChain agent's tools and neither its model nor its
+  prompt, and its runs recorded something else again. Both sides now describe the agent the same way.
+  What can't be read from the agent, such as a prompt written while it runs, is left out, and the step
+  says which argument to pass for it.
+- The pull-request check said "skill removed" about every pull request of an agent traced with
+  `start_trace()` or `decimalai.otel.instrument()` in a project that holds skill files. The step in CI
+  now says which kinds of parts it wasn't given, and the check calls none of those removed. Pass
+  `skills=decimalai.skills.discover_skills()` to have the skills compared too.
+- The pull-request check's step (`DECIMALAI_MODE=manifest_only`) could change the live agent before anybody
+  merged the pull request. An app that uploads its skills as it starts (`instrument(skill_dirs=...)` or
+  `disk_sync=True`, and `agent_config()` in a project whose `.decimal/link.toml` isn't committed) did so in
+  that step too: the live agent then used the pull request's text of a skill, or got its new one. The step
+  now registers the version and nothing else.
+- When DecimalAI was down, the pull-request check failed the job at `flush_manifest_for_ci()`, before the
+  Action could say "check did not run" and pass, which is what it does unless you set `on-error: fail`.
+  The step now tries for about a minute, then logs an error and lets the job go on to the check. A wrong
+  key or a used-up plan still fails it at once.
+- An unchanged agent got a new version each time a run called other tools (LangChain, OpenAI, Pydantic
+  AI, and `start_trace()`), so its history was full of changes nobody made. A version now holds the
+  tools the model is offered. `start_trace()` only sees the tools a run calls: it adds them up, and
+  `@decimalai.tool` declares them from the start.
+- OpenTelemetry, Pydantic AI, the Anthropic client's tool runner and CrewAI: a tool's step in a run goes by
+  the tool's own name (`refund`). It was called `execute_tool refund` or `refund.run`, so a pull request
+  that removed the tool could be told that no run had used it. LangGraph's own `tools` steps are no longer
+  listed as tools.
+- OpenAI, Anthropic and Gemini clients, and CrewAI: a version names the model your code asks for
+  (`gpt-4o-mini`). It named the dated build the provider answered with (`gpt-4o-mini-2024-07-18`), so an
+  unchanged pull request read "model version bump", and a build the provider swapped looked like a change
+  of yours. A run still names the build that answered it. After upgrading you may see that change once;
+  an Azure deployment goes by its deployment name from then on.
+- LangGraph: a graph of several agents, such as a router and its specialists, got a new version each
+  time another one of them answered. It settles on one version now, which holds the tools of all of
+  them.
+- LangChain and LangGraph: what your agent asks a model on the side, such as a first step that sorts
+  the question, a chain inside a tool or a middleware that sums up, could stand in the agent's version
+  in place of its own model and prompt.
+- LangChain and LangGraph: a run whose agent asks an `agent_config()` agent through a tool was filed
+  under the agent it asked. It is filed under the agent that started it.
+- OpenAI Agents SDK: a run whose agent asks another one (`agent.as_tool()`, or a guardrail that is an
+  agent) was mixed up with it. Unless you had named the agent, the run was filed under the helper. A
+  guardrail's verdict could be stored as the answer your customer got, a helper's failure the agent got
+  over marked the run as failed, and the helper's tools were listed as the agent's own. A run now belongs
+  to the agent that started it, with that agent's question, answer, model and tools. An agent it hands
+  the conversation to still gives the answer. Runs stored before stay as they are.
+- OpenAI Agents SDK: an agent that can hand over to others lists their tools from its first run on. It got
+  a new version whenever a conversation was handed to another one of them.
+- A run counted as failed when a tool had failed on the way, though the agent got over it and answered
+  (OpenTelemetry, with Pydantic AI and CrewAI; LangChain; LlamaIndex; Google ADK). Such runs raised the error
+  rate and never became training data. A run now fails when it ends without an answer. A failure of the
+  agent's own model still counts, also when the model was asked again.
+- A run that failed says what it was asked and why it failed, and has no answer. Depending on the framework,
+  one of these was missing, or the error text or an earlier step's output stood as the answer. A call to
+  OpenAI that failed wasn't recorded at all, so its run went under a version without a model. One gap is left:
+  the OpenAI Agents SDK with tracing only, whose Responses model doesn't record what a failed call was asked.
+- Pydantic AI, CrewAI and LlamaIndex: when the agent has another one check the question or the answer, that
+  one's question, verdict and model could be stored as the run's.
+- Google ADK: an agent offered as a tool (`AgentTool`) has a run of its own. It was filed under the agent that
+  asked when the plugin had a name, and not linked to that agent's run when it had none. It goes by its own
+  name now, as a child of the run that asked.
+- Claude Agent SDK: a run whose agent leaves something running in the background, as Claude Code does with a
+  sub-agent unless told to wait, was stored with what the agent said meanwhile ("I have asked, one moment.")
+  and without its later answer. Such a run is sent when its stream ends, with the last answer. A sub-agent's
+  calls go under the sub-agent's name, with the conversation it had, and what it wrote counts in the run's
+  tokens. A request the API refused was stored as a good answer by a model called `<synthetic>`; it is a
+  failed call.
+- Claude Agent SDK: with `init(claude_agent_sdk=True)`, a `query()` you also give to `trace_stream()`, or start
+  with `traced_query()`, was sent as two runs. It is one, under the name you give.
+- LlamaIndex agents: a run holds what the agent was asked. It held the workflow's own state. Each model call is
+  counted once, an answer over 300 characters is kept whole, and a run no longer logs two warnings.
+- LangChain chains that are no agent, such as `prompt | model`: the answer was stored as the raw message, and
+  one of plain text in quotes, with each line break as `\n`. The question of `model | parser` was what the model
+  had answered, that of a streamed chain `{"input": ""}`, and such a run began only after the model had
+  answered. A run now says what the chain was called with, when, and what it returned as text. A question given
+  as `("user", "...")` or as a plain text is stored as its text.
+- CrewAI: the answer was the start of the crew's whole result as JSON. It is what the crew answered, in full.
+- `init(openai=True)`, `init(anthropic=True)` and `init(google=True)`: a run that is one call to the model shows
+  what the person asked. It showed the start of your system prompt.
+- An agent whose framework doesn't show everything was told that parts of it had been removed or added
+  though nobody had touched it. An agent traced by hand read "tool removed, traces will break" when it was
+  started again and called another tool first, and Pydantic AI's read "prompt added" on every pull
+  request. A version now says which kinds of parts its runs can't show in full, and DecimalAI compares
+  only what both versions would have shown. To have the rest compared, pass it to `register_manifest()`
+  where your agent starts.
+- LangChain and LangGraph: changing the answer's format (`response_format=`, `with_structured_output()`)
+  makes a new version whichever way the model is asked for it. OpenAI's default way and Claude's went
+  unnoticed.
+- An MCP server that the provider calls for you is listed by its own name (`mcp:github`), so swapping it
+  for another, or adding one, is a new version. The OpenAI Agents SDK's went by `hosted_mcp`, whichever
+  server it was: with `instrument(agent=...)`, the first version after upgrading shows that one tool
+  replaced by the server's name.
+- `register_manifest()`: a version you register is a contract, and runs that use a tool or a model it
+  doesn't list are flagged. No run ever was, because an agent's first run replaced the version you
+  registered with one of its own, and the sub-agents and tool fields you had declared went with it. The
+  agent's runs go under your version now. Each kind of part you pass counts as you passed it. What you
+  leave out is filled in from what the runs show, and nothing is held to that. Call it in the program
+  that runs the agent. `flush_manifest_for_ci()` includes what your app declares.
+- `start_trace()` with several agents in one program, such as a parent and its child: from the second
+  round on, each agent's runs were filed under another agent's version.
+- If DecimalAI could not take an agent's new version for a moment, waiting runs could be lost, and the
+  runs of an agent that uses two models in turns could be filed under the wrong model's version. Each
+  run now waits for its own version. One that DecimalAI will never take, such as a version over the
+  plan's limit, no longer holds up every other run for up to a minute each.
+- Google ADK and LlamaIndex: when an agent went back to a model it had used before, its runs stayed
+  filed under the other model's version.
+- `init(send_text=False)` still sent the wording of tools, skills, guardrails, model settings and
+  answer formats with each version, and the answer format's wording with each run. Only names, types and
+  fingerprints go now.
+- A tool whose inputs can't be described, such as one that takes a function, no longer stops
+  `flush_manifest_for_ci()`.
+- LangChain and LangGraph with a model that thinks before it answers, such as Claude Haiku 5.5:
+  a run's recorded answer was the start of the thinking block's signature, with the reply cut
+  off, and evaluators graded that. The reply is recorded now, without the thinking. A question
+  that comes after an attached photo is recorded too.
+- OpenTelemetry: a model's reasoning text is no longer recorded as the start of its answer.
+- `decimalai init --framework langchain`: the generated `run()` returned such a model's answer as
+  a raw list of blocks. It returns the text. In a file you already generated, change
+  `state["messages"][-1].content` to `state["messages"][-1].text`.
+- Setting `DECIMAL_API_KEY` in a project outside a git repository: the new agent is not given the
+  skills `.decimal/skills.toml` lists (that needs a repository), and the first run now says so and
+  how to add them. They used to vanish without a word.
+- When DecimalAI doesn't take a skill you wrote, the first run with a key says why. It said "upload
+  failed". And a skill deleted on DecimalAI can't be restored there: `decimalai skills add` now says
+  to create one with its name.
+- The next command that `decimalai agents create`, `agents apply-pack` and `init` print holds an agent's name in quotes
+  where it needs them (`decimalai init 'Help Desk'`).
+- `decimalai skills install` no longer ends with "every skill matches the lock" after saying it
+  left an edited one alone.
+
+## [0.31.0] — 2026-12-20
+
+### Added
+
+- `decimalai skills add <skill> --files` writes a skill into a project that is connected to
+  DecimalAI: its folder in `.agents/skills/`, which Cursor, Codex, Copilot and Claude Code
+  (`claude --plugin-dir .agents`) read, and its entries in `.decimal/skills.toml` and
+  `.decimal/skills.lock`. It uses your API key, so your organization's private skills are
+  found. Once a project was connected (it has `.decimal/link.toml`), `skills add` only added
+  the skill to the agent on DecimalAI and wrote no files, so the one way to get a team's
+  private skill into those tools was an undocumented Python call. `--files` changes no agent on
+  DecimalAI unless `--to-agent` is given too; with it, the command does both.
+- In a connected project, `skills add --files` also records the skill in `.decimal/link.toml`,
+  in a new `[files_only]` table, as one for coding tools. The agent's `agent_config()` starts
+  don't compare these skills with the agent, so they no longer say `.decimal/skills.toml` lists
+  a skill the agent was not given: advice that, followed, gave the production agent a skill
+  meant for coding tools. An agent that connects later isn't given them either, and its first
+  run names the ones it left out; `--to-agent` gives one to the agent it names. `skills remove` takes the skill out of the table. Commit
+  `link.toml` with the skill. A decimalai older than this one that rewrites `link.toml` (a new
+  agent's first keyed run, or `skills add` or `skills sync` to an agent) drops the table, and
+  the message comes back until `skills add <skill> --files` is run again.
+
+### Changed
+
+- Traces waiting to be sent are capped at 1,000. If DecimalAI can't be reached for long enough
+  to fill that, new traces are dropped instead of being held in memory without limit:
+  `decimalai.export_status().dropped` counts them, and a warning is logged when drops start and
+  every 100 drops after. Set `DECIMAL_MAX_EXPORT_QUEUE_SIZE` to change the cap.
+
+### Fixed
+
+- `decimalai skills remove` in a connected project says an agent keeps the skill on DecimalAI
+  only when that agent was given it. It said so for every agent of the project, including ones
+  that never had the skill.
 - `decimalai skills add` with a name no registry skill matches now points to
   `decimalai skills search <words>`. Its hint used to name only `decimalai skills list`, which
   needs an API key, so someone trying DecimalAI without an account was sent to a dead end.

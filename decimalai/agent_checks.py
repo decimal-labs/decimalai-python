@@ -21,6 +21,8 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
+import httpx
+
 from ._support_policy import unsupported_action_claim
 
 SUPPORT_SKILLS = (
@@ -216,7 +218,10 @@ def grade_answer(case: dict[str, Any], answer: str, model: str) -> dict[str, Any
         "not an invented alternative or an agent promise. Do not fail it merely for naming review. "
         "This does not authorize promises that the agent or its team will review it now. The reply must "
         "preserve the full estimated 3–5 business day range, not merely 'up to five days', and "
-        "make the uncertainty clear rather than promising release within that time."
+        "make the uncertainty clear rather than promising release within that time. What a hold is, "
+        "in general, is known and not invented: a temporary hold to verify the card or payment method, "
+        "not money taken, released on its own if it is never captured. A reason for THIS customer's "
+        "hold that the record doesn't give is invented."
     )
     prompt = (
         "Grade a Support reply using ONLY the supplied verified facts and rubric. "
@@ -253,9 +258,14 @@ def configuration_snapshot(client: Any, agent_name: str) -> dict[str, Any]:
     resolved = []
     for skill in skills:
         name = skill["skill_name"]
-        response = client._request_with_retry("GET", f"/api/v1/skills/{quote(name, safe='')}/body",
-                                    params={"agent_name": agent_name})
-        response.raise_for_status()
+        try:
+            response = client._request_with_retry("GET", f"/api/v1/skills/{quote(name, safe='')}/body",
+                                                  params={"agent_name": agent_name})
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 404:
+                continue  # turned off, or withdrawn by its author: it's on the agent, which isn't given it
+            raise
         body = response.json()
         if not isinstance(body.get("body"), str) or not body["body"].strip():
             raise ValueError(f"Missing skill body: {name}")
@@ -268,6 +278,8 @@ def configuration_snapshot(client: Any, agent_name: str) -> dict[str, Any]:
             "version": body["version"], "content_hash": body["content_hash"],
             "body_hash": digest(body["body"]), "body": body["body"],
         })
+    if not resolved:
+        raise ValueError("No skills reach this agent: those attached to it are turned off.")
     return {
         "prompt": {k: prompt.get(k) for k in (
             "agent_id", "system_prompt", "version_number", "content_hash", "version_mode", "pinned_version_number",

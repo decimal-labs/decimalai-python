@@ -50,14 +50,16 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import os
 import re
+import sys
 import threading
 import time
 import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, NoReturn, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, NoReturn, Optional, Set, Tuple
 from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 
 from ._agent_binding import AgentBinding, attach_prompt_records, is_claude
@@ -86,8 +88,8 @@ def _coerce_span_id(raw: Any) -> Optional[UUID]:
     except (ValueError, AttributeError):
         return uuid5(NAMESPACE_OID, s)
 
-from .schema.common import FinishReason, SourceType, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config
+from .schema.common import FinishReason, SourceType, SpanType, Status, source_of_a_run
+from .schema.manifest import ManifestTracker, tool_definition
 from .schema.trace import (
     FINAL_OUTPUT_MAX_CHARS,
     LlmCallRecord,
@@ -101,7 +103,7 @@ logger = logging.getLogger("decimalai.openai_agents")
 # ── Global manifest state ──────────────────────────────────
 _manifest_tracker = ManifestTracker()
 _manifest_id: Optional[str] = None  # Most recent successful registration
-_manifest_lock = threading.Lock()  # Thread safety for manifest registration
+_manifest_lock = threading.RLock()  # Thread safety for manifest registration
 
 # Per-agent manifest id. `_manifest_id` alone is a single process-global
 # slot, so in a process running two differently-named agents the second
@@ -112,32 +114,14 @@ _manifest_lock = threading.Lock()  # Thread safety for manifest registration
 _manifest_ids: Dict[str, str] = {}
 _manifest_hashes: Dict[str, str] = {}
 
-#: agent -> (snapshot, refusing exception) for a registration the platform REFUSED.
-_pending_manifests: Dict[str, tuple] = {}
 
+def _remember_version(snapshot: Any, manifest_id: str) -> None:
+    """The platform stored this version: the agent's next trace doesn't register it again."""
+    global _manifest_id
 
-def _reregister_refused(agent_name: str) -> Optional[str]:
-    """Re-attempt ONE agent's refused registration, on the sender's thread."""
-    # `_config` is imported per-function in this module, never at module level.
-    from . import _config
-
-    pending = _pending_manifests.get(agent_name)
-    if not pending:
-        return _manifest_ids.get(agent_name)
-    snapshot, exc = pending
-    if exc is not None and ("401" in str(exc) or "403" in str(exc)):
-        return None
-    try:
-        result = _config._get_client().register_manifest(snapshot)
-    except Exception:  # noqa: BLE001 — the sender retries; raising would drop it
-        return None
-    manifest_id = result.get("manifest_id")
-    if not manifest_id:
-        return None
-    _manifest_ids[agent_name] = manifest_id
-    _manifest_hashes[agent_name] = snapshot.manifest_hash
-    _pending_manifests.pop(agent_name, None)
-    return manifest_id
+    with _manifest_lock:
+        _manifest_ids[snapshot.agent_name] = _manifest_id = manifest_id
+        _manifest_hashes[snapshot.agent_name] = snapshot.manifest_hash
 
 
 # Everything this process has ever observed about an agent's structure,
@@ -273,6 +257,45 @@ def _current_run_key() -> Optional[str]:
     return key
 
 
+def _default_keeps_text_out() -> bool:
+    """What a run that says nothing does, by ``OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA``."""
+    value = os.environ.get("OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", "true")
+    return value.strip().lower() not in ("1", "true", "yes", "on")
+
+
+#: How far up the runner is from a processor's hook (5 calls in openai-agents 0.23).
+_FRAMES_TO_THE_RUNNER = 15
+
+
+def _settings_keep_text_out() -> Optional[bool]:
+    """Whether the run now starting a trace or an agent keeps its texts out of traces.
+
+    That is ``RunConfig(trace_include_sensitive_data=False)``, which the Agents SDK gives to no
+    trace processor. It starts traces and agent spans from the function that holds the run's
+    settings, so they are read there. None when they aren't found: `_send_trace` then goes by
+    what the model steps hold.
+    """
+    frame = sys._getframe(1)
+    for _ in range(_FRAMES_TO_THE_RUNNER):
+        if frame is None:
+            return None
+        if str(frame.f_globals.get("__name__", "")).startswith("agents."):
+            include = getattr(frame.f_locals.get("run_config"), "trace_include_sensitive_data", None)
+            if isinstance(include, bool):
+                return not include
+        frame = frame.f_back
+    return None
+
+
+def _keeps_text_out(run_key: Optional[str]) -> bool:
+    """Whether the run now under way keeps its texts out of traces."""
+    processor = _tracing_processor
+    acc = processor._traces.get(run_key) if processor is not None and run_key is not None else None
+    if acc is None or acc.keeps_text_out is None:
+        return _default_keeps_text_out()
+    return bool(acc.keeps_text_out)
+
+
 def _rails_for(run_key: str) -> Dict[str, Any]:
     """The rail dict for one run, created on first use."""
     with _run_rails_lock:
@@ -284,7 +307,8 @@ def _rails_for(run_key: str) -> Dict[str, Any]:
                 "delivered": [],
                 "loaded": [],
                 "delivered_versions": [],
-                "agent": None,
+                # Agent `name=` -> the `agents.Agent` an agent config served on this run.
+                "agents": {},
                 "user_input": None,
                 # Every distinct string `Agent.get_system_prompt` resolved on
                 # this run, in turn order. The FALLBACK evidence for what the
@@ -342,7 +366,7 @@ def _record_run_rail(
             copy_delivered_versions(delivered_versions, names=_clean_names(delivered) + _clean_names(loaded)),
         )
         if agent is not None:
-            rail["agent"] = agent
+            rail["agents"][getattr(agent, "name", None)] = agent
         # First turn wins: it carries the run's original ask.
         if user_input and not rail.get("user_input"):
             rail["user_input"] = user_input
@@ -632,6 +656,18 @@ def _note_user_input(acc: Any, raw: Any) -> None:
         return
     if text:
         acc.user_input_preview = _preview(text)
+
+
+def _note_final_output(acc: Any, text: Optional[str]) -> None:
+    """Record what the agent's model said last as the run's answer.
+
+    Its text, not the repr of the message. A turn without any (one that only calls
+    tools) doesn't replace that of an earlier turn. The whole answer goes with the
+    200-character preview, which is all evals and the platform's judges used to see.
+    """
+    if text:
+        acc.final_output_preview = _preview(text)
+        acc.final_output = _preview(text, FINAL_OUTPUT_MAX_CHARS)
 
 
 def _handle_load_skill(name: str, *, agent_name: Optional[str] = None) -> str:
@@ -1007,49 +1043,76 @@ def _agent_model_name(agent: Any) -> Optional[str]:
     return name if isinstance(name, str) and name else None
 
 
+#: What the Agents SDK, and so each run's spans, calls every hosted MCP server.
+_ANY_HOSTED_SERVER = "hosted_mcp"
+
+
+def _team(agent: Any) -> List[Any]:
+    """The agent, and every other one its conversation can be handed to, as far as they can be reached."""
+    team = [agent]
+    for member in team:  # grows on the way
+        for other in getattr(member, "handoffs", None) or []:
+            reference = getattr(other, "_agent_ref", None)  # what `handoff(agent)` made of the agent
+            other = reference() if callable(reference) else other
+            if hasattr(other, "handoffs") and not any(other is known for known in team):
+                team.append(other)
+    return team
+
+
 def _introspect_agent(agent: Any) -> Dict[str, Any]:
     """Introspect an OpenAI Agents SDK Agent object for manifest data.
 
-    Extracts tools (with full JSON schemas if available), model,
-    instructions, and handoffs from the Agent object.
+    A run can hand its conversation over to another agent, whose tools it then uses. So the tools
+    and hand-overs of all of them count, from the start: read off the runs alone, an unchanged
+    agent got another version each time one was handed over. The model and the instructions are
+    those of the agent a run starts with.
 
     Args:
         agent: An ``agents.Agent`` instance.
 
     Returns:
-        Dict with keys: tools, prompts, models, subagents.
+        Dict with keys: tools, prompts (empty when it has none, left out when that can't be read),
+        models, subagents, and ``whole``: the names of the agents whose tools and hand-overs
+        these are all of.
     """
     result: Dict[str, Any] = {}
+    team = _team(agent)
 
     # Extract tools with full schemas. load_skill is excluded: it is an SDK
     # affordance this adapter attaches, not part of the agent's declared
     # contract — including it would make the manifest (and therefore the
     # version history) differ purely on whether the skill loader was on.
-    agent_tools = getattr(agent, "tools", None) or []
-    if agent_tools:
-        tools_list = []
-        for t in agent_tools:
-            name = getattr(t, "name", None) or str(t)
-            if name in _SKILL_TOOL_NAMES:
-                continue
-            tool_entry: Dict[str, Any] = {"name": name}
-            # FunctionTool carries params_json_schema; hosted tools carry none.
-            schema = getattr(t, "params_json_schema", None)
-            if schema:
-                tool_entry["schema"] = schema
-            tools_list.append(tool_entry)
-        if tools_list:
-            result["tools"] = tools_list
+    tools: Dict[str, Dict[str, Any]] = {}
+    for t in (tool for member in team for tool in getattr(member, "tools", None) or []):
+        name = getattr(t, "name", None) or str(t)
+        if name in _SKILL_TOOL_NAMES:
+            continue
+        if name == _ANY_HOSTED_SERVER:
+            name = tool_definition(getattr(t, "tool_config", None)).get("name") or name
+        tool_entry: Dict[str, Any] = {"name": name}
+        # FunctionTool carries a description and params_json_schema; hosted tools
+        # carry neither.
+        description = getattr(t, "description", None)
+        if isinstance(description, str) and description:
+            tool_entry["description"] = description
+        schema = getattr(t, "params_json_schema", None)
+        if schema:
+            tool_entry["schema"] = schema
+        tools.setdefault(name, tool_entry)
+    if tools:
+        result["tools"] = list(tools.values())
+    # An MCP server's tools aren't on the agent. A run's spans name them.
+    result["whole"] = [member.name for member in team if hasattr(member, "name") and not getattr(member, "mcp_servers", None)]
 
     # Extract instructions as prompt. An agent config's instructions is
     # its bound method; declare the saved prompt TEMPLATE (variables unfilled),
     # which is what the dashboard versions.
     instructions = getattr(agent, "instructions", None)
-    if callable(instructions):
-        owner = getattr(instructions, "__self__", None)
-        instructions = owner._template() if isinstance(owner, OpenAIAgentConfig) else None
-    if instructions and isinstance(instructions, str):
-        result["prompts"] = {"system": instructions}
+    owner = getattr(instructions, "__self__", None)
+    if isinstance(owner, OpenAIAgentConfig):
+        instructions = owner._template()
+    if isinstance(instructions, str) or (instructions is None and getattr(agent, "prompt", None) is None):
+        result["prompts"] = {"system": instructions} if instructions else {}
 
     model_name = _agent_model_name(agent)
     if model_name:
@@ -1059,13 +1122,10 @@ def _introspect_agent(agent: Any) -> Dict[str, Any]:
         }}
 
     # Extract handoffs as subagents
-    handoffs = getattr(agent, "handoffs", None) or []
-    if handoffs:
-        subagents = []
-        for h in handoffs:
-            h_name = getattr(h, "name", None) or getattr(h, "agent_name", str(h))
-            subagents.append({"name": h_name})
-        result["subagents"] = subagents
+    names = [getattr(h, "name", None) or getattr(h, "agent_name", str(h))
+             for member in team for h in getattr(member, "handoffs", None) or []]
+    if names:
+        result["subagents"] = [{"name": name} for name in dict.fromkeys(names)]
 
     return result
 
@@ -1268,9 +1328,12 @@ def instrument(
     # mirrored every org skill into the working directory is gone, and registry
     # skills reach disk only when a `decimalai skills` command runs. Folders that
     # command installed are never uploaded (that would copy a registry skill into
-    # your org).
+    # your org). Nor does a pull request's step upload any: it has the files of a
+    # change nobody has merged, and the agent it names is live.
+    from ._config import _is_manifest_only
+
     sync_job = None
-    if disk_sync and resolved_skills:
+    if disk_sync and resolved_skills and not _is_manifest_only():
         try:
             from ._config import _get_config
 
@@ -1530,6 +1593,8 @@ class OpenAIAgentConfig(AgentBinding):
         state = await self._prepare_run(context, agent, run_key)
         if state["text"] is None:
             state["text"] = self._compose(context, agent, run_key, state)
+            # For the run's record. Its steps don't say what was asked when the first call fails.
+            _record_run_rail(user_input=self._message(context, agent))
             self._warn_if_claude_replays_thinking(context, agent)
         return state["text"]
 
@@ -1709,6 +1774,9 @@ class OpenAIAgentConfig(AgentBinding):
         it. Read only. Without it the agent still runs, with its skills in the
         platform's fixed order, and this says so once.
         """
+        if _keeps_text_out(_current_run_key()):
+            # The run keeps its texts to itself: its skills are listed, not ranked on the message.
+            return None
         raw = getattr(context, "turn_input", _NO_TURN_INPUT)
         if raw is _NO_TURN_INPUT:
             self._warn_once(agent, (
@@ -1960,6 +2028,7 @@ def _declare(
     models: Optional[Dict[str, Dict[str, Any]]] = None,
     subagents: Optional[List[Dict[str, Any]]] = None,
     prompts: Optional[Dict[str, str]] = None,
+    whole: Iterable[str] = (),
     from_agent: bool = False,
 ) -> Dict[str, Any]:
     """Merge what one observation saw into the agent's running declaration.
@@ -1975,13 +2044,21 @@ def _declare(
     ``from_agent`` marks an observation taken off the ``Agent`` object
     itself — the author's declaration, as opposed to what a response
     happened to report.
+
+    ``whole`` names the agents whose tools and hand-overs this observation
+    has all of, and ``prompts`` is empty when there are none, None when it
+    can't say. The answer's ``shows`` is what that makes of the union, for
+    ``version_of()``: once everyone the conversation can go to has been
+    seen, a tool that isn't there doesn't exist.
     """
     with _manifest_lock:
         state = _declared.setdefault(
             agent_name,
             {"tools": {}, "models": {}, "subagents": {}, "prompts": {},
-             "models_declared": set()},
+             "models_declared": set(), "whole": set(), "shows_prompt": False},
         )
+        state["whole"].update(whole)
+        state["shows_prompt"] = state["shows_prompt"] or prompts is not None
         for tool in tools or ():
             name = tool.get("name")
             if not name:
@@ -1991,6 +2068,8 @@ def _declare(
             # schemas), but never the reverse.
             if len(tool) >= len(state["tools"].get(name, {})):
                 state["tools"][name] = tool
+        if any(name.startswith("mcp:") for name in state["tools"]):  # the agent said which servers
+            state["tools"].pop(_ANY_HOSTED_SERVER, None)
         for key, cfg in (models or {}).items():
             if not cfg:
                 continue
@@ -2014,7 +2093,9 @@ def _declare(
         for key, text in (prompts or {}).items():
             if text:
                 state["prompts"][key] = text
+        seen_all = bool(state["whole"]) and state["whole"].issuperset(state["subagents"])
         return {
+            "shows": (("tools", "subagents") if seen_all else ()) + (("prompt",) if state["shows_prompt"] else ()),
             "tools": list(state["tools"].values()) or None,
             "models": dict(state["models"]) or None,
             "subagents": list(state["subagents"].values()) or None,
@@ -2057,15 +2138,17 @@ def _adopt_existing_manifest(agent_name: str) -> Optional[str]:
     return None
 
 
-def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
-    """Register one snapshot, returning the manifest id (None on failure).
+def _register_snapshot(agent_name: str, snapshot: Any) -> str:
+    """Register one snapshot and return its manifest id.
+
+    When the platform refuses, the id is the one a trace of this version carries
+    until it is stored (`_config.version_refused`).
 
     Dedup is keyed by (agent, hash). ``ManifestTracker`` is a single slot
     and the hash it stores does NOT include the agent name, so two agents
     with the same structure in one process deduped against each other and
     the second one's traces came back with no manifest at all.
     """
-    global _manifest_id
     from . import _config
 
     with _manifest_lock:
@@ -2095,17 +2178,8 @@ def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
                 agent_name, type(exc).__name__, str(exc)[:200],
             )
             logger.debug("Manifest registration for %s failed", agent_name, exc_info=True)
-            # Hand the send side something to retry WITH. Returning None here ships the
-            # trace with no manifest_id, which a strict backend answers 400
-            # "manifest_id is required" — the trace is lost. The attempt above runs on
-            # the caller's thread in front of the user's agent and cannot outlast a
-            # no-available-instance window, so the retry belongs on the sender.
-            _pending_manifests[agent_name] = (snapshot, exc)
-            return None
-        _manifest_ids[agent_name] = manifest_id
-        _manifest_hashes[agent_name] = snapshot.manifest_hash
-        _pending_manifests.pop(agent_name, None)
-        _manifest_id = manifest_id
+            return _config.version_refused(snapshot, exc, _remember_version)
+        _remember_version(snapshot, manifest_id)
         logger.info(
             "Registered manifest %s for %s (hash=%s, components=%d)",
             manifest_id,
@@ -2136,17 +2210,11 @@ def _register_manifest_from_agent(
             models=data.get("models"),
             subagents=data.get("subagents"),
             prompts=data.get("prompts"),
+            whole=data["whole"],
             from_agent=True,
         )
 
-        snapshot = extract_from_config(
-            agent_name=resolved_name,
-            tools=declared["tools"],
-            prompts=declared["prompts"],
-            models=declared["models"],
-            subagents=declared["subagents"],
-            skills=skills,
-        )
+        snapshot = _config.version_of(resolved_name, **declared, skills=skills)
         _register_snapshot(resolved_name, snapshot)
     except Exception:
         logger.warning("Failed to register manifest from Agent introspection", exc_info=True)
@@ -2174,6 +2242,11 @@ class _TraceAccumulator:
         self.spans: List[TraceSpan] = []
         self.llm_calls: List[LlmCallRecord] = []
         self.agent_name: Optional[str] = None
+        # Span id -> (its parent's id, its type), noted as each one starts.
+        self.within: Dict[Any, Tuple[Any, Optional[str]]] = {}
+        # Whether the run's settings keep its texts out of traces; None when they weren't found.
+        self.keeps_text_out: Optional[bool] = None
+        self.textless_step = False
         self.user_input_preview: Optional[str] = None
         self.final_output_preview: Optional[str] = None
         self.final_output: Optional[str] = None
@@ -2183,6 +2256,7 @@ class _TraceAccumulator:
         self.seen_tools: Dict[str, Dict[str, Any]] = {}  # name -> {name, ...}
         self.seen_model: Optional[Dict[str, Any]] = None
         self.seen_handoffs: List[str] = []
+        self.seen_agents: List[str] = []  # those the conversation went to
         self.seen_guardrails: List[str] = []
         self.active_skills: Dict[str, Optional[str]] = {}
         # SkillRouter: routing decision that surfaced the skills for this
@@ -2220,9 +2294,25 @@ class _TraceAccumulator:
         # `running`: requested, outcome unseen.
         self.open_tool_calls: List[Tuple[ToolCallRecord, Set[str], str]] = []
 
+    def is_a_helpers(self, span: Any) -> bool:
+        """Whether this step is another agent's, one that the run's own agent asks on the way: an agent
+        behind a guardrail, or offered as a tool. Its name, model, tools, answer and failures aren't the run's.
+
+        An agent the conversation is handed over to is no such case: it goes on in the first one's place.
+        """
+        step, in_a_tool = getattr(span, "parent_id", None), False
+        for _ in range(1000):
+            step, kind = self.within.get(step, (None, None))
+            if kind == "guardrail" or (kind == "agent" and in_a_tool):
+                return True
+            in_a_tool = in_a_tool or kind == "function"
+            if step is None:
+                return False
+        return False
+
     @property
     def live_agent(self) -> Any:
-        """The `agents.Agent` object this run is executing, if we saw it.
+        """The `agents.Agent` object this run was given to, if we saw it.
 
         Recorded by an agent config's instructions, which the runner
         calls on every turn — including turns that go on to fail. It is the
@@ -2230,8 +2320,8 @@ class _TraceAccumulator:
         whose spans carry neither.
         """
         with _run_rails_lock:
-            rail = _run_rails.get(self.trace_id)
-            return rail.get("agent") if rail else None
+            seen = (_run_rails.get(self.trace_id) or {}).get("agents") or {}
+            return seen.get(self.agent_name) if self.agent_name else next(iter(seen.values()), None)
 
     @property
     def declared_model_name(self) -> Optional[str]:
@@ -2302,6 +2392,7 @@ class DecimalTracingProcessor:
 
         acc = _TraceAccumulator(trace_id=trace_id, trace_name=trace_name)
         acc.started_at = datetime.now(timezone.utc)
+        acc.keeps_text_out = _settings_keep_text_out()
 
         with self._lock:
             self._traces[trace_id] = acc
@@ -2322,9 +2413,26 @@ class DecimalTracingProcessor:
         self._send_trace(acc)
 
     def on_span_start(self, span: Any) -> None:
-        """Called when a new span begins — we just note the start time."""
-        # Most data is available at span end, so this is a lightweight hook.
-        pass
+        """Called when a new span begins. Notes what is part of what, and which agent the run was given to.
+
+        The rest is read as each span ends. By then it is too late for these two: what a run asks on
+        the way ends before the run does.
+        """
+        with self._lock:
+            acc = self._traces.get(getattr(span, "trace_id", None))
+        if acc is None:
+            return
+        span_data = getattr(span, "span_data", None)
+        kind = getattr(span_data, "type", None)
+        acc.within[getattr(span, "span_id", None)] = (getattr(span, "parent_id", None), kind)
+        if kind == "agent":
+            if acc.agent_name is None:
+                acc.agent_name = getattr(span_data, "name", None)
+            # A trace the program opened itself has no settings; the runs in it do. One that
+            # keeps its texts out keeps out the trace's.
+            keeps = _settings_keep_text_out()
+            if keeps is not None:
+                acc.keeps_text_out = bool(acc.keeps_text_out) or keeps
 
     def on_span_end(self, span: Any) -> None:
         """Called when a span completes — extract data based on span type."""
@@ -2341,7 +2449,8 @@ class DecimalTracingProcessor:
         span_data = getattr(span, "span_data", None)
         span_type = getattr(span_data, "type", None) if span_data else None
 
-        self._note_span_error(span, span_type, acc)
+        if not acc.is_a_helpers(span):
+            self._note_span_error(span, span_type, acc)
 
         if span_type == "generation":
             self._handle_generation(span, span_data, acc)
@@ -2378,7 +2487,8 @@ class DecimalTracingProcessor:
           error string by the SDK's default tool-error handler, and the agent
           routinely recovers and answers. The tool's own span and
           ``ToolCallRecord`` still carry ERROR (``_handle_function``); the run
-          does not.
+          does not. Nor for the steps of an agent offered as a tool. When the
+          failure does end the run, the agent's own span says so.
         * ``custom`` — ``custom_span(...).set_error()`` is the caller's own
           annotation, with the caller's own meaning. Reading it as "the run
           failed" would put this adapter's interpretation on their span.
@@ -2433,8 +2543,9 @@ class DecimalTracingProcessor:
         model_config = getattr(span_data, "model_config", None) or {}
         usage = getattr(span_data, "usage", None) or {}
 
+        own = not acc.is_a_helpers(span)
         # Accumulate model info for manifest auto-detection
-        if model and acc.seen_model is None:
+        if own and model and acc.seen_model is None:
             acc.seen_model = {
                 "provider": _infer_provider(model),
                 "model": model,
@@ -2445,8 +2556,12 @@ class DecimalTracingProcessor:
         # Extract input/output
         raw_input = getattr(span_data, "input", None)
         raw_output = getattr(span_data, "output", None)
+        if raw_input is None and raw_output is None and not getattr(span, "error", None):
+            acc.textless_step = True
 
-        _note_user_input(acc, raw_input)
+        if own:
+            _note_user_input(acc, raw_input)
+            _note_final_output(acc, "".join(map(_item_text, raw_output)) if isinstance(raw_output, (list, tuple)) else None)
 
         # Convert input to rendered_input format
         rendered_input = None
@@ -2627,8 +2742,9 @@ class DecimalTracingProcessor:
 
         agent_span_name = getattr(span_data, "name", "agent")
 
-        # Auto-detect agent name from the first (root-ish) agent span
-        if acc.agent_name is None and agent_span_name:
+        own = not acc.is_a_helpers(span)
+        # The agent the run was given to, when no span told as it started
+        if own and acc.agent_name is None and agent_span_name:
             acc.agent_name = agent_span_name
 
         span_error = getattr(span, "error", None)
@@ -2641,7 +2757,9 @@ class DecimalTracingProcessor:
         # tool set — and therefore the manifest version — depend on whether
         # the skill loader happened to be on.
         span_tools = getattr(span_data, "tools", None) or []
-        for tool_name in span_tools:
+        if own and getattr(span_data, "tools", None) is not None:  # set once the runner has listed them
+            acc.seen_agents.append(agent_span_name)
+        for tool_name in span_tools if own else ():
             name_str = str(tool_name)
             if name_str in _SKILL_TOOL_NAMES:
                 continue
@@ -2650,7 +2768,7 @@ class DecimalTracingProcessor:
 
         # Accumulate handoffs as subagent references
         span_handoffs = getattr(span_data, "handoffs", None) or []
-        for h in span_handoffs:
+        for h in span_handoffs if own else ():
             h_name = str(h)
             if h_name not in acc.seen_handoffs:
                 acc.seen_handoffs.append(h_name)
@@ -2686,6 +2804,8 @@ class DecimalTracingProcessor:
         ended_at = _parse_iso(getattr(span, "ended_at", None))
 
         response_obj = getattr(span_data, "response", None)
+        if response_obj is None and getattr(span_data, "input", None) is None and not getattr(span, "error", None):
+            acc.textless_step = True
         response_id = None
         model = None
         input_tokens = None
@@ -2719,8 +2839,9 @@ class DecimalTracingProcessor:
                 output_tokens = _out if isinstance(_out, int) else None
                 cache_read_tokens = _span_usage_cached_tokens(usage_dict)
 
+        own = not acc.is_a_helpers(span)
         # Accumulate model info for manifest auto-detection
-        if model and acc.seen_model is None:
+        if own and model and acc.seen_model is None:
             acc.seen_model = {
                 "provider": _infer_provider(model),
                 "model": model,
@@ -2729,8 +2850,10 @@ class DecimalTracingProcessor:
             }
 
         raw_input = getattr(span_data, "input", None)
-        _note_user_input(acc, raw_input)
         output_text = _response_output_text(response_obj) if response_obj else None
+        if own:
+            _note_user_input(acc, raw_input)
+            _note_final_output(acc, output_text)
         # The tool calls the model asked for. A turn that calls a tool usually
         # has no text at all, so keeping only text recorded the turn that
         # decided to call `load_skill` as one that said nothing and stopped.
@@ -2792,8 +2915,11 @@ class DecimalTracingProcessor:
         # errors included. Fall back to the model the agent declared;
         # if even that is unknown, keep the error on the span and skip
         # the record rather than poison the trace with it.
+        # A run that keeps its texts out of traces shows its token counts and no
+        # Response: the same fallback names its model.
+        answered = response_obj is not None or input_tokens is not None
         call_model = model or acc.declared_model_name
-        if response_obj is not None or (span_error and call_model):
+        if response_obj is not None or ((span_error or answered) and call_model):
             call = LlmCallRecord(
                 id=uuid4(),
                 span_id=parent_id,
@@ -2821,7 +2947,7 @@ class DecimalTracingProcessor:
         trace_span = TraceSpan(
             id=span_id,
             parent_span_id=parent_id,
-            span_type=SpanType.LLM if response_obj is not None or span_error else SpanType.OTHER,
+            span_type=SpanType.LLM if answered or span_error else SpanType.OTHER,
             name=f"response:{model}" if model else "response",
             status=status,
             started_at=started_at,
@@ -2831,15 +2957,6 @@ class DecimalTracingProcessor:
             attributes={"response_id": response_id} if response_id else {},
         )
         acc.spans.append(trace_span)
-
-        # Capture final output from the response — the extracted text, not the
-        # ResponseOutputMessage repr. Text-less turns (pure tool calls) don't
-        # overwrite a preview captured from an earlier turn. The whole answer
-        # goes with it: the 200-character preview is all evals and the
-        # platform's judges used to see.
-        if output_text:
-            acc.final_output_preview = _preview(output_text)
-            acc.final_output = _preview(output_text, FINAL_OUTPUT_MAX_CHARS)
 
     def _handle_handoff(
         self, span: Any, span_data: Any, acc: _TraceAccumulator
@@ -3107,7 +3224,7 @@ class DecimalTracingProcessor:
             id=uuid4(),
             agent_name=agent_name,
             status=acc.status,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=acc.started_at or ended_at,
             ended_at=ended_at,
             user_input_preview=acc.user_input_preview or _preview(run_rail.get("user_input")),
@@ -3128,6 +3245,12 @@ class DecimalTracingProcessor:
                 acc.skills_delivered_versions, names=acc.skills_delivered,
             ),
         )
+
+        keeps = acc.keeps_text_out
+        if keeps is None:
+            # Answered steps without a question or an answer: the texts were kept out of them.
+            keeps = _default_keeps_text_out() or acc.textless_step
+        trace._keeps_text_out = keeps
 
         # What the sandbox's own Skills capability listed and loaded on this run, with
         # the version of the copy the model read (see `_observe_sandbox_load`).
@@ -3244,6 +3367,7 @@ class DecimalTracingProcessor:
                     models=data.get("models"),
                     subagents=data.get("subagents"),
                     prompts=data.get("prompts"),
+                    whole=data["whole"],
                     from_agent=True,
                 )
             except Exception:
@@ -3254,11 +3378,12 @@ class DecimalTracingProcessor:
             tools=list(acc.seen_tools.values()) or None,
             models={"default": acc.seen_model} if acc.seen_model else None,
             subagents=[{"name": h} for h in acc.seen_handoffs] or None,
+            whole=acc.seen_agents,
         )
 
         # Structural identity is tools + models (MANIFEST_VERSIONING §2.5);
         # a declaration with neither says nothing about the agent's contract.
-        if not declared["tools"] and not declared["models"]:
+        if not declared["tools"] and not declared["models"] and not _config.declared(agent_name):
             existing = _manifest_ids.get(agent_name)
             if existing:
                 return existing
@@ -3282,20 +3407,8 @@ class DecimalTracingProcessor:
                 agent_name,
             )
 
-        snapshot = extract_from_config(
-            agent_name=agent_name,
-            tools=declared["tools"],
-            prompts=declared["prompts"],
-            models=declared["models"],
-            subagents=declared["subagents"],
-            skills=self._skills_registry or None,
-        )
-        registered = _register_snapshot(agent_name, snapshot)
-        if registered:
-            return registered
-        # Registration failed (network blip, auth). Fall back to the last
-        # id we held for this agent so a hiccup doesn't drop the trace too.
-        return _manifest_ids.get(agent_name) or snapshot.id
+        snapshot = _config.version_of(agent_name, **declared, skills=self._skills_registry or None)
+        return _register_snapshot(agent_name, snapshot)
 
 
 # ── Utilities ──────────────────────────────────────────────
@@ -3306,14 +3419,7 @@ def _submit_trace(trace: RunTrace) -> None:
     from . import _config
 
     try:
-        client = _config._get_client()
-        _agent = trace.agent_name
-        if _agent in _pending_manifests:
-            _config.submit_trace_pending_manifest(
-                client, trace, lambda: _reregister_refused(_agent)
-            )
-        else:
-            _config._sender.submit(client.ingest_trace, trace)
+        _config.submit_trace(_config._get_client(), trace)
         logger.debug(
             "Queued trace %s (%d spans, %d llm_calls, %d active_skills, manifest=%s) for agent %s",
             trace.id,

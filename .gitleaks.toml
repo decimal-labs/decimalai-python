@@ -1,0 +1,12 @@
+# gitleaks config — decimalai-python
+# The scan reads the whole history, so a false positive stays one after its line is gone. Each entry names one
+# commit, one file and one string, with why, and all three have to match: nothing else is let through.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "A made-up value: the test checks that a client's repr, key included, never reaches a manifest"
+condition = "AND"
+commits = ["60f216d718a076fd7ccd803ce0e495c3044ebaaa"]
+paths = ['''^tests/test_a_version_records_the_agent\.py$''']
+regexes = ['''7f3a91''']

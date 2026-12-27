@@ -16,7 +16,7 @@ from uuid import UUID
 
 import httpx
 
-from ._config import sdk_headers
+from ._config import checked_key, sdk_headers
 from ._responses import (
     AgentListResponse,
     CreateAgentResponse,
@@ -216,11 +216,12 @@ def _warn_if_strict_manifest_missing(payload_has_manifest: bool) -> None:
     )
 
 
-def _outgoing_trace(payload: Any) -> Any:
-    """A trace payload as it is sent: without its text under ``init(send_text=False)``."""
+def _outgoing_trace(payload: Any, trace: Any = None) -> Any:
+    """A trace payload as it is sent: without its text under ``init(send_text=False)``, or when
+    the run's own settings keep it out of traces."""
     from ._config import _sends_text
 
-    if _sends_text():
+    if _sends_text() and not getattr(trace, "_keeps_text_out", False):
         return payload
     from ._text_free import trace_without_text
 
@@ -340,6 +341,24 @@ class DecimalQuotaExceededError(Exception):
         ))
 
 
+def refused_fields(body: Any) -> List[str]:
+    """What a refused request had wrong, as "limit: Input should be …": the platform's
+    ``detail`` only says "Request validation failed" and lists the fields beside it."""
+    details = body.get("details") if isinstance(body, dict) else None
+    errors = details.get("errors") if isinstance(details, dict) else None
+    said = []
+    for error in errors if isinstance(errors, list) else []:
+        message = error.get("message") if isinstance(error, dict) else None
+        if not isinstance(message, str) or not message:
+            continue
+        field = str(error.get("field") or "")
+        for where in ("query.", "body.", "path."):
+            field = field[len(where):] if field.startswith(where) else field
+        message = message[len("Value error, "):] if message.startswith("Value error, ") else message
+        said.append(f"{field}: {message}"[:300] if field else message[:300])
+    return said[:5]
+
+
 class DecimalAPIError(httpx.HTTPStatusError):
     """An HTTP error from the Decimal platform, enriched with the server's message.
 
@@ -392,7 +411,8 @@ class DecimalAPIError(httpx.HTTPStatusError):
         if reason:
             parts[0] += f" {reason}"
         if self.server_detail:
-            parts.append(str(self.server_detail))
+            wrong = refused_fields(body)
+            parts.append(str(self.server_detail) + (f": {'; '.join(wrong)}" if wrong else ""))
         else:
             # Fall back to the response text so something is always surfaced.
             text = (response.text or "").strip()
@@ -406,6 +426,12 @@ class DecimalAPIError(httpx.HTTPStatusError):
             suffix.append(f"request_id={self.request_id}")
         if suffix:
             message += f" ({', '.join(suffix)})"
+        if self.status_code == 401:
+            # The program usually holds two keys, and "Invalid API key" fits both.
+            message += (
+                "\nThis is your DecimalAI key (DECIMAL_API_KEY), not your model provider's. Copy it again, or make a "
+                "new one, at https://app.decimal.ai/settings (Settings → API keys)."
+            )
 
         super().__init__(message, request=response.request, response=response)
 
@@ -494,6 +520,8 @@ class DecimalAIClient:
         base_url: str = "https://api.decimal.ai",
         timeout: float = 30.0,
     ):
+        if isinstance(api_key, str):
+            api_key = checked_key(api_key)
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
 
@@ -674,8 +702,9 @@ class DecimalAIClient:
                 raise DecimalRateLimitError(
                     retry_after=retry_after,
                     message=(
-                        f"Rate limit exceeded after {attempt} retries. "
-                        f"Server says retry after {retry_after}s."
+                        # Its own reason: "Too many failed authentication attempts" is a mistyped key, not a busy agent.
+                        f"{DecimalAPIError(resp).server_detail or 'Rate limit exceeded'} "
+                        f"(after {attempt} retries; the server says to wait {retry_after:g} s)"
                     ),
                 )
 
@@ -755,7 +784,7 @@ class DecimalAIClient:
             skipped: IngestionSkipped = {"status": "skipped", "reason": "manifest_only_mode"}
             return skipped
         payload = _outgoing_trace(_with_skill_identity(
-            _scrub_surrogates(trace.model_dump(mode="json")), _skill_index()))
+            _scrub_surrogates(trace.model_dump(mode="json")), _skill_index()), trace)
         try:
             from .evidence import observe_trace
             observe_trace(self, trace)
@@ -766,6 +795,8 @@ class DecimalAIClient:
             "POST", "/api/v1/traces", json=payload, idempotent=True
         )
         logger.debug("Ingested trace %s", trace.id)
+        from . import _config
+        _config.delivered_runs[trace.agent_name] = str(trace.id)
         return cast(IngestionResult, resp.json())
 
     def ingest_traces_batch(self, traces: List[RunTrace]) -> IngestionResult:
@@ -783,7 +814,7 @@ class DecimalAIClient:
             return skipped
         index = _skill_index()
         payload = [
-            _outgoing_trace(_with_skill_identity(_scrub_surrogates(t.model_dump(mode="json")), index))
+            _outgoing_trace(_with_skill_identity(_scrub_surrogates(t.model_dump(mode="json")), index), t)
             for t in traces
         ]
         try:

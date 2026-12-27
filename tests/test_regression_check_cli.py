@@ -172,6 +172,15 @@ class TestRenderTerminal:
         assert "Training-data policy" not in out
 
 
+    def test_one_trace_is_one_trace(self, capsys):
+        counts = {"high_risk_count": 1, "medium_risk_count": 1, "low_risk_count": 1}
+        _render_regression_terminal({"verdict": "high_risk", "total_traces_analyzed": 9, **counts}, "support", 30, "https://api.decimal.ai")
+        one = capsys.readouterr().out
+        assert "1 trace will break" in one and "1 trace may behave differently" in one and "1 trace affected with low risk" in one
+        _render_regression_terminal({"verdict": "no_change"}, "support", 30, "https://api.decimal.ai")
+        assert "0 traces will break" in capsys.readouterr().out
+
+
 class TestRenderGithubAnnotations:
     """GitHub Actions annotations format: ::level title=...::message."""
 

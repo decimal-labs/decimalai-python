@@ -640,6 +640,17 @@ class TestDeliveredNamesRail:
         assert consume_last_offered_names() == []
         assert consume_last_delivered_names() == []
 
+    def test_an_agent_without_skills_gets_no_table_heading(self):
+        # What the platform answers for an agent with no skills. Handing it on told the model of every framework
+        # about "Available Skills" it had none of.
+        router = self._router()
+        none = {"prompt_fragment": "## Available Skills\n\n| Skill | Description |\n|-------|-------------|",
+                "stable_menu": "", "routing_id": "rt_1", "skills": []}
+        with patch.object(router, "smart_route", return_value=none):
+            assert router.build_prompt_fragment(query="q") == ("", "rt_1")
+            assert router.build_prompt_parts(query="q") == ("", "", "rt_1")
+            assert router.build_prompt_parts(query="q") == ("", "", "rt_1")   # and from the 30-second copy
+
     def test_cache_hit_with_empty_rails_clears_stale_names(self):
         # Same leak via the cache-hit path: a cached no-body result must
         # CLEAR stale unconsumed names, not leave them in place.

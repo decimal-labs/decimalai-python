@@ -22,6 +22,7 @@ Custom path (per-call control)::
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -30,6 +31,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 from uuid import UUID, uuid4
 
+from ._error_message import exception_message
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 
 # The one module-level framework import in this file, and it is deliberate: a base
@@ -45,11 +47,15 @@ from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 # in the callback manager, and traces are byte-identical either way.
 try:  # pragma: no cover - import shape depends on the installed extras
     from langchain_core.callbacks import BaseCallbackHandler as _CallbackBase
+    from langchain_core.messages import BaseMessage as _Message
 except Exception:  # noqa: BLE001 - any import failure means "not installed"
     _CallbackBase = object  # type: ignore[assignment,misc]
+    _Message = type("_Message", (), {})  # type: ignore[assignment,misc]
 
 from ._usage import anthropic_cache_split
 from .integrations._lc_compat import (
+    declared_model,
+    declared_tools_and_output,
     extract_cache_usage,
     extract_message_content,
     extract_model_name,
@@ -57,11 +63,24 @@ from .integrations._lc_compat import (
     extract_provider,
     extract_token_usage,
     extract_tool_call_names,
+    extract_tool_calls,
     normalize_role,
 )
-from .schema.common import FinishReason, SpanType, Status
-from .schema.manifest import ManifestTracker, extract_from_config
-from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
+from .schema.common import FinishReason, SpanType, Status, source_of_a_run
+from .schema.manifest import (
+    OWN_TOOLS,
+    ManifestTracker,
+    add_tools,
+    known_agent,
+)
+from .schema.trace import (
+    FINAL_OUTPUT_MAX_CHARS,
+    LlmCallRecord,
+    RunTrace,
+    ToolCallRecord,
+    TraceSpan,
+    chat_tool_call,
+)
 
 logger = logging.getLogger("decimalai.langchain")
 
@@ -105,20 +124,12 @@ _installed = False
 # Global manifest state — shared across all handler instances
 _manifest_tracker = ManifestTracker()
 _manifest_id: Optional[str] = None  # Most recent successful registration
-# Agents whose id in `_manifest_ids` is the snapshot's LOCAL id because the
-# platform refused the registration — see `_register_snapshot`. Such an id is
-# stamped on the trace that is about to ship (so `export_status()` can name
-# the registration failure as the cause of the 400 that follows) but it is
-# NOT a registration: nothing that decides "already registered" may read it
-# as one, or a single refused POST silences this agent for the whole process.
+# Agents whose id in `_manifest_ids` is a LOCAL one because the platform refused
+# the version (`_config.version_refused`). It is NOT a registration: nothing that
+# decides "already registered" may read it as one, or a single refused POST
+# silences this agent for the whole process.
 _unregistered_agents: set = set()
-# The snapshot whose registration was refused, and the exception that refused
-# it, kept per agent so the BACKGROUND sender can re-attempt the registration
-# before it ships the trace. Without them the send side has nothing to retry
-# WITH, which is why the trace went out under the local id and 400ed.
-_pending_snapshots: Dict[str, Any] = {}
-_last_registration_error: Dict[str, BaseException] = {}
-_manifest_lock = threading.Lock()  # Thread safety for manifest registration
+_manifest_lock = threading.RLock()  # Thread safety for manifest registration
 
 # Per-AGENT manifest state. `_manifest_id` alone is a single process-global
 # slot, and `_manifest_tracker` a single hash slot whose hash does NOT
@@ -130,6 +141,7 @@ _manifest_lock = threading.Lock()  # Thread safety for manifest registration
 _manifest_ids: Dict[str, str] = {}
 _manifest_hashes: Dict[str, str] = {}
 _explicit_manifest_config: Optional[Dict[str, Any]] = None  # From instrument() kwargs
+_seen_agents: Dict[str, "_SeenAgent"] = {}  # what each agent's runs have shown, see `_made_of`
 # Agent names we have already asked the platform about on the
 # "nothing to declare" path (see `_adopt_active_manifest`). One probe per
 # agent per process, hit or miss.
@@ -265,9 +277,114 @@ def _forget_manifests_if_tracker_reset() -> None:
     if _manifest_tracker.last_hash is None and (_manifest_ids or _manifest_hashes):
         _manifest_ids.clear()
         _manifest_hashes.clear()
+        _seen_agents.clear()
         _unregistered_agents.clear()
-        _pending_snapshots.clear()
-        _last_registration_error.clear()
+
+
+class _SeenAgent:
+    """What an agent's runs in this process have shown of it, see `_made_of`."""
+
+    __slots__ = ("own_call", "own_step", "offered", "called", "model", "prompts", "output_contract")
+
+    def __init__(self) -> None:
+        self.own_call = -1  # how much the model call the rest is from is the agent's own
+        self.own_step = (0, "")  # and where in the graph it was made
+        self.offered: Dict[str, Dict[str, Any]] = {}
+        self.called: Dict[str, Dict[str, Any]] = {}
+        self.model: Optional[Dict[str, Any]] = None
+        self.prompts: Dict[str, str] = {}
+        self.output_contract: Optional[Dict[str, Any]] = None
+
+
+#: Where an agent asks its model when it is all there is: outside of a graph, in the step that ``create_agent``
+#: makes, and in that of ``create_react_agent``. Any other graph may have more steps that ask one.
+_ONLY_STEP = ("", "model", "agent")
+
+
+def _made_of(agent_name: str, state: "_RunState") -> tuple:
+    """This agent's (tools, prompts, model, answer format), as far as its runs in this process have shown them,
+    and which of those they have shown for good: one of these kinds that isn't there doesn't exist.
+
+    An agent has the tools its model is OFFERED. The ones a run happens to CALL are a
+    slice of them: recorded from those, an unchanged agent got another version, "tool
+    removed", each time a run called something else. So calls count only when no model
+    was offered anything, which is how a pipeline that calls its tools itself shows them.
+
+    No run shows everything. A graph offers different tools in different steps, so the
+    list only grows. And a run may ask the agent's model nothing at all: it fails before,
+    a step answers by itself, only a classifier or a sub-agent is asked. That says nothing
+    about the agent; what its other runs showed is not gone.
+
+    A graph can hold several agents, and a question goes to one or the other. The tools of
+    all add up. The model and the prompt are those of one, always the same whichever is
+    asked: the outermost, of those the first by name.
+    """
+    with _manifest_lock:
+        _forget_manifests_if_tracker_reset()
+        seen = known_agent(_seen_agents, agent_name, _SeenAgent)
+        add_tools(seen.called, {name: tool for name, tool in state.seen_tools.items() if name not in OWN_TOOLS})
+        step = (state.own_step.count("|"), state.own_step)
+        if state.own_call > seen.own_call:
+            seen.own_call, seen.own_step, seen.offered, seen.output_contract = state.own_call, step, {}, None
+        if state.own_call == seen.own_call:
+            add_tools(seen.offered, state.offered_tools)
+            if step < seen.own_step:
+                seen.own_step, seen.output_contract = step, None
+            if step == seen.own_step:
+                seen.model, seen.prompts = state.seen_model, dict(state.seen_prompts)
+                seen.output_contract = state.seen_output_contract or seen.output_contract
+        known = seen.own_call >= 4 or (seen.own_call >= 2 and seen.own_step[1] in _ONLY_STEP)  # see `_note_call`
+        shows = ("prompt", "output_schema", *(("tools",) if seen.offered else ())) if known else ()
+        return list((seen.offered or seen.called).values()), dict(seen.prompts), seen.model, seen.output_contract, shows
+
+
+def _is_inside_a_tool(state: "_RunState", run_id: Optional[UUID]) -> bool:
+    """Whether what runs under ``run_id`` runs inside a tool: a sub-agent the agent asks, not the agent.
+
+    A run that is itself a tool, an agent offered to others and tried alone, is no such case.
+    """
+    for _ in range(1000):
+        parent = state.member_ids.get(run_id) if run_id is not None else None
+        if parent is None:
+            return False
+        if run_id in state.tool_calls:
+            return True
+        run_id = parent
+    return False
+
+
+def _step_of(metadata: Optional[Dict[str, Any]]) -> str:
+    """Where in a graph a call is made, such as ``orders|model``. Empty outside of LangGraph."""
+    path = str((metadata or {}).get("langgraph_checkpoint_ns") or "")
+    return "|".join(step.partition(":")[0] for step in path.split("|"))
+
+
+#: The steps that ``create_agent`` makes of a middleware's hooks, and ``create_react_agent`` of its two.
+_HOOKS = (".before_agent", ".before_model", ".after_model", ".after_agent", "pre_model_hook", "post_model_hook")
+
+
+def _is_got_over(state: "_RunState", run_id: UUID) -> bool:
+    """Whether what failed as ``run_id`` leaves the agent's run standing: a tool, what one ran, or
+    what a middleware asked in a hook of its own. A failure that ends the run fails the steps above it too.
+    """
+    if _is_inside_a_tool(state, run_id):
+        return True
+    for _ in range(1000):
+        run_id = state.member_ids.get(run_id)
+        if run_id is None:
+            return False
+        if run_id in state.spans and state.spans[run_id].name.endswith(_HOOKS):
+            return True
+    return False
+
+
+def _asked_by_a_middleware(metadata: Optional[Dict[str, Any]]) -> bool:
+    """Whether a middleware asks this for itself: to sum up, to pick the tools, to check a question.
+
+    LangChain's own say so (``lc_source``), and what runs in a hook is made in the hook's step.
+    """
+    return bool((metadata or {}).get("lc_source")) or any(
+        step.endswith(_HOOKS) for step in _step_of(metadata).split("|"))
 
 
 # Same ladder as `generic._maybe_register_manifest`: registration runs on the
@@ -278,19 +395,18 @@ def _forget_manifests_if_tracker_reset() -> None:
 _REGISTER_BACKOFFS_S = (0.0, 0.1, 0.5)
 
 
-def _is_permanent_registration_failure(exc: BaseException) -> bool:
-    """401/403: the key is wrong or forbidden, and retrying cannot change that."""
-    status = getattr(getattr(exc, "response", None), "status_code", None)
-    if status in (401, 403):
-        return True
-    if status is not None:
-        return False
-    msg = str(exc)
-    return "401" in msg or "403" in msg
+def _remember_version(snapshot: Any, manifest_id: str) -> None:
+    """The platform stored this version: the agent's next run doesn't register it again."""
+    global _manifest_id
+
+    with _manifest_lock:
+        _manifest_ids[snapshot.agent_name] = _manifest_id = manifest_id
+        _manifest_hashes[snapshot.agent_name] = snapshot.manifest_hash
+        _unregistered_agents.discard(snapshot.agent_name)
 
 
-def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
-    """Register one agent's manifest snapshot, returning the id to stamp.
+def _register_snapshot(agent_name: str, snapshot: Any) -> str:
+    """Register one agent's manifest snapshot, returning the id its run carries.
 
     Dedup is keyed by (agent, hash), never by hash alone: two agents in one
     process routinely have the SAME structure (same model, same tools, a
@@ -322,9 +438,7 @@ def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
                 result = client.register_manifest(snapshot)
             except Exception as exc:
                 last_exc = exc
-                if _is_permanent_registration_failure(exc):
-                    break  # 401/403 will not come back to life; do not burn the budget.
-                if _retry_is_futile(exc):
+                if _config._is_final(exc) or _retry_is_futile(exc):
                     break  # The client already retried this, or no retry changes it.
                 continue
             manifest_id = _registered_manifest_id(result, snapshot)
@@ -347,71 +461,26 @@ def _register_snapshot(agent_name: str, snapshot: Any) -> Optional[str]:
             # stamped every later trace from this agent with an id the platform
             # never stored, and ingest answered "manifest_id does not exist" for
             # the life of the process. Measured on prod 2026-09-03: 9% of the
-            # fleet's trace POSTs were that 400. The other adapters roll back on
-            # failure (generic/adk/otel/llamaindex reset the tracker, the Claude
-            # Agent SDK adapter leaves the hash unset); this one did neither.
-            #
-            # The local id is still stamped on the trace about to ship — the
-            # platform's answer to it names the real cause, and
-            # `export_status().last_manifest_error` carries the exception —
-            # but it is recorded as UNREGISTERED, so the next trace from this
-            # agent re-attempts the registration.
+            # fleet's trace POSTs were that 400. So the hash goes, and the next
+            # trace from this agent re-attempts the registration; this one is
+            # held until the background sender gets its version stored.
             logger.warning(
-                "Failed to register manifest for %s after %d attempt(s); this trace "
-                "ships with a local id and the next trace retries. Last error: %s: %s",
+                "Failed to register manifest for %s after %d attempt(s); this trace is "
+                "held and retried in the background, and the next trace tries again. "
+                "Last error: %s: %s",
                 agent_name,
                 len(_REGISTER_BACKOFFS_S),
                 type(last_exc).__name__,
                 str(last_exc)[:200],
             )
-            if last_exc is not None:
-                try:
-                    _config._sender.record_manifest_error(last_exc)
-                except Exception:
-                    pass
-            manifest_id = str(snapshot.id)
-            _manifest_ids[agent_name] = manifest_id
+            manifest_id = _config.version_refused(snapshot, last_exc, _remember_version)
+            _manifest_ids[agent_name] = _manifest_id = manifest_id
             _manifest_hashes.pop(agent_name, None)
             _unregistered_agents.add(agent_name)
-            # Hand the send side something to retry WITH. `_auto_send` now
-            # holds the trace and re-runs this registration on the background
-            # thread rather than posting an id the platform never stored.
-            _pending_snapshots[agent_name] = snapshot
-            if last_exc is not None:
-                _last_registration_error[agent_name] = last_exc
-            _manifest_id = manifest_id
             return manifest_id
 
-        _manifest_ids[agent_name] = manifest_id
-        _manifest_hashes[agent_name] = snapshot.manifest_hash
-        _unregistered_agents.discard(agent_name)
-        _pending_snapshots.pop(agent_name, None)
-        _last_registration_error.pop(agent_name, None)
-        _manifest_id = manifest_id
+        _remember_version(snapshot, manifest_id)
         return manifest_id
-
-
-def _reregister_refused(agent_name: str) -> Optional[str]:
-    """Re-attempt one agent's REFUSED registration. Returns the stored id, or None.
-
-    Called from the background sender (see ``_config.submit_trace_pending_manifest``),
-    never from the caller's thread -- which is the whole point: the ladder in
-    ``_register_snapshot`` is 0.6 s because it runs at root-run end in front of
-    the user's agent, and 0.6 s cannot outlast a Cloud Run revision with no
-    available instance.
-    """
-    with _manifest_lock:
-        snapshot = _pending_snapshots.get(agent_name)
-        exc = _last_registration_error.get(agent_name)
-    if snapshot is None:
-        return None
-    if exc is not None and _is_permanent_registration_failure(exc):
-        return None  # 401/403 will not come back to life; do not burn the ladder.
-    _register_snapshot(agent_name, snapshot)
-    with _manifest_lock:
-        if agent_name in _unregistered_agents:
-            return None
-        return _manifest_ids.get(agent_name)
 
 
 def _adopt_active_manifest(agent_name: str) -> Optional[str]:
@@ -1140,11 +1209,15 @@ def instrument(
     _builtin_evals_enabled = builtin_evals
     _install_agent_name = agent_name
 
+    # A pull request's step (`manifest_only`) has the files of a change nobody has merged, and the
+    # agent it names is live: neither its evals nor its skills go to the platform from there.
+    from ._config import _is_manifest_only
+
     # Register SDK-defined evals with the platform so they appear in the UI
     # before any traces have been sent. User-supplied evals only — we exclude
     # `builtin=True` evaluators because those are platform-side concepts.
     user_evals = [e for e in _evals if not getattr(e, "builtin", False)]
-    if user_evals:
+    if user_evals and not _is_manifest_only():
         try:
             from ._config import _get_client, _sender
 
@@ -1184,7 +1257,7 @@ def instrument(
     # `decimalai skills` command runs. Folders that command installed are never
     # uploaded (that would copy a registry skill into your org).
     # disk_sync=False = platform is the sole source.
-    if disk_sync and _all_discovered:
+    if disk_sync and _all_discovered and not _is_manifest_only():
         try:
             from ._config import _get_config, _sender
 
@@ -1302,12 +1375,15 @@ class _RunState:
 
     __slots__ = (
         "root_run_id", "member_ids", "rail_scopes", "opened_at", "is_leaf_root",
-        "open_chains", "enclosing_trace_id", "agent_hint",
+        "open_chains", "enclosing_trace_id", "agent_hint", "manifest_id",
         "detected_agent_name", "trace_id", "spans", "llm_calls", "tool_calls",
         "tool_requests",
+        "tool_call_ids",
         "span_stack", "trace_started_at", "user_input_preview",
-        "final_output_preview", "seen_tools", "seen_model", "seen_prompts",
-        "seen_output_contract", "streaming_buffers", "active_skills",
+        "final_output_preview", "final_output", "error_message",
+        "seen_tools", "seen_model", "seen_prompts",
+        "seen_output_contract", "offered_tools", "own_call", "own_step", "config_template",
+        "streaming_buffers", "active_skills",
         "skills_offered_in_prompt", "skills_loaded_by_agent", "skills_delivered",
         "skills_delivered_versions",
         "routing_id",
@@ -1323,8 +1399,10 @@ class _RunState:
     ) -> None:
         self.root_run_id = root_run_id
         # Every run_id (root, nested chain, LLM call, tool) that belongs to
-        # this run, so the reverse `_root_of` index can be pruned on close.
-        self.member_ids: set[UUID] = {root_run_id} if root_run_id else set()
+        # this run, so the reverse `_root_of` index can be pruned on close, and
+        # the one each runs in (None for the root): spans leave out the
+        # wrappers of `_SKIP_CHAIN_TYPES`, this doesn't.
+        self.member_ids: Dict[UUID, Optional[UUID]] = {root_run_id: None} if root_run_id else {}
         # Router rail scopes this run owns that are NOT LangChain run ids: the
         # run key agent_config()'s middleware files its routing decision and
         # loads under. Recorded by `_capture_call_rails`, which runs inside the
@@ -1378,6 +1456,8 @@ class _RunState:
         # not. Absent means "unlinked, exactly as before": never a wrong parent.
         self.enclosing_trace_id: Optional[str] = None
         self.agent_hint: Optional[str] = None
+        # The version this run is filed under, once it has registered it.
+        self.manifest_id: Optional[str] = None
         # The name auto-detected from THIS run's root chain. Per-run because
         # the detection used to be written back onto `handler.agent_name`,
         # where it stuck for the life of the process: `instrument()` publishes
@@ -1398,15 +1478,26 @@ class _RunState:
         # llm_call id -> tool names that call asked for, in order. Used to
         # attach tool records across a graph's node boundary.
         self.tool_requests: Dict[UUID, List[str]] = {}
+        #: The model's own id for the call that each tool run answers, when it has one.
+        self.tool_call_ids: Dict[UUID, Optional[str]] = {}
         self.span_stack: List[UUID] = []
         self.trace_started_at: Optional[datetime] = None
         self.user_input_preview: Optional[str] = None
         self.final_output_preview: Optional[str] = None
+        self.final_output: Optional[str] = None  # the whole answer; the preview is its start
+        self.error_message: Optional[str] = None
         # Manifest auto-detection accumulators
         self.seen_tools: Dict[str, Dict[str, Any]] = {}  # name -> {schema, ...}
         self.seen_model: Optional[Dict[str, Any]] = None
         self.seen_prompts: Dict[str, str] = {}  # role -> text
         self.seen_output_contract: Optional[Dict[str, Any]] = None  # response_format
+        #: The tools the agent's model was offered, and how much the call they came
+        #: from is the agent's own: see `CallbackHandler._note_call`.
+        self.offered_tools: Dict[str, Dict[str, Any]] = {}
+        self.own_call: int = -1
+        self.own_step: str = ""
+        #: The saved prompt of the run's ``agent_config()``, as written.
+        self.config_template: Optional[str] = None
         self.streaming_buffers: Dict[UUID, List[str]] = {}  # token buffers
         # Skill activation tracking
         self.active_skills: Dict[str, Optional[str]] = {}
@@ -1476,6 +1567,18 @@ def _record_model_name(
     ids = serialized.get("id")
     cls = serialized.get("name") or (ids[-1] if isinstance(ids, list) and ids else None)
     return str(cls) if cls else "unknown"
+
+
+def _tool_inputs(input_str: Any, inputs: Any) -> Dict[str, Any]:
+    """What a tool was given, by the names of its inputs. ``input_str`` is only their Python text, and it was
+    recorded as an input called "input": Repair then found no field to rename. A tool that code calls can be
+    given anything, so a value with no JSON form is its text."""
+    if isinstance(inputs, dict):
+        try:
+            return json.loads(json.dumps(inputs, default=str), parse_constant=str)
+        except (TypeError, ValueError, RecursionError):  # a key that is no text, a value that holds itself
+            pass
+    return {"input": input_str} if isinstance(input_str, str) else {}
 
 
 def _tool_output_text(output: Any) -> str:
@@ -1643,7 +1746,7 @@ class CallbackHandler(_CallbackBase):
                 )
             self._runs[root_run_id] = state
             self._root_of[root_run_id] = root_run_id
-            state.member_ids.add(root_run_id)
+            state.member_ids[root_run_id] = None
             self._current = state
         if evicted is not None:
             # Same reasoning as `_reset_state`: an evicted run's trace is
@@ -1680,7 +1783,7 @@ class CallbackHandler(_CallbackBase):
                     state = self._runs.get(root)
                     if state is not None:
                         if run_id is not None and run_id not in state.member_ids:
-                            state.member_ids.add(run_id)
+                            state.member_ids[run_id] = parent_run_id
                             self._root_of[run_id] = root
                         return state
             return None
@@ -1697,7 +1800,7 @@ class CallbackHandler(_CallbackBase):
         "skills_delivered_versions",
     )
 
-    def _capture_call_rails(self, state: _RunState) -> None:
+    def _capture_call_rails(self, state: _RunState, parent_run_id: Optional[UUID] = None) -> None:
         """Attach the skills rails of the model call that is starting NOW.
 
         Called from `on_llm_start` / `on_chat_model_start`, which LangChain
@@ -1721,14 +1824,14 @@ class CallbackHandler(_CallbackBase):
             state.rail_scopes.add(call_scope)
 
         config_agent = _config_agent_ctx.get()
-        if isinstance(config_agent, dict) and config_agent.get("agent") and state.config_agent_name is None:
+        if (isinstance(config_agent, dict) and config_agent.get("agent") and state.config_agent_name is None
+                # A run is filed under the agent that started it: not under one it asks through a tool.
+                and not (state.own_call >= 2 and _is_inside_a_tool(state, parent_run_id))):
             state.config_agent_name = str(config_agent["agent"])
             state.config_prompt = config_agent.get("prompt")
-            template = config_agent.get("template")
-            if isinstance(template, str) and template and "system" not in state.seen_prompts:
-                # The saved prompt as written: the same on every run, where the text the
-                # model saw changes with each message's skill list and variables.
-                state.seen_prompts["system"] = template
+            # The saved prompt as written: the same on every run, where the text the
+            # model saw changes with each message's skill list and variables.
+            state.config_template = config_agent.get("template")
 
         routing_id = _routing_id_ctx.get()
         if routing_id and state.routing_id is None:
@@ -1904,6 +2007,12 @@ class CallbackHandler(_CallbackBase):
         # and close the run early.
         state.open_chains += 1
 
+        # The outermost step is the call that was made: what the run was asked, and when. Noise or
+        # not: in `llm | parser` the first step below it is given what the model answered.
+        if state.trace_started_at is None:
+            state.trace_started_at = datetime.now(timezone.utc)
+            state.user_input_preview = _given(inputs)
+
         self._observe_native_loader(state, name, inputs)
 
         # Skip noisy internal LangChain wrappers
@@ -1915,12 +2024,10 @@ class CallbackHandler(_CallbackBase):
 
         parent_id = parent_run_id if parent_run_id in state.spans else None
 
-        # Auto-detect span type
+        # Auto-detect span type. The step of a graph that runs the tools ("tools") isn't one
+        # itself: each call gets a step of its own from `on_tool_start`.
         span_type = SpanType.AGENT
-        name_lower = name.lower()
-        if "tool" in name_lower:
-            span_type = SpanType.TOOL
-        elif "prompt" in name_lower or "template" in name_lower:
+        if any(word in name.lower() for word in ("tool", "prompt", "template")):
             span_type = SpanType.OTHER
 
         span = TraceSpan(
@@ -1930,15 +2037,10 @@ class CallbackHandler(_CallbackBase):
             name=str(name),
             status=Status.RUNNING,
             started_at=datetime.now(timezone.utc),
-            input_preview=_preview(inputs),
+            input_preview=_given(inputs),
         )
         state.spans[span_id] = span
         state.span_stack.append(span_id)
-
-        # Capture first input as trace-level preview
-        if state.trace_started_at is None:
-            state.trace_started_at = span.started_at
-            state.user_input_preview = _preview(inputs)
 
         # Auto-detect agent_name from root chain if not explicitly set.
         # Recorded on the RUN, never written back onto `self.agent_name`:
@@ -1970,16 +2072,18 @@ class CallbackHandler(_CallbackBase):
             return
 
         span_id = run_id
+        output = _preview(_filled_in(outputs), FINAL_OUTPUT_MAX_CHARS)
         if span_id and span_id in state.spans:
             span = state.spans[span_id]
             span.status = Status.SUCCESS
             span.ended_at = datetime.now(timezone.utc)
-            span.output_preview = _preview(outputs)
+            span.output_preview = output[:_PREVIEW_MAX]
+        self._note_streamed_input(state, span_id, kwargs)
 
         if state.span_stack and state.span_stack[-1] == span_id:
             state.span_stack.pop()
 
-        state.final_output_preview = _preview(outputs)
+        state.final_output, state.final_output_preview = output, output[:_PREVIEW_MAX]
 
         # ── When is this run finished? ──
         #
@@ -2025,6 +2129,7 @@ class CallbackHandler(_CallbackBase):
             span.status = Status.ERROR
             span.ended_at = datetime.now(timezone.utc)
             span.output_preview = str(error)[:200]
+        self._note_streamed_input(state, span_id, kwargs)
 
         if state.span_stack and state.span_stack[-1] == span_id:
             state.span_stack.pop()
@@ -2037,7 +2142,21 @@ class CallbackHandler(_CallbackBase):
         # one that does not get one.
         state.open_chains = max(0, state.open_chains - 1)
         if parent_run_id is None or state.open_chains == 0:
+            # There is no answer. What was kept so far is the output of the last step that went well.
+            state.final_output = state.final_output_preview = None
+            state.error_message = exception_message(error)
             self._close_run(state)
+
+    @staticmethod
+    def _note_streamed_input(state: _RunState, run_id: Optional[UUID], ending: Dict[str, Any]) -> None:
+        """A streamed step says what it was given when it ends, as ``inputs``."""
+        if ending.get("inputs") is None:
+            return
+        given = _given(ending["inputs"])
+        if run_id in state.spans:
+            state.spans[run_id].input_preview = given
+        if run_id == state.root_run_id:
+            state.user_input_preview = given
 
     def _close_run(self, state: _RunState) -> None:
         """Retire one root run: stop routing callbacks to it, then send it."""
@@ -2170,6 +2289,42 @@ class CallbackHandler(_CallbackBase):
             state.streaming_buffers[run_id] = []
         state.streaming_buffers[run_id].append(token)
 
+    def _note_call(
+        self, state: _RunState, params: Dict[str, Any], serialized: Optional[Dict[str, Any]],
+        parent_run_id: Optional[UUID], options: Optional[Dict[str, Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Take from a model call what it says about the agent. False when it says nothing of its prompt.
+
+        One run can ask several models: a sub-agent's, asked through a tool; one that sorts
+        the question first; the one a middleware sums a long conversation up with. The
+        agent's own call is the one its ``agent_config()`` wraps, else the one outside of
+        any tool that offers tools. Of what a run holds, the closest to that counts.
+        """
+        tools, answer_format = declared_tools_and_output(params, options)
+        step, helps = _step_of(metadata), _asked_by_a_middleware(metadata)
+        outside = not helps and not _is_inside_a_tool(state, parent_run_id)
+        configured = not helps and state.config_agent_name is not None and (
+            (_config_agent_ctx.get() or {}).get("agent") == state.config_agent_name)
+        own_call = 4 * configured + 2 * outside + bool(tools)
+        around, _, name = step.rpartition("|")
+        if outside and name == "generate_structured_response" and around == state.own_step.rpartition("|")[0]:
+            # create_react_agent() asks for the answer's format in a step of its own.
+            state.seen_output_contract = answer_format
+            return False
+        if own_call < state.own_call:
+            return False
+        if own_call > state.own_call:
+            state.own_call, state.own_step = own_call, step
+            state.offered_tools, state.seen_model, state.seen_output_contract = {}, None, None
+            state.seen_prompts = {"system": state.config_template} if state.config_template else {}
+        state.offered_tools.update({tool["name"]: tool for tool in tools})
+        if step != state.own_step:
+            return False        # another agent of the same graph: only its tools add up
+        state.seen_model = state.seen_model or declared_model(params, serialized)
+        state.seen_output_contract = state.seen_output_contract or answer_format
+        return True
+
     def on_llm_start(
         self,
         serialized: Dict[str, Any],
@@ -2184,17 +2339,15 @@ class CallbackHandler(_CallbackBase):
         call_id = run_id or uuid4()
         params = invocation_params or {}
         state = self._state_for_leaf(call_id, parent_run_id)
-        self._capture_call_rails(state)
+        self._capture_call_rails(state, parent_run_id)
 
         rendered_input = [{"role": "user", "content": p} for p in prompts]
 
-        provider = extract_provider(params, serialized)
-        model_name = extract_model_name(params)
         call = LlmCallRecord(
             id=call_id,
             span_id=parent_run_id,
             agent_name=self._resolve_agent_name(parent_run_id, state),
-            provider=provider,
+            provider=extract_provider(params, serialized),
             model_name=_record_model_name(params, serialized),
             temperature=params.get("temperature"),
             max_output_tokens=params.get("max_tokens"),
@@ -2207,14 +2360,7 @@ class CallbackHandler(_CallbackBase):
         # A completion model is still a declared model. Only `on_chat_model_
         # start` used to record one, so a non-chat LLM produced an empty
         # manifest and every one of its traces 400'd on the manifest gate.
-        if model_name and not state.seen_model:
-            state.seen_model = {
-                "provider": provider or "unknown",
-                "model": model_name,
-                "temperature": params.get("temperature"),
-                "max_tokens": params.get("max_tokens"),
-                "top_p": params.get("top_p"),
-            }
+        self._note_call(state, params, serialized, parent_run_id, kwargs.get("options"), kwargs.get("metadata"))
 
     def on_chat_model_start(
         self,
@@ -2230,17 +2376,21 @@ class CallbackHandler(_CallbackBase):
         call_id = run_id or uuid4()
         params = invocation_params or {}
         state = self._state_for_leaf(call_id, parent_run_id)
-        self._capture_call_rails(state)
+        self._capture_call_rails(state, parent_run_id)
         if state.native_skills:
             self._observe_native_prompt(state, messages)
 
         rendered_input = []
         for msg_list in messages:
             for msg in msg_list:
-                rendered_input.append({
-                    "role": normalize_role(msg),
-                    "content": extract_message_content(msg),
-                })
+                entry = {"role": normalize_role(msg), "content": extract_message_content(msg)}
+                # A turn that only asked for a tool read as an empty message, and its result as nobody's.
+                asked = [chat_tool_call(str(tc["name"]), tc["args"], tc["id"]) for tc in extract_tool_calls(msg)]
+                if asked:
+                    entry["tool_calls"] = asked
+                if entry["role"] == "tool" and getattr(msg, "tool_call_id", None):
+                    entry["tool_call_id"] = str(msg.tool_call_id)
+                rendered_input.append(entry)
 
         call = LlmCallRecord(
             id=call_id,
@@ -2285,22 +2435,9 @@ class CallbackHandler(_CallbackBase):
 
         state.llm_calls[call_id] = call
 
-        # Auto-detect model and prompts for manifest
-        provider = extract_provider(params, serialized)
-        model_name = extract_model_name(params)
-        if model_name and not state.seen_model:
-            state.seen_model = {
-                "provider": provider or "unknown",
-                "model": model_name,
-                "temperature": params.get("temperature"),
-                "max_tokens": params.get("max_tokens"),
-                "top_p": params.get("top_p"),
-            }
-
-        # Capture structured output schema (response_format) as output_contract
-        resp_fmt = params.get("response_format")
-        if resp_fmt and isinstance(resp_fmt, dict) and not state.seen_output_contract:
-            state.seen_output_contract = resp_fmt
+        # Auto-detect the tools, model, answer format and prompts for the manifest
+        if not self._note_call(state, params, serialized, parent_run_id, kwargs.get("options"), kwargs.get("metadata")):
+            return
         # Capture system/human prompts from chat messages (auto-detection)
         # NOTE: This captures the RENDERED prompt, not the template.
         # If prompts include dynamic content (RAG chunks, dates, few-shot
@@ -2491,10 +2628,11 @@ class CallbackHandler(_CallbackBase):
         tool_call = ToolCallRecord(
             id=tool_id,
             tool_name=str(tool_name),
-            args={"input": input_str} if isinstance(input_str, str) else {},
+            args=_tool_inputs(input_str, kwargs.get("inputs")),
             status=Status.RUNNING,
         )
         state.tool_calls[tool_id] = tool_call
+        state.tool_call_ids[tool_id] = kwargs.get("tool_call_id")
 
         # Auto-detect tools for manifest.
         # Include `description` so that manifest diffs and tool-impact
@@ -2719,10 +2857,12 @@ class CallbackHandler(_CallbackBase):
         agent_name = self._agent_name_or_default(state)
 
         # Derive trace status from collected spans/LLM calls: if any errored,
-        # the run errored. on_chain_error/on_llm_error mark these ERROR.
+        # the run errored, unless the agent was told and went on.
+        # on_chain_error/on_llm_error mark these ERROR.
         trace_status = Status.SUCCESS
-        if any(s.status == Status.ERROR for s in state.spans.values()) or any(
-            lc.status == Status.ERROR for lc in state.llm_calls.values()
+        if any(
+            step.status == Status.ERROR and not _is_got_over(state, step_id)
+            for step_id, step in (*state.spans.items(), *state.llm_calls.items())
         ):
             trace_status = Status.ERROR
 
@@ -2734,19 +2874,20 @@ class CallbackHandler(_CallbackBase):
             # trace is the fallback, never an override.
             parent_trace_id=self.parent_trace_id or state.enclosing_trace_id,
             status=trace_status,
-            source_type="production",
+            source_type=source_of_a_run(),
             started_at=state.trace_started_at,
             ended_at=datetime.now(timezone.utc),
             user_input_preview=state.user_input_preview,
             final_output_preview=state.final_output_preview,
+            final_output=state.final_output or None,
+            error_message=state.error_message,
             spans=self._spans_with_prompt_record(state),
             llm_calls=list(state.llm_calls.values()),
             active_skills=active_skills_list,
-            # THIS agent's manifest. A single process-global slot stamped
-            # whichever agent registered most recently onto everybody's
-            # traces, so the manifest a trace pointed at could belong to a
-            # different agent entirely.
-            manifest_id=_manifest_ids.get(agent_name),
+            # The version THIS run registered. The agent's latest is only for a
+            # trace that isn't being sent: another run of the agent, on another
+            # model say, may have ended while this one was put together.
+            manifest_id=state.manifest_id or _manifest_ids.get(agent_name),
             # SkillRouter: the routing_id this run was actually given, so the
             # offered-vs-activated join can close on the right decision.
             routing_id=routing_id,
@@ -2847,7 +2988,15 @@ class CallbackHandler(_CallbackBase):
                     if (lc.started_at or _EPOCH) <= tool_started:
                         target = lc
             if target is not None and tc not in target.tool_calls:
-                target.tool_calls.append(tc)
+                # A middleware that tries a failed tool again runs it twice for one request of the
+                # model's: that is one call, with how it ended.
+                asked = state.tool_call_ids.get(tc.id)
+                before = [i for i, made in enumerate(target.tool_calls)
+                          if asked and state.tool_call_ids.get(made.id) == asked]
+                if before:
+                    target.tool_calls[before[0]] = tc
+                else:
+                    target.tool_calls.append(tc)
 
     def get_trace(self) -> RunTrace:
         """Build the trace and reset for the next invocation."""
@@ -2894,19 +3043,7 @@ class CallbackHandler(_CallbackBase):
                 except Exception:
                     logger.exception("Trace observer failed for %s", trace.id)
 
-            # Use background sender for non-blocking send. When THIS agent's
-            # registration was refused, `trace.manifest_id` is the snapshot's
-            # local id -- an id the platform never stored, which ingest answers
-            # 400 "manifest_id ... does not exist", losing the trace. Hold it
-            # instead: the sender re-registers on its own thread (where waiting
-            # is free) and stamps the real id before posting.
-            if trace.agent_name in _unregistered_agents:
-                agent = trace.agent_name
-                _config.submit_trace_pending_manifest(
-                    client, trace, lambda: _reregister_refused(agent)
-                )
-            else:
-                _config._sender.submit(client.ingest_trace, trace)
+            _config.submit_trace(client, trace)
             logger.debug(
                 "Queued trace %s (%d spans, %d llm_calls, %d eval_scores, manifest=%s)",
                 trace.id,
@@ -3052,7 +3189,9 @@ class CallbackHandler(_CallbackBase):
         # components hash to a per-agent constant, so repeat
         # registrations dedup onto the same v1 instead of minting
         # versions.
-        _register_snapshot(agent_name, extract_from_config(agent_name=agent_name))
+        from . import _config
+
+        _register_snapshot(agent_name, _config.version_of(agent_name))
 
     def _maybe_register_manifest(self, state: Optional[_RunState] = None) -> None:
         """Extract and register this RUN's manifest if not already done.
@@ -3075,18 +3214,18 @@ class CallbackHandler(_CallbackBase):
             prompts = _explicit_manifest_config.get("prompts")
             models = _explicit_manifest_config.get("models")
 
-        # Fall back to auto-detected values
-        if not tools and state.seen_tools:
-            tools = list(state.seen_tools.values())
-        if not prompts and state.seen_prompts:
-            prompts = dict(state.seen_prompts)
-        if not models and state.seen_model:
-            models = {"default": state.seen_model}
+        # Same label the trace ships under, or the manifest lands on a
+        # different agent than the traces that reference its manifest_id.
+        agent_name = self._agent_name_or_default(state)
 
-        # Include output contract if detected
-        output_contract = None
-        if state.seen_output_contract:
-            output_contract = state.seen_output_contract
+        # Fall back to auto-detected values
+        seen_tools, seen_prompts, seen_model, output_contract, shows = _made_of(agent_name, state)
+        if tools:
+            shows += ("tools",)
+        tools = tools or seen_tools
+        prompts = prompts or seen_prompts
+        if not models and seen_model:
+            models = {"default": seen_model}
 
         skills = (_explicit_manifest_config or {}).get("skills")
         subagents = self.subagents
@@ -3120,16 +3259,13 @@ class CallbackHandler(_CallbackBase):
         # The forward transition (placeholder → first real declaration) is
         # left as a real version bump: it says a model was declared where
         # none had been, which is true, and it deletes nothing.
-        # Same label the trace ships under, or the manifest lands on a
-        # different agent than the traces that reference its manifest_id.
-        agent_name = self._agent_name_or_default(state)
-
-        if not tools and not prompts and not models and not skills and not subagents:
+        if not (tools or prompts or models or skills or subagents or _config.declared(agent_name)):
             self._resolve_manifest_for_empty_run(agent_name)
             return
 
-        snapshot = extract_from_config(
-            agent_name=agent_name,
+        snapshot = _config.version_of(
+            agent_name,
+            shows=shows,
             tools=tools,
             prompts=prompts,
             models=models,
@@ -3139,7 +3275,7 @@ class CallbackHandler(_CallbackBase):
         )
 
         # Thread-safe, and keyed by (agent, hash) — see `_register_snapshot`.
-        _register_snapshot(agent_name, snapshot)
+        state.manifest_id = _register_snapshot(agent_name, snapshot)
 
     # ── Backwards compatibility ────────────────────────────
 
@@ -3250,7 +3386,30 @@ def _turn_tracing_on() -> None:
         logger.debug("could not turn LangChain tracing on (non-fatal)", exc_info=True)
 
 
-def _preview(obj: Any, max_len: int = 2000) -> str:
+#: Content blocks that hold a model's reasoning, not what it said: Anthropic's two,
+#: the OpenAI Responses API's (and langchain-core's own name for all), Bedrock's.
+_REASONING_BLOCKS = frozenset({"thinking", "redacted_thinking", "reasoning", "reasoning_content"})
+
+
+_PREVIEW_MAX = 2000
+
+
+def _given(inputs: Any) -> Optional[str]:
+    """What a step was given, as text. None at the start of a streamed one: it is told ``{"input": ""}``."""
+    if isinstance(inputs, dict) and list(inputs) == ["input"] and isinstance(inputs["input"], str) and not inputs["input"]:
+        return None
+    return _preview(inputs)
+
+
+def _filled_in(outputs: Any) -> Any:
+    """What an agent asked for a fixed format returned, when it ended on LangChain's own note about it."""
+    talk = outputs.get("messages") if isinstance(outputs, dict) else None
+    if talk and isinstance(talk, list) and getattr(talk[-1], "type", None) == "tool":
+        return outputs if outputs.get("structured_response") is None else outputs["structured_response"]
+    return outputs
+
+
+def _preview(obj: Any, max_len: int = _PREVIEW_MAX) -> str:
     """Create a JSON-friendly preview string from any LangChain object.
 
     Why this exists: prior versions used `str(obj)`, which for LangChain
@@ -3259,9 +3418,10 @@ def _preview(obj: Any, max_len: int = 2000) -> str:
     no way to pretty-print that because it's not valid JSON.
 
     Strategy:
-      1. If the value is a dict containing 'messages' (the typical
-         LangChain/LangGraph callback shape), extract the latest message's
-         content text — that's what the user actually wants to read.
+      1. If the value is a text, that. If it is a message, a list of them or a dict
+         containing 'messages' (the typical LangChain/LangGraph callback shape),
+         extract the latest message's content text — that's what the user actually
+         wants to read.
       2. Otherwise, try JSON serialization with a permissive default that
          coerces unknown objects via their ``dict()`` / ``__dict__`` / repr.
       3. As a last resort, fall back to ``str(obj)``.
@@ -3273,19 +3433,29 @@ def _preview(obj: Any, max_len: int = 2000) -> str:
 
     if obj is None:
         return ""
+    if isinstance(obj, str):  # what a chain of plain texts takes and gives
+        return obj[:max_len]
 
-    # Shape: {"messages": [...]} → return the latest message's readable content
-    if isinstance(obj, dict) and isinstance(obj.get("messages"), list) and obj["messages"]:
-        last = obj["messages"][-1]
+    # Shape: {"messages": [...]} → return the latest message's readable content. So for the
+    # messages a chain was given, and the one a model answered it with.
+    talk = obj.get("messages") if isinstance(obj, dict) else obj
+    last = talk[-1] if isinstance(talk, list) and talk else talk
+    if (isinstance(obj, dict) and talk) or isinstance(last, _Message):
+        # LangGraph takes a message as a (role, text) pair too, and as the text alone
+        if isinstance(last, (list, tuple)) and len(last) == 2 and isinstance(last[0], str):
+            last = last[1]
         # LangChain BaseMessage has .content; dict messages have ["content"]
-        content = getattr(last, "content", None)
+        content = last if isinstance(last, str) else getattr(last, "content", None)
         if content is None and isinstance(last, dict):
             content = last.get("content")
         if content is not None:
-            # If content is itself a list of content blocks (multimodal), join them
+            # A list of content blocks: the text first, then the rest. A thinking model's
+            # signature or an attached photo is longer than this whole preview, and
+            # whatever came after one was cut off.
             if isinstance(content, list):
-                parts = [str(p.get("text", p)) if isinstance(p, dict) else str(p) for p in content]
-                content = "\n".join(parts)
+                shown = [p for p in content if not (isinstance(p, dict) and p.get("type") in _REASONING_BLOCKS)]
+                shown.sort(key=lambda p: isinstance(p, dict) and "text" not in p)
+                content = "\n".join(str(p.get("text", p)) if isinstance(p, dict) else str(p) for p in shown)
             text = str(content).strip()
             if text:
                 return text[:max_len]

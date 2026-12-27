@@ -37,6 +37,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import click
 
 from ..skillpkg.errors import EXIT_CODE_MEANINGS, ExitCode, SkillpkgError
+from ._errors import in_words, key_option
 
 __all__ = ["register"]
 
@@ -98,7 +99,7 @@ def _registry_options(func):
         default=_DEFAULT_BASE_URL, show_envvar=True, help="Platform URL",
     )(func)
     func = click.option(
-        "--api-key", envvar=["DECIMAL_API_KEY", "DECIMALAI_API_KEY"],
+        "--api-key", envvar=["DECIMAL_API_KEY", "DECIMALAI_API_KEY"], callback=key_option,
         help="API key. Without one, only public skills are available (anonymously).",
     )(func)
     return func
@@ -184,7 +185,7 @@ def _print_result(result: Any, *, nothing: Optional[str] = None) -> None:
             glyph = "✓"
         click.echo(f"  {glyph} {change}")
     _print_problems(result.problems)
-    if nothing and result.ok and not result.changes:
+    if nothing and result.ok and not result.changes and not result.problems:
         click.echo(f"  ✓ {nothing}")
 
 
@@ -336,13 +337,20 @@ def _python_step(project: Any, question: str) -> None:
         click.echo(f"    {_FRAMEWORK_DOCS}")
 
 
-def _next_steps(project: Any, change: Any, base_url: str) -> None:
-    """What to commit, then how to try the skill, with nothing but this text to go on."""
+def _next_steps(project: Any, change: Any, base_url: str, *, python: bool = True,
+                link: bool = False) -> None:
+    """What to commit, then how to try the skill, with nothing but this text to go on.
+
+    ``python=False`` leaves out the agent_config() example: in a connected project an
+    agent's skills come from DecimalAI, not from these files. ``link``: the command
+    changed ``.decimal/link.toml`` too.
+    """
     from .main import _dashboard_url
 
+    files = ".decimal/skills.toml, .decimal/skills.lock" + (
+        ", .decimal/link.toml and .agents/" if link else " and .agents/")
     click.echo("")
-    click.echo("  Commit .decimal/skills.toml, .decimal/skills.lock and .agents/; CI and "
-               "Docker run `decimalai skills install --frozen`.")
+    click.echo(f"  Commit {files}; CI and Docker run `decimalai skills install --frozen`.")
 
     name = change.skill or change.install_name
     skill_id = _skill_id(project, change.install_name)
@@ -364,7 +372,8 @@ def _next_steps(project: Any, change: Any, base_url: str) -> None:
     click.echo("")
     click.echo("  In Cursor, Copilot, Cline, Warp or Codex: start a new chat in this project.")
     click.echo(f"  In Claude Code: claude --plugin-dir {shlex.quote(str(project.agents_dir))}")
-    _python_step(project, question)
+    if python:
+        _python_step(project, question)
     click.echo("")
     click.echo("  What this skill changes, and how it tested:")
     # The page's route is one path segment: a namespaced name ("owner/skill") 404s there, and
@@ -386,13 +395,19 @@ def _next_steps(project: Any, change: Any, base_url: str) -> None:
 @click.option("--no-install", is_flag=True, default=False,
               help="Only record the skill in .decimal/skills.toml; "
                    "`decimalai skills install` fetches it.")
+@click.option("--files", "files", is_flag=True, default=False,
+              help="Write the skill into this project even when it is connected to "
+                   "DecimalAI: its folder in .agents/skills, where coding agents read it, and "
+                   "its entries in .decimal/skills.toml and .decimal/skills.lock. With an API "
+                   "key, your organization's private skills are found. No agent on DecimalAI "
+                   "changes unless --to-agent is given too.")
 @click.option("--to-agent", "agent_name", default=None, metavar="NAME",
               help="Add the skill to this agent on DecimalAI (needs an API key). In a project "
                    "connected to DecimalAI (.decimal/link.toml) with one agent, that agent is "
-                   "the default.")
+                   "the default, except with --files.")
 @_directory_option
 @_registry_options
-def skills_add(ref, yes, force, no_install, agent_name, directory, api_key, base_url):
+def skills_add(ref, yes, force, no_install, files, agent_name, directory, api_key, base_url):
     """Add a skill: one from the registry, or one you wrote in .agents/skills.
 
     REF is a registry name, url_slug, install name or skill id, optionally with @N to pin
@@ -412,6 +427,15 @@ def skills_add(ref, yes, force, no_install, agent_name, directory, api_key, base
     your organization (not published) and added. .decimal/skills.toml does not change.
     --to-agent does the same in any project.
 
+    With --files, a registry skill is written into the project either way, as before the
+    project was connected: its folder, .agents/skills/<install-name>/, and its entries in
+    .decimal/skills.toml and .decimal/skills.lock. Cursor, Codex, Copilot and other coding
+    agents read that folder, and Claude Code loads it with --plugin-dir, so this is how
+    they get your organization's private skills: with an API key, the registry finds them.
+    It changes no agent on DecimalAI unless --to-agent is given too. In a connected
+    project, .decimal/link.toml records the skill as one for coding tools: agent_config()
+    does not ask for it, and an agent that connects later is not given it.
+
     A skill whose safety review has not cleared it (caution, unreviewed) is asked about
     on a terminal and refused without one, unless --yes. Blocked skills are refused.
 
@@ -421,54 +445,121 @@ def skills_add(ref, yes, force, no_install, agent_name, directory, api_key, base
         $ decimalai skills add acme/refund-policy@3
         $ decimalai skills add refund-policy          # a skill you wrote
         $ decimalai skills add playwright-cli --yes --to-agent support
+        $ decimalai skills add acme/refund-policy --files   # connected: write it, no agent
     """
-    _add(ref, yes=yes, force=force, no_install=no_install, agent_name=agent_name,
+    _add(ref, yes=yes, force=force, no_install=no_install, files=files, agent_name=agent_name,
          directory=directory, api_key=api_key, base_url=base_url)
 
 
-def _add(ref: str, *, yes: bool, force: bool, no_install: bool, agent_name: Optional[str],
-         directory: Optional[str], api_key: Optional[str], base_url: str) -> None:
-    from .. import _authored, _keyless, skillpkg
+def _add(ref: str, *, yes: bool, force: bool, no_install: bool, files: bool,
+         agent_name: Optional[str], directory: Optional[str], api_key: Optional[str],
+         base_url: str) -> None:
+    from .. import _keyless
     from ..skillpkg.project import Project
 
     project = Project.at(directory) if directory else Project.find()
     link = _keyless.read_link(project)
+    agents = [a for a in (link or {}).get("agents") or [] if isinstance(a, str)]
+    if files:
+        if agent_name is not None and not api_key:
+            # Before anything is written, so the command does not stop halfway.
+            raise click.UsageError(f"--to-agent adds the skill to agent {agent_name!r} on "
+                                   "DecimalAI; set DECIMAL_API_KEY to add a skill to it")
+        _add_to_project(project, ref, yes=yes, force=force, no_install=no_install,
+                        directory=directory, api_key=api_key, base_url=base_url,
+                        connected=bool(link), agents=agents, to_agent=agent_name, files=True)
+        return
     target = agent_name
     if target is None and link:
-        agents = [a for a in link.get("agents") or [] if isinstance(a, str)]
         if len(agents) > 1:
             raise click.UsageError(
                 f"this project is connected to DecimalAI for agents {', '.join(sorted(agents))} "
-                f"({project.rel(_keyless.link_path(project))}): pass --to-agent <name>")
+                f"({project.rel(_keyless.link_path(project))}): pass --to-agent <name>, or "
+                "--files to write the skill into the project only")
         if agents:
             target = agents[0]
     if target is not None:
         _add_to_agent(project, ref, target, yes=yes, api_key=api_key, base_url=base_url,
                       connected=bool(link) and agent_name is None)
         return
-    if not force and _authored.is_own_folder(project, ref.strip()):
-        name = ref.strip()
-        try:
-            added = _authored.add(project, name)
-        except (ValueError, SkillpkgError) as exc:
-            click.echo(f"  ✗ {exc}", err=True)
-            raise SystemExit(int(ExitCode.USAGE))
-        where = project.rel(project.manifest_path)
-        if added:
-            click.echo(f"  ✓ listed {name} (a skill you wrote) under [authored] in {where}: "
-                       "agent_config() agents in this project use it from "
-                       f"{project.rel(_authored.skill_md(project, name))}")
+    _add_to_project(project, ref, yes=yes, force=force, no_install=no_install,
+                    directory=directory, api_key=api_key, base_url=base_url,
+                    connected=bool(link), agents=agents, to_agent=None, files=False)
+
+
+def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_install: bool,
+                    directory: Optional[str], api_key: Optional[str], base_url: str,
+                    connected: bool, agents: List[str], to_agent: Optional[str],
+                    files: bool) -> None:
+    """``decimalai skills add`` into the project's files: before the project is connected,
+    and with --files in any project. ``agents`` are the connected project's agents, which
+    this leaves alone; ``to_agent`` (--to-agent with --files) also gets the skill. With
+    ``files`` in a connected project, link.toml records the skill as one for coding tools."""
+    from .. import _authored, _keyless, skillpkg
+
+    name = ref.strip()
+    if not force and _authored.is_own_folder(project, name):
+        if connected:
+            # Listing it would change nothing a coding agent reads, and the project's
+            # agents get their skills from DecimalAI.
+            click.echo(f"  • {name} is a skill you wrote: its folder, "
+                       f"{project.rel(project.skill_dir(name))}, is already in the project, "
+                       "where coding agents read it")
         else:
-            click.echo(f"  • {name} is already listed in {where}")
+            try:
+                added = _authored.add(project, name)
+            except (ValueError, SkillpkgError) as exc:
+                click.echo(f"  ✗ {exc}", err=True)
+                raise SystemExit(int(ExitCode.USAGE))
+            where = project.rel(project.manifest_path)
+            if added:
+                click.echo(f"  ✓ listed {name} (a skill you wrote) under [authored] in {where}: "
+                           "agent_config() agents in this project use it from "
+                           f"{project.rel(_authored.skill_md(project, name))}")
+            else:
+                click.echo(f"  • {name} is already listed in {where}")
+        if to_agent is not None:
+            _add_to_agent(project, ref, to_agent, yes=yes, api_key=api_key, base_url=base_url,
+                          connected=False)
+        elif agents:
+            _agents_unchanged(project, name, agents)
         return
+    link_file = _keyless.link_path(project)
+    link_before = link_file.read_bytes() if link_file.is_file() else None
     result = skillpkg.add(ref, yes=yes, force=force, no_install=no_install,
                           directory=directory, api_key=api_key or None, base_url=base_url,
                           **_gate())
     _print_result(result)
+    if result.ok and files and connected:
+        # The project's agents get their skills from DecimalAI, so this one is for coding
+        # tools: link.toml records it, and no agent's start asks for it unless it is named.
+        _keyless.record(project, files_only=sorted(
+            {c.skill for c in result.changes
+             if getattr(c, "skill", None) and c.action not in ("remove", "unlisted")}))
+    if result.ok and to_agent is not None:
+        _add_to_agent(project, ref, to_agent, yes=yes, api_key=api_key, base_url=base_url,
+                      connected=False)
+    elif result.ok and agents:
+        _agents_unchanged(project, name, agents)
     added = next((c for c in result.changes if getattr(c, "action", None) == "add"), None)
     if result.ok and added is not None:
-        _next_steps(project, added, base_url)
+        link_after = link_file.read_bytes() if link_file.is_file() else None
+        _next_steps(project, added, base_url, python=not connected,
+                    link=link_after != link_before)
     _exit(result)
+
+
+def _agents_unchanged(project: Any, ref: str, agents: List[str]) -> None:
+    """Say that --files left a connected project's agents as they were, and how to add to one."""
+    from .. import _keyless
+
+    one = len(agents) == 1
+    who = (f"agent {agents[0]!r} on DecimalAI is" if one
+           else f"agents {', '.join(sorted(agents))} on DecimalAI are")
+    to = (f"it too: decimalai skills add {shlex.quote(ref)} --to-agent {shlex.quote(agents[0])}"
+          if one else f"one too: decimalai skills add {shlex.quote(ref)} --to-agent <name>")
+    click.echo(f"  • {who} unchanged (this project is connected: "
+               f"{project.rel(_keyless.link_path(project))}). To add the skill to {to}")
 
 
 def _add_to_agent(project: Any, ref: str, agent: str, *, yes: bool, api_key: Optional[str],
@@ -532,8 +623,9 @@ def _upload_to_agent(project: Any, router: Any, name: str, agent: str) -> None:
         raise SystemExit(int(ExitCode.PROBLEMS))
     if _keyless.kept_off_agent(result, [items[0]["name"]]):
         click.echo(f"  ✗ {name} was uploaded, but DecimalAI did not add it to agent {agent!r}: "
-                   f"a skill named {items[0]['name']} may be deleted there. Restore it on "
-                   "DecimalAI, or rename your skill's folder and name.", err=True)
+                   f"a skill named {items[0]['name']} may be deleted there. To start it again, "
+                   "create a skill with this name on DecimalAI. Or rename your skill's folder and "
+                   "name.", err=True)
         raise SystemExit(int(ExitCode.PROBLEMS))
     if action.get("action") == "pulled":
         body_hash = skillfmt.body_sha256(action.get("body_markdown") or "")
@@ -681,7 +773,7 @@ def skills_search(query, limit, as_json, base_url):
         data = resp.json()
         items = [i for i in data.get("items") or [] if isinstance(i, dict)]
     except (httpx.HTTPError, ValueError, AttributeError) as exc:
-        click.echo(f"  ✗ could not search the registry at {base_url}: {exc}", err=True)
+        click.echo(f"  ✗ could not search the registry at {base_url}: {in_words(exc)}", err=True)
         raise SystemExit(int(ExitCode.NETWORK))
 
     if as_json:
@@ -816,8 +908,8 @@ def skills_remove(name, force, directory):
     with its manifest and lock entries; nothing changes on the registry (Use links and
     forks stay). A skill you wrote is taken off the [authored] list; its folder stays.
 
-    In a project connected to DecimalAI its agents keep the skill: remove it from an
-    agent in the dashboard.
+    In a project connected to DecimalAI, an agent that was given the skill keeps it:
+    remove it from the agent in the dashboard.
 
     \b
     Example:
@@ -827,11 +919,29 @@ def skills_remove(name, force, directory):
     from ..skillpkg.project import Project
 
     project = Project.at(directory) if directory else Project.find()
-    agents = [a for a in (_keyless.read_link(project) or {}).get("agents") or []
-              if isinstance(a, str)]
-    still = (f"  • agent{'s' if len(agents) > 1 else ''} {', '.join(sorted(agents))} "
-             f"{'keep' if len(agents) > 1 else 'keeps'} it on DecimalAI: remove it from an agent "
-             "in the dashboard." if agents else None)
+    link = _keyless.read_link(project) or {}
+    agents = [a for a in link.get("agents") or [] if isinstance(a, str)]
+
+    def given_to(agent: str) -> Optional[Dict[str, str]]:
+        # Read before the removal changes the list: a link from 0.24 kept no record, and
+        # the project's list is its record then. None (unreadable) says it as before.
+        try:
+            return _keyless._record_of(project, link, agent)
+        except Exception:
+            return None
+
+    given = {a: given_to(a) for a in agents}
+
+    def still(*names: Optional[str]) -> None:
+        # Only an agent this project gave the skill to keeps it: `skills add --files` in a
+        # connected project writes the files and gives no agent anything.
+        keep = sorted(a for a, record in given.items()
+                      if record is None or any(n in record for n in names if n))
+        if keep:
+            click.echo(f"  • agent{'s' if len(keep) > 1 else ''} {', '.join(keep)} "
+                       f"{'keep' if len(keep) > 1 else 'keeps'} it on DecimalAI: remove it from "
+                       "an agent in the dashboard.")
+
     if name in _authored.listed(project) and name not in _authored.managed(project):
         try:
             _authored.remove(project, name)
@@ -840,13 +950,16 @@ def skills_remove(name, force, directory):
             raise SystemExit(int(ExitCode.USAGE))
         click.echo(f"  ✓ took {name} off the list in {project.rel(project.manifest_path)}; its "
                    f"folder {project.rel(project.skill_dir(name))} stays")
-        if still:
-            click.echo(still)
+        still(name)
         return
     result = skillpkg.remove(name, force=force, directory=directory)
     _print_result(result)
-    if still and result.ok and result.changes:
-        click.echo(still)
+    if result.ok and result.changes:
+        still(name, *(getattr(c, "skill", None) for c in result.changes),
+              *(getattr(c, "install_name", None) for c in result.changes))
+        gone = {name, *(getattr(c, "skill", None) for c in result.changes)} - {None}
+        if gone & _keyless._files_only(link):
+            _keyless.record(project, removed=sorted(gone))
     _exit(result)
 
 

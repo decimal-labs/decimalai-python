@@ -26,6 +26,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import random
 import re
 from dataclasses import dataclass, field
@@ -377,6 +378,8 @@ class DecimalEval:
             return None
 
         if isinstance(result, EvalResult):
+            if self._no_number(result.score):
+                return None
             result.score = max(0.0, min(1.0, result.score))
             return result
 
@@ -387,6 +390,8 @@ class DecimalEval:
             )
 
         if isinstance(result, (int, float)):
+            if self._no_number(result):
+                return None
             score = max(0.0, min(1.0, float(result)))
             return EvalResult(score=score, passed=score >= 0.5)
 
@@ -399,9 +404,13 @@ class DecimalEval:
                         score=1.0 if val else 0.0, passed=val
                     )
                 elif isinstance(val, (int, float)):
+                    if self._no_number(val, key):
+                        continue
                     score = max(0.0, min(1.0, float(val)))
                     multi[key] = EvalResult(score=score, passed=score >= 0.5)
                 elif isinstance(val, EvalResult):
+                    if self._no_number(val.score, key):
+                        continue
                     val.score = max(0.0, min(1.0, val.score))
                     multi[key] = val
                 else:
@@ -421,6 +430,17 @@ class DecimalEval:
             type(result).__name__,
         )
         return None
+
+    def _no_number(self, score: float, key: Optional[str] = None) -> bool:
+        """Whether a score is NaN or infinite, which is no score. NaN used to be kept as 1.0, a full pass:
+        it compares as neither above nor below, so clamping it gave the upper limit."""
+        if math.isfinite(score):
+            return False
+        logger.warning(
+            "Eval '%s' returned %s%s, which is not a number from 0 to 1. No score was recorded.",
+            self.name, score, f" for '{key}'" if key else "",
+        )
+        return True
 
     def to_score_dicts(
         self, trace: TraceData

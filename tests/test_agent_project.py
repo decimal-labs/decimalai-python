@@ -184,6 +184,18 @@ def test_one_failed_criterion_fails_the_case():
         assert not grade_answer(CASE, ANSWER, "model")["passed"]
 
 
+def test_the_judge_knows_what_our_billing_skill_says_a_hold_is():
+    """The skill tells the agent to explain a hold ("to verify the card", "released on its own if it isn't captured").
+    The judge wasn't told, and failed half of the agents built from the pack for saying so."""
+    with patch("decimalai.evals.llm_evaluators._call_llm", return_value=valid_verdict()) as judge:
+        grade_answer(CASE, ANSWER, "model")
+    told = judge.call_args.args[0]
+    assert CASE["id"] == "authorization-hold"
+    assert "a temporary hold to verify the card or payment method" in told
+    assert "released on its own if it is never captured" in told
+    assert "A reason for THIS customer's hold that the record doesn't give is invented." in told
+
+
 def test_valid_judge_and_empty_answer():
     with patch("decimalai.evals.llm_evaluators._call_llm", return_value=valid_verdict()) as judge:
         assert grade_answer(CASE, ANSWER, "model")["passed"]

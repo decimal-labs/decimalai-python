@@ -386,6 +386,8 @@ class Workspace:
         self.sync_refused = False
         #: skills deleted on DecimalAI: a sync finds them by name and leaves them off the agent
         self.deleted: set = set()
+        #: skill name -> why the sync doesn't take it (a deleted one, since 2026-12-24)
+        self.refused: dict = {}
 
     # the DecimalAIClient methods agent_config() calls
     def get_agent_prompt(self, agent_name, version=None, **kwargs):
@@ -439,14 +441,16 @@ class Workspace:
         actions = []
         for item in body["skills"]:
             theirs = self.changed_on_decimalai.get(item["name"])
-            if theirs is not None and body["conflict_policy"] == "remote_wins_on_conflict":
+            if item["name"] in self.refused:
+                actions.append({"name": item["name"], "action": "failed", "error": self.refused[item["name"]]})
+            elif theirs is not None and body["conflict_policy"] == "remote_wins_on_conflict":
                 actions.append({"name": item["name"], "action": "pulled", "body_markdown": theirs,
                                 "version_number": 2, "conflict": True})
             else:
                 actions.append({"name": item["name"], "action": "created", "new_version_number": 1})
-        names = [a["name"] for a in actions]
+        names = [a["name"] for a in actions if a["action"] != "failed"]
         return {"status": "ok", "created": len(names), "updated": 0, "unchanged": 0, "pulled": 0,
-                "failures": [], "actions": actions, "added_to_agent": body.get("agent_name"),
+                "failures": [{"name": n, "error": why} for n, why in self.refused.items()], "actions": actions, "added_to_agent": body.get("agent_name"),
                 "added": [n for n in names if n not in self.deleted], "kept_off": []}
 
 
@@ -553,6 +557,30 @@ def test_outside_a_git_checkout_nothing_is_written(world, monkeypatch):
     assert not (world.project / ".decimal/link.toml").exists()
 
 
+def test_outside_a_git_checkout_the_run_that_creates_the_agent_says_its_skills_stayed_behind(
+        world, monkeypatch, capsys):
+    """Without a key it had them a minute ago: they must not vanish without a word."""
+    keyless_phase(world)
+    (world.project / ".git").rmdir()
+    workspace = Workspace()
+    with_key(monkeypatch, workspace)
+    capsys.readouterr()
+    decimalai.agent_config("order-support")
+    said = capsys.readouterr().err
+    assert workspace.assigned == []
+    assert "agent 'order-support' was not given the skills .decimal/skills.toml lists" in said
+    assert "`git init`" in said and "`decimalai skills add <name> --to-agent order-support`" in said
+    decimalai.agent_config("order-support")   # the agent exists now
+    assert "was not given" not in capsys.readouterr().err
+
+
+def test_outside_a_git_checkout_a_project_without_skills_has_nothing_to_say(world, monkeypatch, capsys):
+    (world.project / ".git").rmdir()
+    with_key(monkeypatch, Workspace())
+    decimalai.agent_config("order-support")
+    assert "was not given" not in capsys.readouterr().err
+
+
 def test_a_platform_that_does_not_answer_connects_nothing_and_the_next_run_tries_again(world, monkeypatch):
     keyless_phase(world)
     workspace = Workspace("order-support")
@@ -657,6 +685,19 @@ def test_a_skill_you_wrote_that_is_deleted_on_decimalai_is_not_claimed_as_copied
     link = keyless.read_link(None)
     assert link["assigned"]["order-support"] == {}
     assert "uploaded" not in link
+
+
+def test_a_skill_decimalai_does_not_take_is_named_with_the_reason(world, monkeypatch, capsys):
+    """It said "upload failed", and DecimalAI's own words, which say what to do, were dropped."""
+    own(world)
+    capsys.readouterr()
+    workspace = Workspace()
+    workspace.refused["refund-tone"] = "It was deleted on DecimalAI, and a sync doesn't bring it back."
+    with_key(monkeypatch, workspace)
+    decimalai.agent_config("order-support")
+    assert ("could not copy refund-tone (It was deleted on DecimalAI, and a sync doesn't bring it back.) onto it"
+            in capsys.readouterr().err)
+    assert keyless.read_link(None)["assigned"]["order-support"] == {}
 
 
 def test_a_registry_skill_edited_on_disk_is_named_when_the_agent_connects(world, monkeypatch, capsys):
@@ -795,3 +836,73 @@ def test_each_connected_agent_is_named_on_its_own_start(world, monkeypatch, caps
     err = capsys.readouterr().err
     assert "agent 'billing' gets its skills from DecimalAI" in err
     assert "agent 'order-support' gets its skills from DecimalAI" in err
+
+
+# ── skills put in the project for coding tools: `skills add --files` ────────────
+#
+# In a connected project `--files` writes a skill into .agents/skills and skills.toml for
+# Claude Code, Cursor, Codex and Copilot, and gives no agent it. Each keyed start used to
+# name it as missing, and the advice, followed, gave it to the production agent.
+
+
+def add_files(monkeypatch, ref):
+    """`decimalai skills add <ref> --files`, with no key in the environment (public skills)."""
+    from click.testing import CliRunner
+
+    from decimalai.cli.main import cli
+
+    with monkeypatch.context() as m:
+        m.delenv("DECIMAL_API_KEY", raising=False)
+        result = CliRunner().invoke(cli, ["skills", "add", ref, "--files"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+
+
+def test_a_skill_added_with_files_after_connecting_is_not_asked_for(world, monkeypatch, capsys):
+    workspace = connected(world, monkeypatch, capsys)
+    add_files(monkeypatch, "acme/order-tracking")
+    assert '"acme/order-tracking" = "latest"' in manifest(world)
+    before = (world.project / ".decimal/link.toml").read_bytes()
+    capsys.readouterr()
+    decimalai.agent_config("order-support", fallback=FALLBACK)
+    assert capsys.readouterr().err == ""
+    untouched(world, workspace, before)
+
+
+def test_a_files_skill_the_agent_has_at_another_version_is_not_named(world, monkeypatch, capsys):
+    """The file's version is the coding tools'; the agent's is set on DecimalAI."""
+    world.registry.add_skill("acme/house-style", versions=2, description="How Acme writes to customers.")
+    connected(world, monkeypatch, capsys)
+    add_files(monkeypatch, "acme/house-style@1")
+    # What `skills add acme/house-style@1 --files --to-agent order-support` records once assigned.
+    keyless.record(_project(world), agent_name="order-support", assigned={"acme/house-style": "1"})
+    add_files(monkeypatch, "acme/house-style@2")
+    capsys.readouterr()
+    decimalai.agent_config("order-support")
+    assert capsys.readouterr().err == ""
+
+
+def test_an_agent_that_connects_later_is_not_given_a_files_skill(world, monkeypatch, capsys):
+    workspace = connected(world, monkeypatch, capsys)
+    add_files(monkeypatch, "acme/order-tracking")
+    workspace.assign_error = None
+    capsys.readouterr()
+    decimalai.agent_config("billing", fallback=FALLBACK)
+    policy = lock_entry(world, "acme/refund-policy")
+    assert workspace.assigned == [(f"/api/v1/agents/billing/skills/{policy['skill_id']}",
+                                   {"pin_version_id": policy["version_id"]})]
+    link = keyless.read_link(None)
+    assert link["assigned"]["billing"] == {"acme/refund-policy": "2"}
+    assert link["files_only"] == {"acme/order-tracking": True}, "connecting keeps the record"
+    assert ("copied acme/refund-policy v2 onto it. Left out acme/order-tracking, which is in the "
+            "project for coding tools only (added with --files); to give it to this agent: "
+            "`decimalai skills add acme/order-tracking --to-agent billing`. From now on"
+            ) in capsys.readouterr().err, "a listed skill that is missing is explained"
+    decimalai.agent_config("billing")
+    assert capsys.readouterr().err == "", "and its start does not ask for it"
+
+
+def test_several_skills_left_out_are_named_together():
+    assert keyless._left_out("billing", ["acme/house-style", "acme/order-tracking"]) == (
+        "Left out acme/house-style, acme/order-tracking, which are in the project for coding tools "
+        "only (added with --files); to give one to this agent: `decimalai skills add <name> "
+        "--to-agent billing`. ")

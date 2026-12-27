@@ -9,12 +9,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import secrets
 import time
 import warnings
 from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -79,6 +80,9 @@ class ManifestSnapshot(BaseModel):
     # manifests in descriptive mode (no violations fired). Set by the explicit
     # register_manifest() path (via contract_mode="closed", the default there).
     is_closed_world: bool = False
+    # What register_manifest() was called with. Only the person who wrote a version down
+    # can take back that it is a contract: a run that registers it says nothing here.
+    contract_mode: Optional[str] = None
 
     def to_a2a_card(self, *, url: Optional[str] = None) -> Dict[str, Any]:
         """Export as an A2A (Agent2Agent) Agent Card.
@@ -411,10 +415,180 @@ def _mint_amf_id() -> str:
     return f"amf_{_crockford_encode(now_ms, 10)}{_crockford_encode(rand, 16)}"
 
 
+def _as_text(value: Any) -> str:
+    """What JSON has no form for, as text that reads the same in every process: `str()` of an object names its address."""
+    return re.sub(r" at 0x[0-9a-fA-F]+", "", str(value))
+
+
 def _hash_content(content: Any) -> str:
     """SHA-256 hash of JSON-serialized content."""
-    serialized = json.dumps(content, sort_keys=True, default=str)
+    serialized = json.dumps(content, sort_keys=True, default=_as_text)
     return hashlib.sha256(serialized.encode()).hexdigest()
+
+
+#: DecimalAI's own tool. An agent has it or not with the skills it is offered, and skills have versions of
+#: their own, so it is never part of the agent's version.
+OWN_TOOLS = frozenset({"load_skill", "mcp__decimalai__load_skill"})
+
+#: How many tools a version put together from several runs grows to.
+MOST_TOOLS = 256
+
+#: Of how many agents a process remembers what their runs showed.
+MOST_AGENTS = 500
+
+#: Where frameworks and providers put a tool's inputs.
+_TOOL_INPUTS = ("schema", "input_schema", "parameters", "parameters_json_schema", "params_json_schema", "inputSchema")
+
+#: How deep a tool's inputs may nest and still be sent. The platform refuses a request nested deeper than 64
+#: levels, all of it, and a tool's inputs begin at the fifth.
+_DEEPEST_INPUTS = 50
+
+_GEMINI_TYPES = frozenset({"STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT", "NULL"})
+
+#: What Google's library calls the words of JSON Schema.
+_GOOGLES_WORDS = {
+    "any_of": "anyOf", "additional_properties": "additionalProperties", "defs": "$defs", "ref": "$ref",
+    "max_items": "maxItems", "min_items": "minItems", "max_length": "maxLength", "min_length": "minLength",
+    "max_properties": "maxProperties", "min_properties": "minProperties", "property_ordering": "propertyOrdering",
+}
+
+
+def add_tools(known: Dict[str, Dict[str, Any]], seen: Dict[str, Dict[str, Any]]) -> None:
+    """Add the tools one run showed to what is ``known`` of its agent's, which earlier runs showed.
+
+    There is an end to it. An app that makes up a tool's name for each request or customer (``fetch_4711``)
+    would otherwise get a longer version with every run, for as long as it runs.
+    """
+    most = max(MOST_TOOLS, len(seen))
+    for name, tool in seen.items():
+        if name in known or len(known) < most:
+            known[name] = tool
+
+
+def known_agent(agents: Dict[str, Any], agent_name: str, unknown: Callable[[], Any]) -> Any:
+    """What ``agents`` holds of this one, or a new ``unknown()``. Of too many, those used last are kept.
+
+    An app with an agent name for each customer would otherwise hold every customer's tools for as long as it
+    runs. One that is forgotten starts afresh.
+    """
+    known = agents.pop(agent_name, None) or unknown()
+    agents[agent_name] = known
+    while len(agents) > MOST_AGENTS:
+        del agents[next(iter(agents))]
+    return known
+
+
+def tool_definition(tool: Any) -> Dict[str, Any]:
+    """A tool as ``{"name", "description", "schema"}``, whichever way its framework or provider writes it.
+
+    What the tool doesn't say is left out. A provider's own tool (``{"type": "web_search"}``) has no name and
+    goes by its type, an MCP server that the provider calls by the server's name: ``mcp:github``.
+    """
+    if not isinstance(tool, dict):
+        return {}
+    nested = next((tool[key] for key in ("function", "custom", "toolSpec") if isinstance(tool.get(key), dict)), None)
+    told = tool if nested is None else nested
+    found: Dict[str, Any] = {}
+    name = told.get("name") or (tool.get("type") if tool.get("type") not in ("function", "custom") else None)
+    server = tool.get("server_label") or tool.get("mcp_server_name")  # OpenAI's and Anthropic's word for it
+    if isinstance(server, str) and server:
+        name = f"mcp:{server}"
+    if isinstance(name, str) and name:
+        found["name"] = name
+    if isinstance(told.get("description"), str):
+        found["description"] = told["description"]
+    schema = next((told[key] for key in _TOOL_INPUTS if isinstance(told.get(key), dict) and told[key]), None)
+    if schema is not None:
+        found["schema"] = schema["json"] if set(schema) == {"json"} and isinstance(schema["json"], dict) else schema
+    return found
+
+
+def tools_offered(definitions: Any) -> List[Dict[str, Any]]:
+    """The agent's tools among those a model call carried (its ``tools``), each as `tool_definition` reads it."""
+    offered: List[Dict[str, Any]] = []
+    for entry in definitions if isinstance(definitions, (list, tuple)) else ():
+        for tool in _unpacked(entry):
+            found = tool_definition(tool)
+            if "name" not in found or found["name"] in OWN_TOOLS:
+                continue
+            if "schema" in found:
+                found["schema"] = _plain_schema(found["schema"])
+            offered.append(found)
+    return offered
+
+
+def _unpacked(entry: Any) -> List[Any]:
+    """The tools in one entry. OpenAI can put several into a namespace. Gemini puts all of an agent's functions
+    into one, beside its MCP servers and its own tools by name."""
+    if isinstance(entry, dict) and entry.get("type") == "namespace" and isinstance(entry.get("tools"), list):
+        return entry["tools"]
+    if not isinstance(entry, dict) or any(key in entry for key in ("name", "type", "function", "custom", "toolSpec")):
+        return [entry]
+    packed = entry.get("function_declarations") or entry.get("functionDeclarations") or []
+    servers = entry.get("mcp_servers") or entry.get("mcpServers") or []
+    return [*(packed if isinstance(packed, (list, tuple)) else ()),
+            *({"server_label": server.get("name")} for server in (servers if isinstance(servers, (list, tuple)) else ())
+              if isinstance(server, dict)),
+            *({"name": key} for key, settings in entry.items() if isinstance(settings, dict))]
+
+
+def _plain_schema(schema: Any) -> Any:
+    """A schema from Gemini or from Google's library, written the way everybody else writes one."""
+    if isinstance(schema, list):
+        return [_plain_schema(value) for value in schema]
+    if not isinstance(schema, dict):
+        return schema
+    if "property_ordering" in schema and "any_of" in schema:  # the library's own object, every word it knows spelled out
+        schema = {_GOOGLES_WORDS.get(word, word): value for word, value in schema.items() if value is not None}
+    plain: Dict[str, Any] = {}
+    for word, value in schema.items():
+        if word == "type":  # an enum there, or a field called "type"
+            value = value.get("_value_", value) if isinstance(value, dict) else value
+            value = value.lower() if isinstance(value, str) and value in _GEMINI_TYPES else value
+        plain[word] = _plain_schema(value)
+    return plain
+
+
+class FromCode(dict):
+    """The schema of one input of a tool, as its function's signature has it.
+
+    A default in it was written for the program. It can be a key, or an object that prints one. It counts in the
+    tool's fingerprint, and it isn't sent.
+    """
+
+
+def _without_code(schema: Any, from_code: bool = False) -> Any:
+    """A tool's inputs, a default that only the program knows (see `FromCode`) as ``default_hash``."""
+    from_code = from_code or isinstance(schema, FromCode)
+    if isinstance(schema, list):
+        return [_without_code(value, from_code) for value in schema]
+    if not isinstance(schema, dict):
+        return schema
+    kept: Dict[str, Any] = {}
+    for word, value in schema.items():
+        if word in ("properties", "$defs", "definitions") and isinstance(value, dict):  # a field may be called "default"
+            kept[word] = {name: _without_code(field, from_code) for name, field in value.items()}
+        elif word == "default" and from_code and not (value is None or isinstance(value, (bool, int, float))):
+            kept["default_hash"] = _hash_content(value)
+        else:
+            kept[word] = _without_code(value, from_code)
+    return kept
+
+
+def _inputs_to_send(schema: Any) -> Optional[Dict[str, Any]]:
+    """A tool's inputs as they can travel, or None when they can't: the version goes out with their hash then."""
+    if not isinstance(schema, dict) or not schema:
+        return None
+    try:
+        inputs = json.loads(json.dumps(_without_code(schema), default=_as_text, allow_nan=False))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    level, depth = [inputs], 0
+    while level:
+        level = [value for part in level for value in (part.values() if isinstance(part, dict) else part)
+                 if isinstance(value, (dict, list))]
+        depth += 1
+    return inputs if depth <= _DEEPEST_INPUTS else None
 
 
 def _compute_surface_hash(surface_name: str, components: List[ComponentSnapshot]) -> str:
@@ -549,20 +723,27 @@ def extract_from_config(
     if tools:
         summary["tools"] = len(tools)
         for tool in tools:
-            name = tool.get("name", "unknown")
-            schema = tool.get("schema") or tool.get("input_schema")
+            told = tool_definition(tool)
+            # Hashed as given, the way it always was: a version is recognised by these hashes.
+            schema = tool.get("schema") or tool.get("input_schema") or told.get("schema")
+            kept = {
+                "input_schema_hash": _hash_content(schema) if schema else None,
+                "output_schema_hash": _hash_content(tool.get("output_schema")) if tool.get("output_schema") else None,
+                "description": tool.get("description", told.get("description")),
+                "annotations": tool.get("annotations"),
+                "stability": tool.get("stability"),
+            }
+            # The inputs themselves: a hash can say that they changed, not which field was renamed, nor how
+            # to repair the runs made before.
+            inputs = _inputs_to_send(schema)
+            if inputs is not None:
+                kept["parameters"] = inputs
             components.append(ComponentSnapshot(
                 component_type="tool",
-                component_name=name,
+                component_name=tool.get("name") or told.get("name") or "unknown",
                 component_version=tool.get("version"),
                 content_hash=_hash_content(tool),
-                schema_json={
-                    "input_schema_hash": _hash_content(schema) if schema else None,
-                    "output_schema_hash": _hash_content(tool.get("output_schema")) if tool.get("output_schema") else None,
-                    "description": tool.get("description"),
-                    "annotations": tool.get("annotations"),
-                    "stability": tool.get("stability"),
-                },
+                schema_json=kept,
             ))
 
     # Prompts
@@ -748,7 +929,10 @@ class ManifestTracker:
         # a tool mid-run has a different manifest and the platform must be told;
         # re-registering there is the product working, not waste. Only the
         # already-seen case is dropped.
-        self._seen_hashes: "OrderedDict[str, None]" = OrderedDict()
+        #
+        # With each hash, the id the platform gave it: a process that goes back to an
+        # earlier shape has to go back to that shape's version, not to the latest one.
+        self._seen_hashes: "OrderedDict[str, Optional[str]]" = OrderedDict()
 
     @property
     def last_hash(self) -> Optional[str]:
@@ -780,13 +964,22 @@ class ManifestTracker:
             self._seen_hashes.popitem(last=False)   # LRU
         return True
 
+    def registered_as(self, snapshot: ManifestSnapshot, manifest_id: str) -> None:
+        """Remember the id the platform gave this shape."""
+        self.check_and_update(snapshot)
+        self._seen_hashes[snapshot.manifest_hash] = manifest_id
+
+    def id_of(self, snapshot: ManifestSnapshot) -> Optional[str]:
+        """The id the platform gave this shape, or None if this process has none for it."""
+        return self._seen_hashes.get(snapshot.manifest_hash)
+
     def reset(self) -> None:
         """Reset the tracker state — this process forgets everything it registered.
 
         ⚠ `_seen_hashes` MUST be cleared here, and the first version of it was not.
         `reset()` is the ROLLBACK the caller uses when a registration fails
-        (`generic.py`: "Roll back the tracker so a transient first-trace failure
-        does not suppress every later attempt"). A remembered hash that survived
+        (`otel.py`: a transient first-trace failure must not suppress every
+        later attempt). A remembered hash that survived
         the rollback would suppress the retry, and the next trace citing a
         manifest the backend never stored is exactly the "manifest_id does not
         exist" 400 this whole area exists to avoid.

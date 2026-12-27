@@ -12,7 +12,8 @@ Four kinds, each re-proven on every run, so none can outlive the fact behind it:
     exactly the documented way (its ``signature``). Reported as xfail. If the
     strict check starts PASSING the cell fails, so the line is deleted on the
     commit that notices (the ledger cleans itself); if it fails some OTHER way,
-    the cell fails with the strict detail.
+    the cell fails with the strict detail. While our floor still allows releases with
+    the gap, the line stays and names the release that closed it (``fixed_in``).
 ``PROOFS``
     A fact behind how an item is graded on one loader (MAF ships no script
     runner, so N5 uses the suite's own; openai-agents exposes no metadata, so the
@@ -38,6 +39,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, List, NoReturn, Tuple
 
 import pytest
+from packaging.version import Version
 
 from .oracle import SCENARIO
 
@@ -48,6 +50,12 @@ Check = Callable[[Dict[str, Any]], Tuple[bool, str]]
 class Exemption:
     reason: str
     check: Check
+    #: The release that closed the gap, as (distribution, version): from it on the cell is graded strictly.
+    fixed_in: Tuple[str, str] = ("", "")
+
+    def closed(self, obs: Dict[str, Any]) -> bool:
+        installed = (obs.get("versions") or {}).get(self.fixed_in[0])
+        return bool(installed) and Version(installed) >= Version(self.fixed_in[1])
 
 
 def _proof(key: str, ok: Callable[[Any], bool], want: str) -> Check:
@@ -109,7 +117,8 @@ UPSTREAM_GAPS: Dict[str, Exemption] = {
     "openai-agents:N10": Exemption(
         "lazy materialization copies the skill to .agents/<name> without the exec bit",
         _all(_field(("exec_bit", "source"), lambda v: v is True, "True (the folder keeps it)"),
-             _field(("exec_bit", "copy"), lambda v: v is False, "False (the copy drops it)"))),
+             _field(("exec_bit", "copy"), lambda v: v is False, "False (the copy drops it)")),
+        fixed_in=("openai-agents", "0.30.0")),
     **{f"{name}:N7": _OFFERS_USER_ONLY for name in (
         "google-adk", "openai-agents", "deepagents", "agent-framework", "strands-agents",
         "crewai")},

@@ -65,7 +65,6 @@ def client(monkeypatch):
         ("_PluginClass", None),
         ("_manifest_ids", {}),
         ("_manifest_trackers", {}),
-        ("_pending_manifests", {}),
         ("_skill_router_singleton", None),
         ("_live_runs", {}),
     ):

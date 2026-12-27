@@ -23,6 +23,7 @@ from decimalai import generic
 from decimalai._client import DecimalAIClient
 from decimalai._config import DecimalConfig
 from decimalai.generic import TraceContext
+from decimalai.schema.manifest import ManifestTracker
 from decimalai.skillpkg import identity
 
 SKILL_ID = str(uuid.UUID(int=11))
@@ -163,8 +164,7 @@ class TestTheKwargsReachThePayload:
     def wire(self, monkeypatch) -> _Wire:
         w = _Wire()
         monkeypatch.setattr(cfg, "_client", w.client)
-        monkeypatch.setattr(generic, "_manifest_id", None)
-        monkeypatch.setattr(generic, "_pending_snapshot", None)
+        monkeypatch.setattr(generic, "_manifest_tracker", ManifestTracker())
         return w
 
     def test_through_the_module_level_calls(self, wire):
