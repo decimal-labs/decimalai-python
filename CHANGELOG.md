@@ -6,6 +6,11 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Changed
+
+- `decimalai agents apply-pack` says "Writes version 4 on the agent's Versions page." and "✓ Applied the Support
+  pack to order-support (version 4)", as the dashboard does now. It said "Config v4". Only the wording changed.
+
 ## [0.32.0] — 2026-12-26
 
 **What you'll see after upgrading.** Most agents get one new version, because a version now records more of the
