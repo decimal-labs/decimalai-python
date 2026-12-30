@@ -389,8 +389,8 @@ class TestOutsideAGitRepository:
     a tick, `status` said "clean", and the agent never had the skill (2026-12-30)."""
 
     LACKS = f"Your agents on DecimalAI don't get {REFUND} from this folder"
-    FIX = ("Run `git init` here, then run your program again. "
-           f"Or run `decimalai skills add {REFUND} --to-agent <agent>`.")
+    FIX = ("Run `git init` here and run your program again, "
+           f"or run `decimalai skills add {REFUND} --to-agent <agent>`.")
 
     @pytest.fixture(autouse=True)
     def _plain_folder(self, env):

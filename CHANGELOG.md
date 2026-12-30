@@ -22,6 +22,8 @@ and patch releases are fixes.
   told you. Now every run says which skills the agent lacks and what to do, and stops once it has them:
   run `git init` and then your program again, or run `decimalai skills add <name> --to-agent <agent>`.
   `decimalai skills add` and `decimalai skills status` say it too.
+- An agent's first run says in one line that it was created and which skills it got, and a run without an API key says
+  in its one line which folders in `.agents/skills` the agent doesn't use. Each took two lines.
 - `decimalai skills add` ends with "Run your program again, and ask it:" and a question to try, when your code already
   calls `agent_config()`. It told you to install a package and set a key you were already using. The line about the
   tools a skill wanted to use without asking is shorter: "a coding agent asks you before it uses Bash".
@@ -50,6 +52,8 @@ and patch releases are fixes.
 - An OpenAI moderation check or text-to-speech request made inside a run counted as a model call too, since 0.32.0.
   Made before the answer, it became the model in the agent's version, and the run's question was stored as JSON.
 - The README said publishing a skill needs a paid plan. It is free on every plan.
+- Commands in the README run as they are when you paste them. Many ended in a `# comment`, which a Mac's shell passes
+  to the command.
 - `decimalai eval push` validates scores before creating a client, so malformed or missing scores are
   reported even without an API key.
 

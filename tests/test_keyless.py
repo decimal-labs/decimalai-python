@@ -207,13 +207,14 @@ def test_a_folder_the_project_does_not_list_is_left_out_and_named_once(world, ca
     own(world)
     support = decimalai.agent_config("order-support")
     err = capsys.readouterr().err
-    assert (".agents/skills has skills this project's agents do not use: run-tests. To give one "
-            "to agent 'order-support': decimalai skills add <name>") in err
+    assert err == ("decimalai: no DECIMAL_API_KEY, so agent 'order-support' runs keyless: no traces, and its "
+                   "skills are the ones .decimal/skills.toml lists, not run-tests in .agents/skills "
+                   "(`decimalai skills add <name>` adds one). Add DECIMAL_API_KEY to connect it.\n")
     run = support.run(MESSAGE)
     assert offered(run.system) == ["refund-tone"]
     assert run.load_skill("run-tests").startswith("load_skill: no skill named 'run-tests'")
     decimalai.agent_config("billing")
-    assert "do not use" not in capsys.readouterr().err, "once per project per process"
+    assert "run-tests" not in capsys.readouterr().err, "once per project per process"
 
 
 def test_a_skill_listed_while_the_process_runs_is_offered_from_its_next_run(world):
@@ -543,9 +544,9 @@ def test_adding_a_key_creates_the_agent_copies_the_projects_skills_and_links_the
     assert link["assigned"] == {"order-support": {"acme/refund-policy": "2", "refund-tone": "authored"}}
     assert link["uploaded"] == {"refund-tone": _authored.body_hash(_project(world), "refund-tone")}
     err = capsys.readouterr().err
-    assert "created agent 'order-support'" in err
-    assert ("connected agent 'order-support' to your DecimalAI workspace: copied acme/refund-policy v2, "
-            "refund-tone (uploaded) onto it. From now on its skills live on DecimalAI: change them in "
+    assert err.count("decimalai: ") == 1, "one line, so a first run shows two with the link to it"
+    assert ("connected agent 'order-support' to your DecimalAI workspace: created it there and copied "
+            "acme/refund-policy v2, refund-tone (uploaded) onto it. From now on its skills live on DecimalAI: change them in "
             "the dashboard or with `decimalai skills add`; editing .decimal/skills.toml no longer "
             "changes them. Wrote .decimal/link.toml: commit it.") in err
 
@@ -606,11 +607,12 @@ def test_outside_a_git_checkout_the_run_that_creates_the_agent_says_its_skills_s
     decimalai.agent_config("order-support")
     said = capsys.readouterr().err
     assert workspace.assigned == []
-    assert "agent 'order-support' was not given the skills .decimal/skills.toml lists (acme/refund-policy)" in said
-    assert "Run `git init` here, then run your program again." in said
-    assert "`decimalai skills add acme/refund-policy --to-agent order-support`" in said
+    assert said == ("decimalai: created agent 'order-support' in your DecimalAI workspace, without "
+                    "acme/refund-policy: skills are copied to DecimalAI only from a git repository. Run `git init` "
+                    "here and run your program again, or run "
+                    "`decimalai skills add acme/refund-policy --to-agent order-support`.\n")
     decimalai.agent_config("order-support")   # the agent exists now
-    assert "was not given" not in capsys.readouterr().err, "once per process"
+    assert capsys.readouterr().err == "", "once per process"
 
 
 def started_again(capsys):
@@ -640,15 +642,14 @@ def test_outside_a_git_checkout_every_run_says_that_the_agent_lacks_the_projects
     own(world)
     for _start in range(2):
         said = started_again(capsys)
-        assert ("agent 'order-support' was not given the skills .decimal/skills.toml lists "
-                "(acme/refund-policy, refund-tone)") in said
-        assert "Run `git init` here, then run your program again." in said
+        assert "agent 'order-support' doesn't have acme/refund-policy, refund-tone: " in said
+        assert "Run `git init` here and run your program again" in said
         assert "`decimalai skills add <name> --to-agent order-support`" in said
     assert workspace.assigned == [] and not (world.project / ".decimal/link.toml").exists()
 
     (world.project / ".git").mkdir()          # what it says to do
     said = started_again(capsys)
-    assert "connected agent 'order-support'" in said and "was not given" not in said
+    assert "connected agent 'order-support'" in said and "doesn't have" not in said
     assert len(workspace.assigned) == 1 and len(workspace.synced) == 1
 
 
@@ -660,7 +661,7 @@ def test_outside_a_git_checkout_an_agent_that_has_the_skills_is_not_said_to_lack
     skill_id = lock_entry(world, "acme/refund-policy")["skill_id"]
     workspace.has["order-support"] = [{"skill_id": skill_id, "skill_name": "renamed", "source_skill_slug": None}]
     said = started_again(capsys)
-    assert "lists (refund-tone):" in said, "only the one it lacks"
+    assert "doesn't have refund-tone: " in said, "only the one it lacks"
     workspace.has["order-support"].append({"skill_id": "s-2", "skill_name": "refund-tone"})
     assert started_again(capsys) == ""
     # A copy of its own, forked from the registry's.
@@ -687,7 +688,7 @@ def test_outside_a_git_checkout_a_project_without_skills_has_nothing_to_say(worl
     (world.project / ".git").rmdir()
     with_key(monkeypatch, Workspace())
     decimalai.agent_config("order-support")
-    assert "was not given" not in capsys.readouterr().err
+    assert capsys.readouterr().err == "decimalai: created agent 'order-support' in your DecimalAI workspace.\n"
     assert started_again(capsys) == ""
 
 

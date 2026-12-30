@@ -538,8 +538,10 @@ def _open_prompt(agent_name: str, fallback: Optional[str],
                 "prompt. The next start tries again.", agent_name, exc)
             return SavedPrompt(agent_name=str(agent_name), system_prompt=fallback, is_fallback=True)
         prompt = read_prompt(agent_name, fallback=fallback, **copy_kwargs)
-    if not _disabled_by_init() and not prompt.is_fallback:
-        keyless.connect(prompt.agent_name, router=_get_skill_router, created=created)
+    told = (not _disabled_by_init() and not prompt.is_fallback
+            and keyless.connect(prompt.agent_name, router=_get_skill_router, created=created))
+    if created and not told:
+        keyless.say_created(prompt.agent_name)
     return prompt
 
 

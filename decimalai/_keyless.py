@@ -477,12 +477,15 @@ def announce(agent_name: str) -> None:
     if agent_name in _announced:
         return
     _announced.add(agent_name)
+    skills = ""
     # With files missing it doesn't have the skills the file lists, and each run says which.
-    skills = "" if any(_read_project()[1:]) else (
-        ", and its skills are the ones .decimal/skills.toml lists (`decimalai skills add <name>` adds one)")
+    if not any(_read_project()[1:]):
+        others = _unlisted()
+        skills = (", and its skills are the ones .decimal/skills.toml lists"
+                  + (f", not {some(others)} in .agents/skills" if others else "")
+                  + " (`decimalai skills add <name>` adds one)")
     _say(f"no DECIMAL_API_KEY, so agent {agent_name!r} runs keyless: no traces{skills}. "
          "Add DECIMAL_API_KEY to connect it.")
-    _tell_unlisted(agent_name)
 
 
 def _say_absent(agent_name: Optional[str], registry: Sequence[str], own: Sequence[str]) -> None:
@@ -498,25 +501,21 @@ def _say_absent(agent_name: Optional[str], registry: Sequence[str], own: Sequenc
                  f"missing. To restore {it}: {fix}")
 
 
-def _tell_unlisted(agent_name: str, project: Any = None) -> None:
-    """Say once per project which skill folders in ``.agents/skills`` its agents leave out.
+def _unlisted(project: Any = None) -> List[str]:
+    """The skill folders in ``.agents/skills`` the project's agents leave out, once per project.
 
     The folder is shared with coding tools (Codex, Cursor and others read it), so a
     folder there is not on an agent's list until ``decimalai skills add`` puts it there.
-    One line, so a folder that is there for another tool costs one line per process.
     """
     try:
         from .skillpkg.project import Project
 
         project = project or Project.find()
         names = _authored.unlisted(project)
-        if not names or not _once("unlisted", str(project.directory)):
-            return
-        shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
-        _say(f"{project.rel(project.skills_root)} has skills this project's agents do not use: "
-             f"{shown}. To give one to agent {agent_name!r}: decimalai skills add <name>")
+        return names if names and _once("unlisted", str(project.directory)) else []
     except Exception:
         logger.debug("keyless: could not list the unlisted skill folders", exc_info=True)
+        return []
 
 
 def link_path(project: Any = None) -> Path:
@@ -742,8 +741,11 @@ def create_agent(agent_name: str) -> bool:
         if getattr(exc, "status_code", None) != 409:
             raise
         return False
-    _say(f"created agent {agent_name!r} in your DecimalAI workspace.")
     return True
+
+
+def say_created(agent_name: str) -> None:
+    _say(f"created agent {agent_name!r} in your DecimalAI workspace.")
 
 
 def _identity(client: Any) -> Optional[Dict[str, Optional[str]]]:
@@ -764,7 +766,7 @@ def _identity(client: Any) -> Optional[Dict[str, Optional[str]]]:
             "workspace_id": text(payload.get("workspace_id"))}
 
 
-def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
+def connect(agent_name: str, *, router: Any, created: bool = False) -> bool:
     """Connect this project to the key's workspace for ``agent_name`` once, then watch it.
 
     Runs for a project with something to connect: one with a ``.decimal/skills.toml``
@@ -786,6 +788,7 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
     skills the agent does not have (`_say_not_given`). Not in a pull request's step
     (``manifest_only``): it has the files of a change nobody has merged, and the agent it
     names is live. Never raises: a copy that fails is said, and the agent runs either way.
+    Returns whether its one line also said that this run ``created`` the agent.
     """
     from ._config import _is_manifest_only
     from .skillpkg.project import Project
@@ -793,10 +796,9 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
     try:
         project = Project.find()
         if not in_git(project):
-            _say_not_given(project, agent_name, created=created)
-            return
+            return _say_not_given(project, agent_name, created=created)
         if not created and not project.manifest_path.is_file():
-            return
+            return False
         link = read_link(project)
         linked = link.get("agents") if isinstance(link, dict) else None
         if isinstance(linked, list) and agent_name in linked:
@@ -808,10 +810,12 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
                      f"({', '.join(listed)}) from this step: what it checks isn't merged yet. A run of the agent in "
                      f"this repository copies them; then commit {project.rel(link_path(project))}.")
         else:
-            _connect(project, agent_name, link if isinstance(link, dict) else None, router)
+            return _connect(project, agent_name, link if isinstance(link, dict) else None, router,
+                            created=created)
     except Exception as exc:
         logger.warning("decimalai: could not connect this project for agent %r (continuing); "
                        "the next run tries again.", agent_name, exc_info=not _unanswered(exc))
+    return False
 
 
 def in_git(project: Any) -> bool:
@@ -841,9 +845,9 @@ def how_to_give(names: Sequence[str], agent_name: Optional[str] = None) -> str:
     """Outside a git checkout: why an agent on DecimalAI does not have ``names``, and what to do."""
     skill = shlex.quote(names[0]) if len(names) == 1 else "<name>"
     agent = shlex.quote(agent_name) if agent_name else "<agent>"
-    return ("a skill is copied onto an agent on DecimalAI only in a git repository, where the record of "
-            "it can be committed. Run `git init` here, then run your program again. Or run "
-            f"`decimalai skills add {skill} --to-agent {agent}`.")
+    # Only there can the record of the copy (.decimal/link.toml) be committed.
+    return ("skills are copied to DecimalAI only from a git repository. Run `git init` here and run your "
+            f"program again, or run `decimalai skills add {skill} --to-agent {agent}`.")
 
 
 def left_behind(project: Any) -> List[str]:
@@ -854,7 +858,7 @@ def left_behind(project: Any) -> List[str]:
     return sorted({*_wanted(project), *_own(project)})
 
 
-def _say_not_given(project: Any, agent_name: str, *, created: bool) -> None:
+def _say_not_given(project: Any, agent_name: str, *, created: bool) -> bool:
     """Outside a git checkout nothing is copied onto an agent: say so, on every start, while the
     agent lacks a skill the project lists.
 
@@ -868,7 +872,7 @@ def _say_not_given(project: Any, agent_name: str, *, created: bool) -> None:
     link = read_link(project)
     linked = link.get("agents") if isinstance(link, dict) else None
     if not created and (_is_manifest_only() or (isinstance(linked, list) and agent_name in linked)):
-        return
+        return False
     files = _files_only(link)
     # Each skill as the project names it -> the names and ids the agent would have it under.
     listed: Dict[str, Set[str]] = {
@@ -879,12 +883,15 @@ def _say_not_given(project: Any, agent_name: str, *, created: bool) -> None:
     if listed and not created:
         has = _skills_of(agent_name)
         if has is None:
-            return
+            return False
         listed = {name: known for name, known in listed.items() if not known & has}
     missing = sorted(listed)
-    if missing and _once("not given", str(project.directory), agent_name):
-        _say(f"agent {agent_name!r} was not given the skills {project.rel(project.manifest_path)} lists "
-             f"({some(missing)}): {how_to_give(missing, agent_name)}")
+    if not missing or not _once("not given", str(project.directory), agent_name):
+        return False
+    lacks = (f"created agent {agent_name!r} in your DecimalAI workspace, without" if created
+             else f"agent {agent_name!r} doesn't have")
+    _say(f"{lacks} {some(missing)}: {how_to_give(missing, agent_name)}")
+    return created
 
 
 def _skills_of(agent_name: str) -> Optional[Set[str]]:
@@ -1139,7 +1146,8 @@ def _say_edited(project: Any, agent_name: str, wanted: Mapping[str, _Wanted]) ->
                  "fork to the agent.")
 
 
-def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], router: Any) -> None:
+def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], router: Any, *,
+             created: bool) -> bool:
     from ._client import _answer_within
     from ._config import _get_client, _get_config
 
@@ -1147,10 +1155,10 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
     with _answer_within(_FIRST_RUN_WAIT_S):
         identity = _identity(_get_client())
     if identity is None:
-        return
+        return False
     if link and not link.get("damaged") and _elsewhere(link, url, identity):
         _leave_elsewhere(project, link, url, identity)
-        return
+        return False
     usable = link if link and not link.get("damaged") else {}
     files = _files_only(usable)
     every = _wanted(project)
@@ -1186,7 +1194,8 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
                           assigned=assigned_all, uploaded={**_uploaded(usable), **uploaded},
                           files_only=files)
     if changed:
-        copied = f"copied {', '.join(labels)} onto it. " if labels else ""
+        did = (["created it there"] if created else []) + ([f"copied {', '.join(labels)} onto it"] if labels else [])
+        copied = f"{' and '.join(did)}. " if did else ""
         copied += _left_out(agent_name, left_out)
         _say(f"connected agent {agent_name!r} to your DecimalAI workspace: {copied}From now on "
              "its skills live on DecimalAI: change them in the dashboard or with `decimalai "
@@ -1194,6 +1203,7 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
              f"Wrote {project.rel(link_path(project))}: commit it.")
     _say_edited(project, agent_name, wanted)
     _say_failed(agent_name, failed)
+    return created and changed
 
 
 def _left_out(agent_name: str, names: Sequence[str]) -> str:
@@ -1247,4 +1257,7 @@ def _check(project: Any, agent_name: str, link: Dict[str, Any]) -> None:
              f"{'does' if one else 'do'} not match DecimalAI's copy, which agent {agent_name!r} "
              f"uses: run `decimalai skills sync` to sync {'it' if one else 'them'} (a change "
              "made on DecimalAI wins).")
-    _tell_unlisted(agent_name, project)
+    others = _unlisted(project)
+    if others:
+        _say(f"{project.rel(project.skills_root)} has skills this project's agents do not use: "
+             f"{some(others)}. To give one to agent {agent_name!r}: decimalai skills add <name>")
