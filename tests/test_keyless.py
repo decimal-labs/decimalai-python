@@ -25,6 +25,7 @@ goes through the HTTP client it uses against the platform.
 
 from __future__ import annotations
 
+import shutil
 import socket
 import urllib.parse
 from types import SimpleNamespace
@@ -220,6 +221,36 @@ def test_a_skill_listed_while_the_process_runs_is_offered_from_its_next_run(worl
     assert offered(support.run(MESSAGE).system) == []
     own(world)
     assert offered(support.run(MESSAGE).system) == ["refund-tone"]
+
+
+def test_every_run_names_the_listed_skills_whose_files_are_missing(world, capsys):
+    """The agent ran without the skill, after a line that said its skills are the ones listed."""
+    add("acme/refund-policy")
+    own(world)
+    for name in ("acme-refund-policy", "refund-tone"):
+        shutil.rmtree(world.project / ".agents" / "skills" / name)
+    support = decimalai.agent_config("order-support")
+    started = capsys.readouterr().err
+    assert "runs keyless" in started and "its skills are" not in started
+    for _ in range(2):
+        run = support.run(MESSAGE)
+        assert offered(run.system) == []
+        assert capsys.readouterr().err.splitlines() == [
+            "decimalai: agent 'order-support' runs without acme/refund-policy: .decimal/skills.toml "
+            "lists it, but its files are missing. To restore it: decimalai skills install",
+            "decimalai: agent 'order-support' runs without refund-tone: .decimal/skills.toml lists it, "
+            "but its files are missing. To restore it: put .agents/skills/refund-tone/SKILL.md back, or "
+            "take it off the list with `decimalai skills remove refund-tone`"]
+    assert skillpkg.install().ok
+    write_own(world)
+    assert offered(support.run(MESSAGE).system) == ["acme/refund-policy", "refund-tone"]
+    assert capsys.readouterr().err == ""
+
+
+def test_a_listed_skill_never_installed_is_named_as_missing(world, capsys):
+    assert skillpkg.add("acme/refund-policy", interactive=False, no_install=True).ok
+    decimalai.agent_config("order-support").run(MESSAGE)
+    assert "runs without acme/refund-policy: " in capsys.readouterr().err
 
 
 def test_a_listed_skill_too_long_to_serve_is_refused_when_loaded(world):
@@ -705,6 +736,22 @@ def test_a_skill_that_cannot_be_copied_is_said_and_left_to_the_person(world, mon
     assert ("agent 'order-support' gets its skills from DecimalAI, and .decimal/skills.toml lists "
             "acme/refund-policy, which it was not given. Add one with `decimalai skills add <name>` "
             "or in the dashboard; editing the file does not.") in capsys.readouterr().err
+
+
+def test_a_listed_skill_with_nothing_to_copy_is_named(world, monkeypatch, capsys):
+    """One never installed here has no version to assign, and one you wrote has no text: the agent
+    connected without them, and nothing said so."""
+    assert skillpkg.add("acme/refund-policy", interactive=False, no_install=True).ok
+    own(world)
+    shutil.rmtree(world.project / ".agents" / "skills" / "refund-tone")
+    with_key(monkeypatch, Workspace())
+    decimalai.agent_config("order-support")
+    said = capsys.readouterr().err
+    assert ("could not copy acme/refund-policy (not installed here); refund-tone (no "
+            ".agents/skills/refund-tone/SKILL.md) onto it. Add them with `decimalai skills add <name>`") in said
+    keyless._told.clear()
+    decimalai.agent_config("order-support")
+    assert "lists acme/refund-policy, which it was not given" in capsys.readouterr().err
 
 
 def test_a_platform_from_before_the_new_conflict_rule_is_synced_with_newer_wins(world, monkeypatch, capsys):

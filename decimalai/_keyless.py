@@ -200,6 +200,12 @@ def project_skills(project: Any = None) -> Dict[str, Offer]:
     exists and was not installed from the registry, keyed by folder name. Nothing else
     in ``.agents/skills`` is listed.
     """
+    return _read_project(project)[0]
+
+
+def _read_project(project: Any = None) -> Tuple[Dict[str, Offer], List[str], List[str]]:
+    """``project_skills()``, and the names listed without text on disk to serve: registry skills,
+    then skills you wrote."""
     from .skillpkg import lock as _lock
     from .skillpkg import manifest as _manifest
     from .skillpkg.project import Project
@@ -208,12 +214,12 @@ def project_skills(project: Any = None) -> Dict[str, Offer]:
     try:
         project = project or Project.find()
         if not project.manifest_path.is_file():
-            return {}
+            return {}, [], []
         wanted = _manifest.load(project, missing_ok=True)
         entries = _lock.locked_entries(project) or {}
     except Exception:
         logger.debug("keyless: could not read the project's skills", exc_info=True)
-        return {}
+        return {}, [], []
 
     def read(path: Path) -> Optional[Dict[str, Any]]:
         try:
@@ -232,20 +238,19 @@ def project_skills(project: Any = None) -> Dict[str, Offer]:
             continue
         out[name] = Offer(name=name, description=_one_line(parsed.get("description")), path=path,
                           version=entry.get("version") if isinstance(entry.get("version"), int) else None)
-        if len(out) >= _MAX_PROJECT_SKILLS:
-            return out
+    absent = sorted(name for name in wanted if name not in out)
+    own_absent: List[str] = []
     for name in _authored.listed(project):
         if name in out or name in entries:
             continue  # a registry install of that folder name: the lock's entry is the skill
         path = _authored.skill_md(project, name)
         parsed = read(path)
         if not parsed:
+            own_absent.append(name)
             continue
         out[name] = Offer(name=name, description=_one_line(parsed.get("description")), path=path,
                           authored=True)
-        if len(out) >= _MAX_PROJECT_SKILLS:
-            break
-    return out
+    return dict(list(out.items())[:_MAX_PROJECT_SKILLS]), absent, own_absent
 
 
 def _body(offer: Offer) -> Optional[str]:
@@ -289,6 +294,8 @@ class KeylessSkillRouter:
         self._run_routing_ids: "OrderedDict[str, str]" = OrderedDict()
         #: run key -> names whose text that run was served.
         self._loads: "OrderedDict[str, Set[str]]" = OrderedDict()
+        #: The last run told that skills it lists have no files.
+        self._told_absent: Optional[str] = None
 
     def __repr__(self) -> str:
         return "<KeylessSkillRouter (the project's skills)>"
@@ -316,7 +323,10 @@ class KeylessSkillRouter:
         )
 
         _run_line.run_started(scope)
-        local = project_skills(self._project())
+        local, *absent = _read_project(self._project())
+        if any(absent) and (scope is None or scope != self._told_absent):
+            self._told_absent = scope
+            _say_absent(agent_name, *absent)
         offers = list(local.values())
         menu = render_menu(offers)
         delivered: List[str] = []
@@ -467,10 +477,25 @@ def announce(agent_name: str) -> None:
     if agent_name in _announced:
         return
     _announced.add(agent_name)
-    _say(f"no DECIMAL_API_KEY, so agent {agent_name!r} runs keyless: no traces, and its skills "
-         "are the ones .decimal/skills.toml lists (`decimalai skills add <name>` adds one). "
+    # With files missing it doesn't have the skills the file lists, and each run says which.
+    skills = "" if any(_read_project()[1:]) else (
+        ", and its skills are the ones .decimal/skills.toml lists (`decimalai skills add <name>` adds one)")
+    _say(f"no DECIMAL_API_KEY, so agent {agent_name!r} runs keyless: no traces{skills}. "
          "Add DECIMAL_API_KEY to connect it.")
     _tell_unlisted(agent_name)
+
+
+def _say_absent(agent_name: Optional[str], registry: Sequence[str], own: Sequence[str]) -> None:
+    """Name the skills this run goes without because the project lists them and lacks their files."""
+    who = f"agent {agent_name!r}" if agent_name else "this agent"
+    for names, fix in ((registry, "decimalai skills install"),
+                       (own, "put .agents/skills/<name>/SKILL.md back, or take it off the list with "
+                             "`decimalai skills remove <name>`")):
+        if names:
+            it, its = ("it", "its") if len(names) == 1 else ("them", "their")
+            fix = fix.replace("<name>", shlex.quote(names[0])) if len(names) == 1 else fix
+            _say(f"{who} runs without {some(names)}: .decimal/skills.toml lists {it}, but {its} files are "
+                 f"missing. To restore {it}: {fix}")
 
 
 def _tell_unlisted(agent_name: str, project: Any = None) -> None:
@@ -800,6 +825,18 @@ def some(names: Sequence[str]) -> str:
     return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
 
 
+def _uncopied(project: Any) -> Tuple[List[str], List[str]]:
+    """What the project lists that can't be copied onto an agent from here: registry skills never
+    installed (nothing records which version they are), and skills you wrote whose file is gone."""
+    from .skillpkg import manifest as _manifest
+
+    if not project.manifest_path.is_file():
+        return [], []
+    known, own = _wanted(project), {*_own(project), *_authored.managed(project)}
+    return (sorted(n for n in _manifest.load(project, missing_ok=True) if n not in known),
+            [n for n in _authored.listed(project) if n not in own])
+
+
 def how_to_give(names: Sequence[str], agent_name: Optional[str] = None) -> str:
     """Outside a git checkout: why an agent on DecimalAI does not have ``names``, and what to do."""
     skill = shlex.quote(names[0]) if len(names) == 1 else "<name>"
@@ -836,6 +873,7 @@ def _say_not_given(project: Any, agent_name: str, *, created: bool) -> None:
     # Each skill as the project names it -> the names and ids the agent would have it under.
     listed: Dict[str, Set[str]] = {
         name: {name, want.skill_id} for name, want in _wanted(project).items() if name not in files}
+    listed.update({name: {name} for name in _uncopied(project)[0] if name not in files})
     for folder, descriptor in _own(project).items():
         listed[folder] = {folder, str(descriptor.get("name") or folder)}
     if listed and not created:
@@ -1136,6 +1174,9 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
                 done.update(assigned)
                 labels += said
                 failed += refused
+    absent, own_absent = _uncopied(project)
+    failed += [f"{name} (not installed here)" for name in absent if name not in files]
+    failed += [f"{name} (no {project.rel(_authored.skill_md(project, name))})" for name in own_absent]
     agents = list(usable.get("agents") or []) if isinstance(usable.get("agents"), list) else []
     agents = [a for a in agents if isinstance(a, str)]
     assigned_all = {a: _record_of(project, usable, a) for a in agents}
@@ -1183,7 +1224,8 @@ def _check(project: Any, agent_name: str, link: Dict[str, Any]) -> None:
     wanted = {name: want for name, want in _wanted(project).items() if name not in files}
     listed = [n for n in _authored.listed(project) if _authored.is_own_folder(project, n)]
     manifest = project.rel(project.manifest_path)
-    missing = sorted([n for n in wanted if n not in given] + [n for n in listed if n not in given])
+    absent = [n for n in _uncopied(project)[0] if n not in files]
+    missing = sorted(n for n in (*wanted, *listed, *absent) if n not in given)
     if missing and _once("missing", agent_name, *missing):
         _say(f"agent {agent_name!r} gets its skills from DecimalAI, and {manifest} lists "
              f"{', '.join(missing)}, which it was not given. Add one with `decimalai skills add "
