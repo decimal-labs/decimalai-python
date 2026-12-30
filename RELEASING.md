@@ -214,6 +214,9 @@ met**, so: run the gate, then cut the GitHub Release and let `publish.yml` do th
    Commit both files and land them. That `make test` is the first run of the backend's SDK tests
    against this release: a removed or renamed public API breaks them here (0.20.0's removal of
    `project=` broke seven). Fix those callers in the same change.
+9. **Raise the production check's library version.** A scheduled check of the live service installs a
+   pinned `decimalai`, so it goes on testing the old release until someone moves the pin. Set it to
+   `$VERSION`, and run the check once.
 
 ### What the script does
 
