@@ -56,6 +56,7 @@ HIERARCHY = {
     "SkillpkgError": (1, "error", "Exception"),
     "JournalConflictError": (1, "journal_conflict", "SkillpkgError"),
     "SkillsBusyError": (1, "busy", "SkillpkgError"),
+    "NotWritableError": (1, "not_writable", "SkillpkgError"),
     "UsageError": (2, "usage", "SkillpkgError"),
     "SkillsLockError": (3, "lock_unreadable", "SkillpkgError"),
     "LegacyLockError": (3, "legacy_lock", "SkillsLockError"),
@@ -102,6 +103,10 @@ FIXES = {
     "SkillsBusyError": (
         "wait for the other `decimalai skills` command to finish; if none is running, "
         "delete `.decimal/.skills.lck`"
+    ),
+    "NotWritableError": (
+        "if a coding tool ran this command, its sandbox is the likely cause: approve running the "
+        "command outside the sandbox. Otherwise check the permissions of `.agents` and `.decimal`"
     ),
     "UsageError": "run `decimalai skills --help` for the accepted forms",
     "SkillsLockError": (

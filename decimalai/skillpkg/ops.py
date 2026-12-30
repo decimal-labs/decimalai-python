@@ -15,7 +15,8 @@ first folder moves leaves the project exactly as it was:
    state of every folder; refuse local edits and unmanaged folders the plan would
    replace, and a ``.agents/.claude-plugin/plugin.json`` this engine did not write,
    unless ``force`` (which backs each one up to ``.decimal/backup/<txid>/`` first); a
-   folder with a symlink, or with a file the engine cannot read, is refused even then;
+   folder with a symlink, or with a file the engine cannot read, is refused even then, as
+   is a skills root that cannot be written;
 4. fetch every bundle and stage every folder under ``.decimal/staging/<txid>/``, each
    byte checked against the registry's declaration (``install --frozen``: the lock's);
 5. apply one skill at a time: the folder is swapped whole behind a journal and the lock
@@ -39,10 +40,12 @@ before, and never in a frozen install: the lock records that the version was acc
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
@@ -74,6 +77,7 @@ from .errors import (
     LockHashMismatch,
     LockOutOfDateError,
     ModifiedFolderError,
+    NotWritableError,
     OfflineError,
     Result,
     SkillBlockedError,
@@ -532,6 +536,10 @@ def _call(
     return run.result()
 
 
+#: What a folder nobody may write to answers: permissions, a sandbox, a read-only disk.
+_WRITE_REFUSED = (errno.EACCES, errno.EPERM, errno.EROFS)
+
+
 def _os_error(exc: OSError) -> SkillpkgError:
     """A failure of the filesystem itself, reported like any refusal (exit 1).
 
@@ -540,12 +548,46 @@ def _os_error(exc: OSError) -> SkillpkgError:
     permission the project's own `.decimal/` lacks or a full disk.
     """
     where = f": {exc.filename}" if exc.filename else ""
+    if exc.errno in _WRITE_REFUSED:
+        return NotWritableError(
+            f"something is blocking a file this command has to change ({exc.strerror}{where})",
+            path=exc.filename if isinstance(exc.filename, str) else None,
+            details={"errno": exc.errno})
     return SkillpkgError(
         f"the filesystem refused the operation ({exc.strerror or exc}{where})",
         path=exc.filename if isinstance(exc.filename, str) else None,
         fix="check the permissions of the project's files and the free disk space, then "
             "run the command again; `decimalai skills status` shows what is installed",
         details={"errno": exc.errno} if exc.errno is not None else None)
+
+
+def _check_writable(project: Project) -> None:
+    """Refuse when the skills root can't be written, before a download is counted for nothing.
+
+    Tried rather than looked up: a sandbox (Codex keeps `.agents` read-only) refuses the write
+    whatever the folder's permissions say. Nothing is left behind.
+    """
+    root = project.skills_root
+    project.refuse_symlinks(root)
+    made = []
+    try:
+        for folder in (project.agents_dir, root):
+            if not folder.is_dir():
+                folder.mkdir()
+                made.append(folder)
+        fd, name = tempfile.mkstemp(prefix=".decimalai-", dir=root)
+        os.close(fd)
+        os.unlink(name)
+    except OSError as exc:
+        if exc.errno not in _WRITE_REFUSED:
+            raise
+        raise NotWritableError(
+            f"nothing was downloaded: something is blocking `{ROOT}`, where a skill's files go "
+            f"({exc.strerror})", path=root, details={"errno": exc.errno}) from None
+    finally:
+        for folder in reversed(made):
+            with contextlib.suppress(OSError):
+                folder.rmdir()
 
 
 def _result(run: Optional[_Run], errors: Sequence[SkillpkgError]) -> Result:
@@ -1163,6 +1205,8 @@ def _execute(run: _Run, ctx: _Project, plan: _Plan, *, purpose: str, force: bool
 
     project = run.project
     txid = fs.new_txid()
+    if plan.steps:
+        _check_writable(project)
     try:
         _fetch_all(run, plan, purpose=purpose)
         for step in plan.steps:
@@ -1342,6 +1386,8 @@ def _install_frozen(run: _Run, *, force: bool) -> None:
         raise OfflineError(f"{names} must be fetched, and offline mode is on")
 
     txid = fs.new_txid()
+    if plan.steps:
+        _check_writable(project)
     try:
         _fetch_all(run, plan, purpose="frozen")
         for step in plan.steps:

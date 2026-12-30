@@ -7,7 +7,7 @@ code  meaning
 ====  =====================================================================================
 0     ok
 1     ``status --check`` or ``verify`` found problems; a journal conflict; another run holds
-      the project
+      the project; its files can't be written
 2     usage error
 3     the lock or the manifest is missing or unreadable, or the lock is a version 1 or npx lock
 4     the lock is out of date with ``.decimal/skills.toml`` (``install --frozen``)
@@ -46,6 +46,7 @@ __all__ = [
     "Result",
     "SkillpkgError",
     # 1
+    "NotWritableError",
     "JournalConflictError",
     "SkillsBusyError",
     # 2
@@ -213,6 +214,17 @@ class SkillsBusyError(SkillpkgError):
     fix = (
         "wait for the other `decimalai skills` command to finish; if none is running, "
         "delete `.decimal/.skills.lck`"
+    )
+
+
+class NotWritableError(SkillpkgError):
+    """The project's files can't be written, which is found out before anything is downloaded."""
+
+    exit_code = ExitCode.PROBLEMS
+    code = "not_writable"
+    fix = (
+        "if a coding tool ran this command, its sandbox is the likely cause: approve running the "
+        "command outside the sandbox. Otherwise check the permissions of `.agents` and `.decimal`"
     )
 
 

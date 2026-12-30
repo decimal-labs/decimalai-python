@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -107,6 +108,9 @@ class Env:
         for p in (self.project.manifest_path, self.project.lock_path):
             out[p.name] = p.read_bytes() if p.exists() else None
         return out
+
+    def manifest_missing(self) -> bool:
+        return not self.project.manifest_path.exists()
 
     def routes(self) -> list:
         return [r.route for r in self.registry.requests]
@@ -722,6 +726,43 @@ class TestAdd:
         result = env.run("add", REFUND)
         assert result.exit_code == 6, result.output
         assert not env.folder().exists()
+
+    @pytest.mark.skipif(not POSIX or os.geteuid() == 0, reason="needs permissions that hold")
+    @pytest.mark.parametrize("blocked", [".agents/skills", ".agents", "."])
+    def test_a_folder_it_cannot_write_is_found_out_before_the_download(self, env, blocked):
+        """Codex keeps .agents read-only. The skill was downloaded, and counted, before the write
+        failed with a hint about the disk."""
+        env.skill()
+        (env.dir / ".decimal").mkdir()
+        folder = env.dir / blocked
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o555)
+        try:
+            result = env.run("add", REFUND)
+        finally:
+            folder.chmod(0o755)
+        assert result.exit_code == 1, result.output
+        assert "nothing was downloaded: something is blocking `.agents/skills`" in result.output
+        assert "approve running the command outside the sandbox" in result.output
+        assert "disk" not in result.output
+        assert "bundle" not in env.routes(), env.routes()
+        assert env.manifest_missing()
+        assert env.run("add", REFUND).exit_code == 0
+
+    @pytest.mark.skipif(not POSIX or os.geteuid() == 0, reason="needs permissions that hold")
+    def test_a_frozen_install_finds_it_out_too(self, env):
+        env.skill()
+        _added(env)
+        shutil.rmtree(env.folder())
+        asked = len(env.registry.requests)
+        root = env.dir / ".agents" / "skills"
+        root.chmod(0o555)
+        try:
+            result = env.run("install", "--frozen")
+        finally:
+            root.chmod(0o755)
+        assert result.exit_code == 1 and "nothing was downloaded" in result.output
+        assert len(env.registry.requests) == asked
 
     def test_an_unreachable_registry_is_8(self, env):
         result = CliRunner().invoke(cli, [

@@ -107,9 +107,35 @@ def test_a_skill_you_wrote_is_listed_for_the_projects_agents(project):
     assert result.exit_code == 0, result.output
     assert "listed refund-tone (a skill you wrote) under [authored] in .decimal/skills.toml" in result.output
     assert _authored.listed(project) == ["refund-tone"]
-    assert not (project.state_dir / "skills.lock").exists(), "nothing was installed"
+    assert _authored.managed(project) == {}, "nothing was installed"
     again = run("add", "refund-tone")
     assert "refund-tone is already listed" in again.output
+
+
+def test_a_skill_you_wrote_can_be_loaded_as_soon_as_it_is_added(project):
+    """The command showed a tick, then `sandbox_skills()`, `deepagents.skills()` and the other
+    loaders stopped until `decimalai skills install` had written the lock they look for."""
+    import decimalai
+
+    assert run("add", "refund-tone").exit_code == 0
+    assert (decimalai.skills_dir() / "refund-tone" / "SKILL.md").is_file()
+    before = {p: p.read_bytes() for p in project.directory.rglob("*") if p.is_file()}
+    assert run("install").exit_code == 0
+    assert {p: p.read_bytes() for p in project.directory.rglob("*") if p.is_file()} == before
+
+
+def test_only_recording_a_skill_you_wrote_writes_no_lock(project):
+    assert run("add", "refund-tone", "--no-install").exit_code == 0
+    assert not project.lock_path.exists()
+
+
+def test_adding_a_skill_you_wrote_downloads_none_of_the_others(project, registry):
+    assert run("add", "acme/order-tracking", "--no-install", url=registry.url).exit_code == 0
+    asked = len(registry.requests)
+    result = run("add", "refund-tone")
+    assert result.exit_code == 0, result.output
+    assert "run `decimalai skills install`" in result.output
+    assert len(registry.requests) == asked and not project.lock_path.exists()
 
 
 def test_remove_takes_a_skill_you_wrote_off_the_list_and_keeps_its_folder(project):

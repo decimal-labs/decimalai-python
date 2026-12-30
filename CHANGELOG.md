@@ -36,6 +36,11 @@ and patch releases are fixes.
   5 seconds, to see whether DecimalAI is back. On a slow connection runs are still sent, in the background.
 - An agent whose saved prompt can't be read because DecimalAI is overloaded (HTTP 429) uses its saved copy or
   `fallback=`, as it does for any other outage. It stopped.
+- `decimalai skills add` for a skill you wrote now writes the lock file too. `sandbox_skills()`, `deepagents.skills()`
+  and the other loaders stopped with `SkillsNotInstalledError` until you ran `decimalai skills install`.
+- `decimalai skills add` checks that it can write to `.agents` before it downloads anything. When a coding tool's
+  sandbox blocks the folder, as Codex's does, it says so, and to approve running the command outside the sandbox. It
+  blamed the disk, after the download.
 - CrewAI on an OpenAI model: since 0.32.0 each run showed a model call that never happened. It was CrewAI's free check
   of how long the prompt is. Only calls a model answered, or failed to answer, are model calls now.
 - An OpenAI moderation check or text-to-speech request made inside a run counted as a model call too, since 0.32.0.

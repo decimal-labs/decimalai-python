@@ -568,6 +568,7 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
             click.echo(f"  • {name} is a skill you wrote: its folder, "
                        f"{project.rel(project.skill_dir(name))}, is already in the project, "
                        "where coding agents read it")
+    from ..skillpkg.ops import _os_error
         else:
             try:
                 added = _authored.add(project, name)
@@ -583,6 +584,10 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
                 click.echo(f"  • {name} is already listed in {where}")
             if to_agent is None and not files and name in _left_behind(project, api_key):
                 _say_left_behind([name])
+            except OSError as exc:
+                error = _os_error(exc)
+                click.echo(f"  ✗ {error}", err=True)
+                raise SystemExit(int(error.exit_code))
         if to_agent is not None:
             _add_to_agent(project, ref, to_agent, yes=yes, api_key=api_key, base_url=base_url,
                           connected=False)
@@ -592,6 +597,8 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
     link_file = _keyless.link_path(project)
     link_before = link_file.read_bytes() if link_file.is_file() else None
     result = skillpkg.add(ref, yes=yes, force=force, no_install=no_install,
+            if not no_install:
+                _lock_for_loaders(project)
                           directory=directory, api_key=api_key or None, base_url=base_url,
                           **_gate())
     _print_result(result)
@@ -629,6 +636,25 @@ def _agents_unchanged(project: Any, ref: str, agents: List[str]) -> None:
            else f"agents {', '.join(sorted(agents))} on DecimalAI are")
     to = (f"it too: decimalai skills add {shlex.quote(ref)} --to-agent {shlex.quote(agents[0])}"
           if one else f"one too: decimalai skills add {shlex.quote(ref)} --to-agent <name>")
+def _lock_for_loaders(project: Any) -> None:
+    """Give a project whose skills are all its own the (empty) lock that `skills install` writes:
+    `sandbox_skills()`, `deepagents.skills()` and the other loaders stop in a project without one."""
+    from .. import skillpkg
+    from ..skillpkg import manifest as _manifest
+
+    if project.lock_path.exists():
+        return
+    if _manifest.load(project, missing_ok=True).entries:
+        # Installing those would download them, which this command was not asked for.
+        click.echo(f"  • {project.rel(project.manifest_path)} also lists skills from the registry that "
+                   "aren't installed: run `decimalai skills install`")
+        return
+    result = skillpkg.install(directory=str(project.directory))
+    if not result.ok:
+        _print_result(result)
+        _exit(result)
+
+
     click.echo(f"  • {who} unchanged (this project is connected: "
                f"{project.rel(_keyless.link_path(project))}). To add the skill to {to}")
 
