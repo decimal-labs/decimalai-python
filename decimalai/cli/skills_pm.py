@@ -384,6 +384,7 @@ def _next_steps(project: Any, change: Any, base_url: str, *, python: bool = True
     code, _deps = _project_texts(project.directory) if python else ([], [])
     if _project_framework(project.directory) and any(_AGENT_CONFIG.search(text) for text in code):
         _about(name, skill_id, base_url)
+        _coding_tools(project)
         click.echo("")
         click.echo(f"  {'Run `git init`, then run' if git_first else 'Run'} your program again, and ask it:")
         _ask(question, from_tests)
@@ -392,12 +393,16 @@ def _next_steps(project: Any, change: Any, base_url: str, *, python: bool = True
     click.echo("")
     click.echo("  Now try it. Ask your agent:")
     _ask(question, from_tests)
-    click.echo("")
-    click.echo("  In Cursor, Copilot, Cline, Warp or Codex: start a new chat in this project.")
-    click.echo(f"  In Claude Code: claude --plugin-dir {shlex.quote(str(project.agents_dir))}")
+    _coding_tools(project)
     if python:
         _python_step(project, question)
     _about(name, skill_id, base_url)
+
+
+def _coding_tools(project: Any) -> None:
+    click.echo("")
+    click.echo("  In Cursor, Copilot, Cline, Warp or Codex: start a new chat in this project.")
+    click.echo(f"  In Claude Code: claude --plugin-dir {shlex.quote(str(project.agents_dir))}")
 
 
 def _ask(question: str, from_tests: Optional[str]) -> None:

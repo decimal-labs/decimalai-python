@@ -361,8 +361,8 @@ class TestAddNamesTheProjectsFramework:
         output = env.run("add", REFUND).output
         before, after = output.split("  Run your program again, and ask it:\n")
         assert after.splitlines()[1] == f"    Use the {REFUND_DIR} skill. Which command refunds an order that shipped?"
-        assert f"/skills/{skill.skill_id}" in before and "install --frozen" in before
-        for noise in ("pip install", "API_KEY", "In Cursor", "Now try it.", "docs.decimal.ai"):
+        assert f"/skills/{skill.skill_id}" in before and "claude --plugin-dir" in before
+        for noise in ("pip install", "API_KEY", "Now try it.", "docs.decimal.ai"):
             assert noise not in output
 
     def test_a_program_that_does_not_use_decimalai_yet_is_told_how(self, env):
