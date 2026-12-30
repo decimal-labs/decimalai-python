@@ -538,10 +538,36 @@ class TestClaudeCacheSplit:
             cache_creation_input_tokens=0))
         assert (call.input_tokens, call.cache_read_tokens, call.cache_creation_tokens) == (17, 2845, 0)
 
-    def test_an_openai_call_keeps_its_own_convention(self):
-        """OpenAI's cached tokens are a subset of its input, which stays whole."""
-        call = self._record({"_type": "openai-chat", "model": "gpt-5.4-mini"}, {
+    @pytest.mark.parametrize("params", [
+        {"_type": "openai-chat", "model": "gpt-5.4-mini"},
+        {"_type": "chat-google-generative-ai", "model": "gemini-3.8-flash"},
+        {"_type": "openai-chat", "model": "deepseek-chat"},
+    ])
+    def test_any_other_providers_cached_tokens_stay_part_of_the_input(self, params):
+        """They are a subset of the input, which stays whole. Up to 0.32 they were dropped, so a
+        long prompt OpenAI had cached was shown at several times what it cost."""
+        call = self._record(params, {
             "input_tokens": 2115, "output_tokens": 300, "total_tokens": 2415,
             "input_token_details": {"cache_read": 2048}})
-        assert call.input_tokens == 2115
-        assert call.cache_read_tokens is None and call.cache_creation_tokens is None
+        assert (call.input_tokens, call.cache_read_tokens, call.cache_creation_tokens) == (2115, 2048, None)
+
+    def test_openais_priority_tier_names_itself_in_the_key(self):
+        base = pytest.importorskip("langchain_openai.chat_models.base")
+        usage = base._create_usage_metadata({
+            "prompt_tokens": 2115, "completion_tokens": 300, "total_tokens": 2415,
+            "prompt_tokens_details": {"cached_tokens": 2048}}, "priority")
+        call = self._record({"_type": "openai-chat", "model": "gpt-5.4-mini"}, usage)
+        assert (call.input_tokens, call.cache_read_tokens) == (2115, 2048)
+
+    def test_a_provider_that_says_nothing_of_a_cache(self):
+        call = self._record({"_type": "openai-chat", "model": "gpt-5.4-mini"}, {
+            "input_tokens": 2115, "output_tokens": 300, "total_tokens": 2415})
+        assert (call.input_tokens, call.cache_read_tokens) == (2115, None)
+
+    def test_claude_behind_another_providers_class_keeps_its_split(self):
+        """The platform prices a call by its model's name: Claude's cached tokens are added to the
+        input, so they can't also be in it."""
+        call = self._record({"_type": "openai-chat", "model": "anthropic/claude-haiku-5-5"}, {
+            "input_tokens": 2115, "output_tokens": 300, "total_tokens": 2415,
+            "input_token_details": {"cache_read": 2048}})
+        assert (call.input_tokens, call.cache_read_tokens) == (67, 2048)

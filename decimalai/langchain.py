@@ -52,6 +52,7 @@ except Exception:  # noqa: BLE001 - any import failure means "not installed"
     _CallbackBase = object  # type: ignore[assignment,misc]
     _Message = type("_Message", (), {})  # type: ignore[assignment,misc]
 
+from ._session_ids import enclosing_session_id, session_id_of
 from ._usage import anthropic_cache_split
 from .integrations._lc_compat import (
     declared_model,
@@ -1389,6 +1390,7 @@ class _RunState:
         "routing_id",
         "native_loads", "native_skills", "native_listing", "skill_reads",
         "config_agent_name", "config_prompt",
+        "session_id",
     )
 
     def __init__(
@@ -1455,6 +1457,9 @@ class _RunState:
         # capture is correct where it fires and simply absent where it does
         # not. Absent means "unlinked, exactly as before": never a wrong parent.
         self.enclosing_trace_id: Optional[str] = None
+        # The conversation this run is a turn of: the session the program gave that trace,
+        # else the ``thread_id`` the run was started with.
+        self.session_id: Optional[str] = None
         self.agent_hint: Optional[str] = None
         # The version this run is filed under, once it has registered it.
         self.manifest_id: Optional[str] = None
@@ -1625,7 +1630,8 @@ class CallbackHandler(_CallbackBase):
             ``instrument(agent_name=...)``, then ``"langchain-agent"``.
         auto_send: If True (default), automatically send the trace when
             the root chain finishes. Set False for manual control.
-        session_id: Optional session grouping.
+        session_id: The conversation every run goes under. Default: each run's own, the
+            LangGraph ``thread_id`` it was started with.
     """
 
     # LangChain BaseCallbackHandler protocol flags. Class-level on purpose — see
@@ -1724,10 +1730,14 @@ class CallbackHandler(_CallbackBase):
         for state in dropped:
             _discard_scoped_router_rails(state)
 
-    def _new_run_state(self, root_run_id: UUID, *, is_leaf_root: bool = False) -> _RunState:
-        """Open a state for a new root run and make it the current one."""
+    def _new_run_state(self, root_run_id: UUID, *, is_leaf_root: bool = False,
+                       metadata: Optional[Dict[str, Any]] = None) -> _RunState:
+        """Open a state for a new root run and make it the current one.
+
+        ``metadata`` is what the run was started with. LangGraph puts its thread there."""
         state = _RunState(root_run_id, is_leaf_root=is_leaf_root)
         state.enclosing_trace_id = _enclosing_generic_trace_id()
+        state.session_id = enclosing_session_id() or session_id_of((metadata or {}).get("thread_id"))
         evicted: Optional[_RunState] = None
         with self._state_lock:
             if len(self._runs) >= _MAX_LIVE_RUNS:
@@ -1998,7 +2008,7 @@ class CallbackHandler(_CallbackBase):
         state = self._state_for(run_id, parent_run_id)
         is_new_root = state is None
         if state is None:
-            state = self._new_run_state(span_id)
+            state = self._new_run_state(span_id, metadata=kwargs.get("metadata"))
             state.agent_hint = str(name) or None
 
         # Count the open chain BEFORE the skip check below. A skipped wrapper
@@ -2252,6 +2262,7 @@ class CallbackHandler(_CallbackBase):
         self,
         run_id: Optional[UUID],
         parent_run_id: Optional[UUID],
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> _RunState:
         """Resolve (or open) the run state owning an LLM or tool callback.
 
@@ -2266,7 +2277,7 @@ class CallbackHandler(_CallbackBase):
         state = self._state_for(run_id, parent_run_id)
         if state is not None:
             return state
-        return self._new_run_state(run_id or uuid4(), is_leaf_root=True)
+        return self._new_run_state(run_id or uuid4(), is_leaf_root=True, metadata=metadata)
 
     # ── Agent lifecycle (no-op, suppresses warnings) ────────
 
@@ -2338,7 +2349,7 @@ class CallbackHandler(_CallbackBase):
         """Called when a (completion, non-chat) LLM call starts."""
         call_id = run_id or uuid4()
         params = invocation_params or {}
-        state = self._state_for_leaf(call_id, parent_run_id)
+        state = self._state_for_leaf(call_id, parent_run_id, kwargs.get("metadata"))
         self._capture_call_rails(state, parent_run_id)
 
         rendered_input = [{"role": "user", "content": p} for p in prompts]
@@ -2375,7 +2386,7 @@ class CallbackHandler(_CallbackBase):
         """Called when a chat model starts."""
         call_id = run_id or uuid4()
         params = invocation_params or {}
-        state = self._state_for_leaf(call_id, parent_run_id)
+        state = self._state_for_leaf(call_id, parent_run_id, kwargs.get("metadata"))
         self._capture_call_rails(state, parent_run_id)
         if state.native_skills:
             self._observe_native_prompt(state, messages)
@@ -2518,9 +2529,12 @@ class CallbackHandler(_CallbackBase):
                     call.finish_reason = FinishReason.STOP
 
         input_tokens, output_tokens = extract_token_usage(response)
-        if "anthropic" in str(call.provider or "").lower():
-            # usage_metadata's input includes the cache; a Claude call keeps Anthropic's split.
-            cache_read, cache_creation = extract_cache_usage(response)
+        # usage_metadata's input includes the cache. That is how every other provider's call is
+        # kept, with the cached part named beside it; a Claude call keeps Anthropic's split.
+        cache_read, cache_creation = extract_cache_usage(response)
+        call.cache_read_tokens = cache_read
+        if ("anthropic" in str(call.provider or "").lower()
+                or str(call.model_name or "").lower().startswith(("claude-", "anthropic/claude-"))):
             input_tokens, call.cache_read_tokens, call.cache_creation_tokens = (
                 anthropic_cache_split(input_tokens, cache_read, cache_creation))
         call.input_tokens = input_tokens
@@ -2610,7 +2624,7 @@ class CallbackHandler(_CallbackBase):
         """Called when a tool starts."""
         tool_id = run_id or uuid4()
         tool_name = serialized.get("name", "unknown")
-        state = self._state_for_leaf(tool_id, parent_run_id)
+        state = self._state_for_leaf(tool_id, parent_run_id, kwargs.get("metadata"))
         if state.native_skills:
             self._observe_skill_read_start(state, tool_id, tool_name, kwargs.get("inputs"))
 
@@ -2869,7 +2883,7 @@ class CallbackHandler(_CallbackBase):
         trace = RunTrace(
             id=state.trace_id,
             agent_name=agent_name,
-            session_id=self.session_id,
+            session_id=session_id_of(self.session_id, state.session_id),
             # An explicit sub-agent parent always wins; the enclosing generic
             # trace is the fallback, never an override.
             parent_trace_id=self.parent_trace_id or state.enclosing_trace_id,

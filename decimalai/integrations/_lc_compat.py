@@ -287,7 +287,9 @@ def extract_cache_usage(response: Any) -> Tuple[Optional[int], Optional[int]]:
 
     writes = [v for v in (_int("cache_creation"), _int("ephemeral_5m_input_tokens"),
                           _int("ephemeral_1h_input_tokens")) if v is not None]
-    return (_int("cache_read"), sum(writes) if writes else None)
+    # langchain-openai names the tier in the key when the call was served by one.
+    reads = [v for v in map(_int, ("cache_read", "priority_cache_read", "flex_cache_read")) if v is not None]
+    return (reads[0] if reads else None, sum(writes) if writes else None)
 
 
 # ── Model Name Extraction ──────────────────────────────────────

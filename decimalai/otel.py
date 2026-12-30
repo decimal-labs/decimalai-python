@@ -47,6 +47,7 @@ from typing import (
 )
 from uuid import UUID, uuid4
 
+from ._session_ids import session_id_of
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 from ._usage import anthropic_cache_split
 from .schema.common import FinishReason, SourceType, SpanType, Status, source_of_a_run
@@ -1326,8 +1327,8 @@ class DecimalSpanExporter:
             if result is not None:
                 run_trace, seen_model, seen_tools, seen_prompts = result
                 root_attrs = getattr(root, "attributes", None) or {}
-                if root_attrs.get(SESSION_ID_ATTRIBUTE) and not run_trace.session_id:
-                    run_trace.session_id = str(root_attrs[SESSION_ID_ATTRIBUTE])
+                if not run_trace.session_id:
+                    run_trace.session_id = session_id_of(root_attrs.get(SESSION_ID_ATTRIBUTE))
                 if any((getattr(span, "attributes", None) or {}).get("decimal.prompt.source")
                        for span in group):
                     # A agent_config() run: its prompt is saved in DecimalAI already, and the

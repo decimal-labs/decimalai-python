@@ -29,6 +29,9 @@ and patch releases are fixes.
   tools a skill wanted to use without asking is shorter: "a coding agent asks you before it uses Bash".
 - `decimalai agents apply-pack` says "Writes version 4 on the agent's Versions page." and "✓ Applied the Support
   pack to order-support (version 4)", as the dashboard does now. It said "Config v4". Only the wording changed.
+- The messages of one chat are kept together. A run now goes under its LangGraph `thread_id`, its OpenAI Agents SDK
+  `RunConfig(group_id=...)` or its Google ADK session, as plain OpenAI and Anthropic runs already did with
+  `conversation()`. A `session_id` you give the LangChain handler, or the `start_trace()` around the run, comes first.
 
 ### Fixed
 
@@ -60,6 +63,8 @@ and patch releases are fixes.
   no cost. It now has the whole answer and its tokens. When your program stops reading an answer halfway, the run keeps
   the part that was read and no tokens, since the model hadn't counted them. On google-adk 2.17 such a run also counted
   as failed; it no longer does.
+- LangChain and Google ADK: the part of a prompt that OpenAI or Gemini read from its cache is recorded, as it was for
+  Claude. It costs a fraction of the price, so a long prompt sent again looked several times dearer than it was.
 
 ## [0.32.0] — 2026-12-26
 

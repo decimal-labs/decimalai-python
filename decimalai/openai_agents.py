@@ -67,6 +67,7 @@ from ._agent_binding import MissingPromptVariable as MissingPromptVariable
 from ._agent_binding import template_variables as template_variables
 from ._native import Load, NativeLoads
 from ._native import record as _record_native_load
+from ._session_ids import enclosing_session_id, session_id_of
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 
 
@@ -2238,6 +2239,9 @@ class _TraceAccumulator:
     def __init__(self, trace_id: str, trace_name: str):
         self.trace_id = trace_id
         self.trace_name = trace_name
+        # The conversation the run is a turn of: the session the program gave the
+        # ``start_trace()`` around it, else its ``RunConfig(group_id=...)``.
+        self.session_id: Optional[str] = None
         self.started_at: Optional[datetime] = None
         self.spans: List[TraceSpan] = []
         self.llm_calls: List[LlmCallRecord] = []
@@ -2392,6 +2396,7 @@ class DecimalTracingProcessor:
 
         acc = _TraceAccumulator(trace_id=trace_id, trace_name=trace_name)
         acc.started_at = datetime.now(timezone.utc)
+        acc.session_id = enclosing_session_id() or session_id_of(getattr(trace, "group_id", None))
         acc.keeps_text_out = _settings_keep_text_out()
 
         with self._lock:
@@ -3223,6 +3228,7 @@ class DecimalTracingProcessor:
         trace = RunTrace(
             id=uuid4(),
             agent_name=agent_name,
+            session_id=acc.session_id,
             status=acc.status,
             source_type=source_of_a_run(),
             started_at=acc.started_at or ended_at,
