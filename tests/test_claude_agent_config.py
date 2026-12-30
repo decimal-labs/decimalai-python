@@ -257,6 +257,8 @@ def test_no_skills_does_not_install_mcp_tool(platform):
     assert options.system_prompt == "Hello Sam."
     trace, = traces(platform)
     assert trace.skills_loaded_by_agent == []
+    # An empty list alone reads as "not reported": with a routing decision it is "none".
+    assert trace.routing_id and trace.skills_offered_in_prompt == []
 
 
 def test_disabled_load_tool_uses_shared_body_injection_instead(platform, monkeypatch):

@@ -115,6 +115,15 @@ def run(support, llm, question, *, state=None, tools=(), plugin=None, traces=Non
     return "".join(text), (session, runner.session_service)
 
 
+def test_an_agent_with_no_skills_reports_that_it_was_offered_none(platform):
+    """An empty list alone reads as "not reported": with a routing decision it is "none"."""
+    platform.skills = []
+    traces = []
+    run(adk.agent_config("support"), model("answer"), "My keyboard arrived cracked.", traces=traces)
+    (trace,) = traces
+    assert trace.routing_id and trace.skills_offered_in_prompt == []
+
+
 def test_the_agent_gets_its_prompt_skill_list_and_load_skill(platform):
     support = adk.agent_config("support")
     assert type(support).__name__ == "ADKAgentConfig" and support.name == "support"
