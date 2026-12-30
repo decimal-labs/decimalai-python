@@ -465,6 +465,19 @@ class _RunState:
         self.skill_calls: List[Tuple[Optional[str], Optional[str]]] = []
 
 
+#: The runs whose messages are being read right now.
+_reading: Set[_RunState] = set()
+
+
+def _in_a_run() -> Optional[bool]:
+    """True while DecimalAI records a run of this SDK.
+
+    Any run of the process: the SDK calls a tool from a task of its own, which need not have
+    been started inside the run, so nothing there says which run it is for.
+    """
+    return any(not state.finalized for state in tuple(_reading)) or None
+
+
 # ── Message ingestion ──────────────────────────────────────────────
 #
 # We dispatch on ``type(message).__name__`` (a string) rather than importing
@@ -1457,6 +1470,7 @@ async def trace_stream(
     state.config_run = _config_run
     if _config_run is not None:
         state.user_input_preview = _preview(_config_run.message)
+    _reading.add(state)
     try:
         async for message in stream:
             _ingest_message(state, message)
@@ -1481,6 +1495,7 @@ async def trace_stream(
         # early break, or a stream that simply ended). No-ops if already done.
         if not state.finalized:
             _finalize(state)
+        _reading.discard(state)
 
 
 def traced_query(

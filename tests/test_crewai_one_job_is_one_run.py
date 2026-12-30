@@ -208,3 +208,43 @@ def test_a_crew_nobody_records_runs_as_it_did(pipe):
     CrewAIInstrumentor().uninstrument()
     assert [run(pipe) for run in WAYS.values()] == [ANSWER] * len(WAYS)
     assert not any("kickoff" in s.name for t in _runs() for s in t.spans)
+
+
+class _AsksForATool(_ScriptedLLM):
+    def call(self, messages, *_: Any, **__: Any):
+        super().call(messages)
+        if any(message["role"] == "tool" for message in messages):
+            return "It is on its way."
+        return [{"id": "c1", "type": "function", "function": {"name": "look_up", "arguments": '{"order": "A1"}'}}]
+
+    def supports_function_calling(self) -> bool:
+        return True
+
+
+def test_a_tool_that_logs_itself_works_and_is_on_the_run_once(pipe, caplog, monkeypatch):
+    """It raised, so CrewAI told the model that the tool had broken. The others: test_logging_a_tool_in_a_frameworks_run.py."""
+    from crewai.tools import tool
+
+    import decimalai
+    import decimalai.skill_router as skill_router
+    from decimalai.otel import _AgentNameStamper
+
+    pipe.provider.add_span_processor(_AgentNameStamper())  # as init(crewai=True) has it
+
+    @tool("look_up")
+    def look_up(order: str) -> str:
+        """Look an order up."""
+        decimalai.log_tool_call(name="look_up", input={"order": order}, output="on its way")
+        return "on its way"
+
+    monkeypatch.setattr(skill_router, "_told_once", set())
+    harness._instrument()
+    agent = Agent(role="Support", goal="Resolve the ticket", backstory="You are terse.", tools=[look_up],
+                  llm=_AsksForATool(model="scripted-stub", tracer=pipe.other))
+    with caplog.at_level("WARNING", logger="decimalai"):
+        Crew(name="Desk", agents=[agent], tasks=[
+            Task(description="Where is A1?", expected_output="where it is", agent=agent)]).kickoff()
+    (trace,) = _runs()
+    assert [(step.name, step.status.value, step.output_preview) for step in trace.spans
+            if step.span_type.value == "tool"] == [("look_up", "success", "on its way")]
+    assert caplog.text.count("log_tool_call() added nothing here: CrewAI's tools") == 1

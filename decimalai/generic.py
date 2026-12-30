@@ -910,8 +910,17 @@ def _tool_step(
 #: The adapters that build a run from what their framework says, and the framework's name. Each
 #: has an ``_in_a_run()``: True inside a run it records, None outside, and False inside one that
 #: the program asked not to record.
-_FRAMEWORKS = {"langchain": "LangChain", "openai_agents": "the OpenAI Agents SDK",
-               "adk": "Google ADK", "llamaindex": "LlamaIndex"}
+_FRAMEWORKS = {"langchain": "LangChain", "openai_agents": "the OpenAI Agents SDK", "adk": "Google ADK",
+               "llamaindex": "LlamaIndex", "claude_agent_sdk": "the Claude Agent SDK"}
+
+
+def _say_it_added_nothing(framework: str) -> None:
+    from .skill_router import _once_per_process
+
+    if _once_per_process("log_tool_call_in_a_framework"):
+        logger.warning(
+            "decimalai.log_tool_call() added nothing here: %s's tools are on the run already. "
+            "You can take the call out. Said once.", framework)
 
 
 def _in_a_frameworks_run() -> bool:
@@ -919,8 +928,6 @@ def _in_a_frameworks_run() -> bool:
 
     A tool of such an agent that called :func:`log_tool_call` stopped the program.
     """
-    from .skill_router import _once_per_process
-
     for module, framework in _FRAMEWORKS.items():
         adapter = sys.modules.get(f"decimalai.{module}")
         try:
@@ -930,10 +937,8 @@ def _in_a_frameworks_run() -> bool:
             continue
         if recorded is None:
             continue
-        if recorded and _once_per_process("log_tool_call_in_a_framework"):
-            logger.warning(
-                "decimalai.log_tool_call() added nothing here: %s's tools are on the run already. "
-                "You can take the call out. Said once.", framework)
+        if recorded:
+            _say_it_added_nothing(framework)
         return True
     return False
 
@@ -942,15 +947,20 @@ def log_tool_call(**kwargs: Any) -> None:
     """Log a tool call on the current active trace.
 
     Convenience function — calls ``ctx.log_tool_call()`` on the active trace, or adds the
-    tool to the ``agent_config()`` run open here, which has no trace of this kind. LangChain,
-    the OpenAI Agents SDK, Google ADK and LlamaIndex tools are recorded already: inside one
-    this adds nothing, and says so once. Where no run is open it raises ``DecimalConfigError``.
+    tool to the ``agent_config()`` run open here, which has no trace of this kind. A framework's
+    tools (LangChain, the OpenAI Agents SDK, Google ADK, LlamaIndex, Pydantic AI, CrewAI, the
+    Claude Agent SDK) are recorded already: inside one this adds nothing, and says so once.
+    Where no run is open it raises ``DecimalConfigError``.
     """
     ctx = _get_current_trace()
     if ctx is None:
         from . import otel
         from ._config import DecimalConfigError, _disabled_by_init, _keyless
 
+        framework = otel.whose_tool_runs_here()
+        if framework is not None:
+            _say_it_added_nothing(framework)
+            return
         # Switched off or without a key a run has no trace, and the program is the same.
         if otel.log_tool_step(_tool_step(**kwargs)) or _disabled_by_init() or _keyless():
             return

@@ -92,10 +92,10 @@ and patch releases are fixes.
 - A run too large for DecimalAI to take, such as a loop of a hundred tool calls with long results, is stored without
   the input of its oldest model calls, and a line says so. The whole run was refused, and lost.
 - `decimalai.log_tool_call()` no longer stops an agent's program with "No active trace". In an agent you write as a loop
-  on OpenAI's, Anthropic's or Gemini's client it adds the tool to the run. In a tool that LangChain, the OpenAI Agents
-  SDK, Google ADK or LlamaIndex calls, which is on the run already, it adds nothing and says so once. In a tool that
-  CrewAI or the Claude Agent SDK calls it still raises, and that tool call fails: take the call out there, since the
-  tool is on the run already. Called where no run is open, it raises as before.
+  on OpenAI's, Anthropic's or Gemini's client it adds the tool to the run. In a tool that a framework calls (LangChain,
+  the OpenAI Agents SDK, Google ADK, LlamaIndex, Pydantic AI, CrewAI, the Claude Agent SDK), which is on the run already,
+  it adds nothing and says so once. On Pydantic AI the tool was on the run twice; on CrewAI and the Claude Agent SDK the
+  model was told that the tool had broken. Called where no run is open, it raises as before.
 - Pydantic AI on Claude: a run's full timeline showed each model call twice, one inside the other. It shows it once.
   The number of calls, the tokens and the cost were right already.
 

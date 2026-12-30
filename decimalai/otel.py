@@ -482,6 +482,23 @@ def log_tool_step(step: TraceSpan) -> bool:
     return True
 
 
+#: Who records the tool spans of these instrumentation scopes, for what `log_tool_call()` says.
+_RECORDS_ITS_TOOLS = {"pydantic-ai": "Pydantic AI", "openinference.instrumentation.crewai": "CrewAI"}
+
+
+def whose_tool_runs_here() -> Optional[str]:
+    """The framework whose tool runs here, when that tool is on a DecimalAI run already. None when none is."""
+    key = current_run_key()
+    if key is None or not spans_started(key):
+        return None
+    from opentelemetry import trace as trace_api
+
+    span = trace_api.get_current_span()
+    if not _runs_a_tool(getattr(span, "attributes", None) or {}):
+        return None
+    return _RECORDS_ITS_TOOLS.get(_scope_name(span), "this framework")
+
+
 def _pop_logged_tools(tid: int) -> List[Tuple[Optional[str], TraceSpan]]:
     with _logged_tools_lock:
         return _logged_tools.pop(tid, [])

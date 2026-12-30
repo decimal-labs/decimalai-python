@@ -1,12 +1,15 @@
 """``decimalai.log_tool_call()`` inside a tool that a framework calls.
 
-LangChain, the OpenAI Agents SDK, Google ADK and LlamaIndex tell DecimalAI of each tool they call, so it is
-on the run already. The call raised "No active trace" there, and that ended the program.
+A framework tells DecimalAI of each tool it calls, so it is on the run already. The call raised "No active
+trace" there, which ended the program, or told the model that its tool had broken. On Pydantic AI the tool was
+on the run twice. CrewAI's test is in test_crewai_one_job_is_one_run.py: it runs in the other environment.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import logging
 from typing import Any, Callable, List
 from unittest.mock import MagicMock
@@ -94,7 +97,81 @@ def _adk(tool: Callable[..., Any], **_: Any) -> None:
     assert "done" in _stream(runner)
 
 
-FRAMEWORKS = [_langchain, _agents_sdk, _adk]
+def _pydantic_ai(tool: Callable[..., Any], *, agent_config: bool = True) -> None:
+    pytest.importorskip("pydantic_ai")
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from pydantic_ai import Agent
+    from pydantic_ai.capabilities import Instrumentation
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.models.instrumented import InstrumentationSettings
+
+    from decimalai.otel import DecimalSpanExporter, _AgentNameStamper, agent_run
+
+    provider = TracerProvider()
+    provider.add_span_processor(_AgentNameStamper())
+    provider.add_span_processor(SimpleSpanProcessor(DecimalSpanExporter(agent_name="support")))
+
+    def model(messages: Any, _: Any) -> Any:
+        return ModelResponse(parts=[ToolCallPart(tool.__name__, {"order": "A1"}, tool_call_id="call_1")
+                                    if len(messages) == 1 else TextPart("done")])
+
+    agent = Agent(FunctionModel(model), name="support", tools=[tool], capabilities=[
+        Instrumentation(settings=InstrumentationSettings(tracer_provider=provider))])
+    with agent_run("support", tracer_provider=provider) if agent_config else contextlib.nullcontext():
+        assert agent.run_sync("Where is A1?").output == "done"
+
+
+def _pydantic_ai_alone(tool: Callable[..., Any], **_: Any) -> None:
+    """Without a run of DecimalAI's around it: ``decimalai.otel.instrument()`` alone."""
+    _pydantic_ai(tool, agent_config=False)
+
+
+def _claude(tool: Callable[..., Any], **_: Any) -> None:
+    pytest.importorskip("claude_agent_sdk")
+    from claude_agent_sdk import (
+        AssistantMessage,
+        ResultMessage,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    from decimalai.claude_agent_sdk import trace_stream
+
+    async def call_it() -> str:
+        said = tool("A1")
+        return await said if inspect.isawaitable(said) else said
+
+    async def messages(asked: asyncio.Event, answered: asyncio.Future) -> Any:
+        yield AssistantMessage(content=[ToolUseBlock("c1", tool.__name__, {"order": "A1"})], model="claude-haiku-5-5")
+        asked.set()  # the SDK runs a tool in a task it started before, with nothing of the run in it
+        yield UserMessage(content=[ToolResultBlock("c1", await answered)])
+        yield AssistantMessage(content=[TextBlock("done")], model="claude-haiku-5-5")
+        yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                            session_id="s", result="done", usage={"input_tokens": 9, "output_tokens": 4})
+
+    async def turn() -> None:
+        asked, answered = asyncio.Event(), asyncio.get_running_loop().create_future()
+
+        async def server() -> None:
+            await asked.wait()
+            try:
+                answered.set_result(await call_it())
+            except Exception as error:
+                answered.set_exception(error)
+
+        serving = asyncio.create_task(server())
+        async for _ in trace_stream(messages(asked, answered), agent_name="support", user_input="Where is A1?"):
+            pass
+        await serving
+
+    asyncio.run(turn())
+
+
+FRAMEWORKS = [_langchain, _agents_sdk, _adk, _pydantic_ai, _pydantic_ai_alone, _claude]
 
 
 def _tools(client: MagicMock) -> List[str]:
