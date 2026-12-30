@@ -104,6 +104,7 @@ from ._agent_binding import (
 )
 from ._error_message import exception_message
 from ._native import Load, NativeLoads, record
+from ._session_ids import enclosing_session_id, session_id_of
 from ._skill_witness import copy_delivered_versions
 from ._usage import anthropic_cache_split
 from .schema.common import CallRole, FinishReason, SpanType, Status, source_of_a_run
@@ -163,6 +164,13 @@ def _content_to_text(content: Any) -> str:
         if text:
             chunks.append(text)
     return "\n".join(chunks).strip()
+
+
+def _piece_text(content: Any) -> str:
+    """The answer text in one piece of a streamed reply, spaces and all. Not its thinking."""
+    return "".join(
+        p.text for p in getattr(content, "parts", None) or ()
+        if isinstance(getattr(p, "text", None), str) and not getattr(p, "thought", None))
 
 
 def _function_responses(content: Any) -> List[str]:
@@ -806,6 +814,7 @@ class _RunState:
         "skills_delivered_versions", "skills_loaded", "loaded_hashes",
         "decimal_prompts", "decimal_agent", "pending_routing",
         "parent_trace_id", "on_trace", "native", "native_agents",
+        "session_id", "reply_pieces", "last_llm",
     )
 
     def __init__(self, *, agent_name: Optional[str], started_at: datetime):
@@ -829,6 +838,14 @@ class _RunState:
         # the record AND the LLM span it is attached to, so the two can never
         # drift apart.
         self.pending_llm: List[Tuple[LlmCallRecord, TraceSpan]] = []
+        # A streamed reply arrives in pieces before it arrives whole. The pieces' text by
+        # the call's span id, which is all there is of a reply the caller stopped reading.
+        self.reply_pieces: Dict[UUID, List[str]] = {}
+        # Each agent's latest finished call: ADK's LiteLlm can answer one streamed call
+        # twice, with its text and then with its tool calls.
+        self.last_llm: Dict[Optional[str], Tuple[LlmCallRecord, TraceSpan]] = {}
+        # The conversation this invocation is a turn of.
+        self.session_id: Optional[str] = None
         # key -> (ToolCallRecord, TraceSpan, started_at)
         self.pending_tools: Dict[str, Tuple[ToolCallRecord, TraceSpan, datetime]] = {}
         # Tool calls the model asked for whose result has not arrived yet, in
@@ -960,8 +977,19 @@ def _plugin_class() -> Any:
             """
             error = state.status == Status.ERROR
             while state.pending_llm:
-                _, span = state.pending_llm.pop()
-                self._close_span(span, output=state.error_message, error=error)
+                rec, span = state.pending_llm.pop()
+                said = "".join(state.reply_pieces.pop(span.id, ()))
+                if said:
+                    # The caller stopped reading mid-reply. The model was called and said this
+                    # much; ADK never got the whole reply, so its tokens are not known.
+                    rec.ended_at = _now()
+                    rec.output = {"role": "model", "content": said}
+                    if error:
+                        rec.status, rec.finish_reason = Status.ERROR, FinishReason.ERROR
+                    else:
+                        state.final_output_preview = said
+                    state.llm_calls.append(rec)
+                self._close_span(span, output=state.error_message or said, error=error)
                 state.spans.append(span)
             for _, span, _started in list(state.pending_tools.values()):
                 self._close_span(span, output=state.error_message, error=error)
@@ -1013,6 +1041,11 @@ def _plugin_class() -> Any:
                 enclosing = _get_current_trace()
                 if enclosing is not None:
                     state.parent_trace_id = enclosing.get_trace_id()
+            # An agent run as a tool gets a throwaway ADK session: it is part of the
+            # conversation of the agent that asked.
+            state.session_id = enclosing_session_id() or (
+                asked_by.session_id if asked_by is not None
+                else session_id_of(_session_id(invocation_context)))
             state.root_agent_name = own_name
             state.user_input_preview = _content_to_text(
                 getattr(invocation_context, "user_content", None)
@@ -1221,21 +1254,59 @@ def _plugin_class() -> Any:
             state.pending_llm.append((rec, span))
             return None
 
+        @staticmethod
+        def _pop_pending_llm(
+            state: _RunState, callback_context: Any,
+        ) -> Optional[Tuple[LlmCallRecord, TraceSpan]]:
+            """The open model call of the agent this callback is for.
+
+            By agent, since the branches of a ParallelAgent are one invocation: with streaming
+            their replies arrive interleaved, and the newest call is not always the one answered.
+            """
+            name = getattr(callback_context, "agent_name", None) or state.agent_name
+            for i in range(len(state.pending_llm) - 1, -1, -1):
+                if state.pending_llm[i][0].agent_name == name:
+                    return state.pending_llm.pop(i)
+            return None
+
         async def after_model_callback(self, *, callback_context: Any, llm_response: Any):  # noqa: ANN001
             state = self._get_run(getattr(callback_context, "invocation_id", None))
-            if state is None or not state.pending_llm:
+            if state is None:
                 return None
-            rec, span = state.pending_llm.pop()
-            rec.ended_at = _now()
+            agent = getattr(callback_context, "agent_name", None) or state.agent_name
+            pending = self._pop_pending_llm(state, callback_context)
             content = getattr(llm_response, "content", None)
-            text = _content_to_text(content)
-            if text:
-                rec.output = {"role": "model", "content": text}
-                state.final_output_preview = text
+            if getattr(llm_response, "partial", None):
+                # One piece of a streamed reply (StreamingMode.SSE). The call is open until the
+                # whole reply comes, and that is what has its text, tool calls and tokens.
+                if pending is not None:
+                    state.pending_llm.append(pending)
+                    piece = _piece_text(content)
+                    if piece:
+                        state.reply_pieces.setdefault(pending[1].id, []).append(piece)
+                return None
+            first = pending is not None
+            if pending is None:
+                pending = state.last_llm.get(agent)
+                if pending is None:
+                    return None
+            rec, span = pending
+            if getattr(llm_response, "turn_complete", None):
+                # A live session's later turns are not this call's, and ADK announces none of them.
+                state.last_llm.pop(agent, None)
+            else:
+                state.last_llm[agent] = pending
+            said = "".join(state.reply_pieces.pop(span.id, ()))
+            rec.ended_at = _now()
             # Tool calls requested by the model in this turn. Each record is
             # the ONE record of its call: the tool callbacks fill in its result
             # when the tool finishes, through `open_tool_calls`.
             fcs = _function_calls_from_content(content)
+            text = _content_to_text(content) or ("" if fcs else said)
+            if text:
+                before = (rec.output or {}).get("content")
+                rec.output = {"role": "model", "content": f"{before}\n{text}" if before else text}
+                state.final_output_preview = rec.output["content"]
             for fc in fcs:
                 fargs = getattr(fc, "args", None)
                 tool_rec = ToolCallRecord(
@@ -1246,28 +1317,29 @@ def _plugin_class() -> Any:
                 state.open_tool_calls.append(
                     _ModelToolCall(tool_rec, fc, str(fc_id) if fc_id else None)
                 )
-            rec.finish_reason = _map_finish_reason(
-                getattr(llm_response, "finish_reason", None), bool(fcs)
-            )
+            finish_reason = getattr(llm_response, "finish_reason", None)
+            if first or fcs or finish_reason is not None:
+                rec.finish_reason = _map_finish_reason(finish_reason, bool(rec.tool_calls))
             usage = getattr(llm_response, "usage_metadata", None)
             if usage is not None:
                 rec.input_tokens = getattr(usage, "prompt_token_count", None)
                 rec.output_tokens = _output_tokens(usage)
+                # Part of the prompt count for every provider but Anthropic, so the input stays whole.
+                rec.cache_read_tokens = _usage_int(usage, "cached_content_token_count")
                 if rec.provider == "anthropic":
                     # ADK's AnthropicLlm folds the cache into prompt_token_count; it keeps the
                     # read as cached_content_token_count and the write as
                     # cache_creation_input_tokens. A Claude call keeps Anthropic's split.
                     rec.input_tokens, rec.cache_read_tokens, rec.cache_creation_tokens = (
                         anthropic_cache_split(
-                            rec.input_tokens,
-                            _usage_int(usage, "cached_content_token_count"),
+                            rec.input_tokens, rec.cache_read_tokens,
                             _usage_int(usage, "cache_creation_input_tokens")))
             err_msg = getattr(llm_response, "error_message", None)
             if err_msg:
                 rec.status = Status.ERROR
-            state.llm_calls.append(rec)
             # A pure tool-call turn answers with no text, so `text` is empty;
             # name what the model DID ask for instead of previewing "".
+            span.ended_at = None
             self._close_span(
                 span,
                 output=text or (
@@ -1275,15 +1347,24 @@ def _plugin_class() -> Any:
                 ),
                 error=bool(err_msg),
             )
-            state.spans.append(span)
+            if first:
+                state.llm_calls.append(rec)
+                state.spans.append(span)
             return None
 
         async def on_model_error_callback(self, *, callback_context: Any, llm_request: Any, error: Exception):  # noqa: ANN001
             state = self._get_run(getattr(callback_context, "invocation_id", None))
             if state is None:
                 return None
-            if state.pending_llm:
-                rec, span = state.pending_llm.pop()
+            pending = self._pop_pending_llm(state, callback_context)
+            if pending is not None:
+                rec, span = pending
+                if isinstance(error, asyncio.CancelledError) and span.id in state.reply_pieces:
+                    # google-adk 2.17 reports a caller that stopped reading a streamed reply as
+                    # the model's failure. It isn't one: `_close_open_spans` keeps what was said.
+                    state.pending_llm.append(pending)
+                    return None
+                state.reply_pieces.pop(span.id, None)
                 rec.ended_at = _now()
                 rec.status = Status.ERROR
                 rec.finish_reason = FinishReason.ERROR
@@ -1491,6 +1572,7 @@ def _plugin_class() -> Any:
                 trace = RunTrace(
                     id=state.trace_id,
                     agent_name=state.agent_name,
+                    session_id=state.session_id,
                     parent_trace_id=state.parent_trace_id,
                     status=state.status,
                     source_type=source_of_a_run(),

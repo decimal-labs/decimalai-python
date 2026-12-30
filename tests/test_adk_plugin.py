@@ -270,14 +270,15 @@ def test_a_claude_calls_input_keeps_anthropics_cache_split(client):
 
 
 def test_a_gemini_calls_prompt_stays_whole(client):
-    """Gemini's cached tokens are part of its prompt count, which the record keeps whole."""
+    """Gemini's cached tokens are part of its prompt count, which the record keeps whole, with
+    the cached part beside it (0.32.0 dropped it, so the call was priced as if none were cached)."""
     from google.genai import types
 
     call = _traced_call(client, _answer(types.GenerateContentResponseUsageMetadata(
         prompt_token_count=1000, cached_content_token_count=800, candidates_token_count=7,
         total_token_count=1007,
     )), model="gemini-3.5-flash")
-    assert (call.input_tokens, call.cache_read_tokens, call.cache_creation_tokens) == (1000, None, None)
+    assert (call.input_tokens, call.cache_read_tokens, call.cache_creation_tokens) == (1000, 800, None)
 
 
 def test_a_litellm_calls_reasoning_is_not_counted_twice(client):
@@ -316,3 +317,198 @@ def test_the_process_wide_install_is_gone(client, monkeypatch, caplog):
     assert any("DECIMAL_AUTO_TRACE=adk traces nothing" in r.getMessage() and "DecimalAIPlugin()" in r.getMessage()
                for r in caplog.records)
     assert "adk" not in init.call_args.kwargs
+
+
+# ── a streamed reply (StreamingMode.SSE) ─────────────────────
+
+
+def _scripted_runner(replies: Any, *, tools: Any = (), model: str = "gpt-offline",
+                     agent: Any = None, on_trace: Any = None) -> Any:
+    """A runner whose model plays `replies`: one list per model call, of LlmResponses, an error
+    to raise, or seconds to wait."""
+    from google.adk.agents import LlmAgent
+    from google.adk.apps import App
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+
+    import decimalai.adk as adk
+
+    script = iter(replies)
+
+    class ScriptedLlm(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            for reply in next(script):
+                if isinstance(reply, BaseException):
+                    raise reply
+                if isinstance(reply, (int, float)):
+                    await asyncio.sleep(reply)
+                else:
+                    yield reply
+
+    root = agent or LlmAgent(name="streamer", model=ScriptedLlm(model=model),
+                             instruction=CALLER_PROMPT, tools=list(tools))
+    return Runner(app=App(name="streamer", root_agent=root, plugins=[
+        adk.DecimalAIPlugin(agent_name="streamer", on_trace=on_trace)]),
+        session_service=InMemorySessionService())
+
+
+def _reply(text: str = "", *, partial: Any = None, call: Any = None, thought: bool = False,
+           usage: Any = None, **more: Any) -> Any:
+    from google.adk.models.llm_response import LlmResponse
+    from google.genai import types
+
+    parts = [types.Part(text=text, thought=thought or None)] if text else []
+    if call:
+        parts.append(types.Part(function_call=types.FunctionCall(name=call[0], args=call[1], id=call[2])))
+    return LlmResponse(
+        content=types.Content(role="model", parts=parts) if parts else None, partial=partial,
+        usage_metadata=usage and types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=usage[0], candidates_token_count=usage[1], total_token_count=sum(usage)),
+        **more)
+
+
+def _stream(runner: Any, *, stop_after: Any = None, session: str = "s") -> List[str]:
+    """One streamed turn, as a program reads it: every event's text, until it stops reading."""
+    from google.adk.agents.run_config import RunConfig, StreamingMode
+    from google.genai import types
+
+    async def turn() -> List[str]:
+        if await runner.session_service.get_session(app_name="streamer", user_id="u", session_id=session) is None:
+            await runner.session_service.create_session(app_name="streamer", user_id="u", session_id=session)
+        seen: List[str] = []
+        events = runner.run_async(
+            user_id="u", session_id=session, run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+            new_message=types.Content(role="user", parts=[types.Part(text="Why is the sky blue?")]))
+        async for event in events:
+            seen.append("".join(p.text or "" for p in (event.content and event.content.parts) or ()))
+            if stop_after is not None and len(seen) == stop_after:
+                await events.aclose()
+                break
+        return seen
+
+    return asyncio.run(turn())
+
+
+def test_a_streamed_reply_is_recorded_whole(client):
+    """The first piece closed the call, so a streamed run was saved as "The", with no tokens."""
+    seen = _stream(_scripted_runner([[
+        _reply("The", partial=True), _reply(" sky", partial=True), _reply(" is blue.", partial=True),
+        _reply("The sky is blue.", partial=False, usage=(12, 5))]]))
+    assert seen == ["The", " sky", " is blue.", "The sky is blue."]
+    (trace,) = _flushed(client)
+    (call,) = trace.llm_calls
+    assert call.output == {"role": "model", "content": "The sky is blue."}
+    assert (call.input_tokens, call.output_tokens) == (12, 5)
+    assert trace.final_output_preview == "The sky is blue."
+    (span,) = [s for s in trace.spans if s.span_type.value == "llm"]
+    assert span.output_preview == "The sky is blue." and span.ended_at >= call.ended_at
+
+
+def test_a_streamed_call_answered_twice_is_one_call(client):
+    """ADK's LiteLlm ends one streamed call with its text and then with its tool calls."""
+    def lookup(order_id: str) -> str:
+        """Look up an order."""
+        return f"{order_id} shipped"
+
+    _stream(_scripted_runner([
+        [_reply("Let me look.", partial=True),
+         _reply("Let me look.", partial=False, usage=(20, 9)),
+         _reply(call=("lookup", {"order_id": "A1"}, "call_1"), partial=False)],
+        [_reply("It", partial=True), _reply("It shipped.", partial=False, usage=(30, 4))],
+    ], tools=[lookup]))
+    (trace,) = _flushed(client)
+    asked, answered = trace.llm_calls
+    assert asked.output["content"] == "Let me look."
+    assert (asked.input_tokens, asked.output_tokens, asked.finish_reason.value) == (20, 9, "tool_calls")
+    assert [(t.tool_name, t.args, t.result) for t in asked.tool_calls] == [
+        ("lookup", {"order_id": "A1"}, "A1 shipped")]
+    assert (answered.output["content"], answered.tool_calls) == ("It shipped.", [])
+    assert [s.span_type.value for s in trace.spans].count("llm") == 2
+    assert trace.final_output_preview == "It shipped."
+
+
+def test_a_stream_the_caller_stops_reading_keeps_what_was_said(client):
+    """The call happened and the reader saw this much. Its tokens were never told, so none are claimed."""
+    seen = _stream(_scripted_runner([[
+        _reply("Hmm.", partial=True, thought=True), _reply("The", partial=True), _reply(" sky", partial=True), 30,
+        _reply("The sky is blue.", partial=False, usage=(12, 5))]]), stop_after=3)
+    assert seen == ["Hmm.", "The", " sky"]
+    (trace,) = _flushed(client)
+    (call,) = trace.llm_calls
+    assert call.output == {"role": "model", "content": "The sky"}
+    assert (call.input_tokens, call.output_tokens) == (None, None)
+    assert trace.final_output_preview == "The sky"
+    assert trace.status.value == "success"
+    assert all(s.ended_at for s in trace.spans)
+
+
+def test_a_stream_with_no_whole_reply_at_its_end_keeps_its_pieces(client):
+    _stream(_scripted_runner([[
+        _reply("The", partial=True), _reply(" sky", partial=True), _reply(partial=False, usage=(12, 2))]]))
+    (trace,) = _flushed(client)
+    (call,) = trace.llm_calls
+    assert (call.output["content"], call.input_tokens, call.output_tokens) == ("The sky", 12, 2)
+
+
+def test_a_stream_that_breaks_is_one_failed_call(client):
+    with pytest.raises(RuntimeError, match="the line went dead"):
+        _stream(_scripted_runner([[_reply("The", partial=True), RuntimeError("the line went dead")]]))
+    (trace,) = _flushed(client)
+    (call,) = trace.llm_calls
+    assert (call.status.value, call.finish_reason.value) == ("error", "error")
+    assert trace.status.value == "error" and "the line went dead" in trace.error_message
+    assert trace.final_output_preview is None
+
+
+def test_streams_side_by_side_keep_their_own_words(client):
+    """A ParallelAgent's branches are one invocation, and their pieces arrive in turns."""
+    from google.adk.agents import LlmAgent, ParallelAgent
+    from google.adk.models.base_llm import BaseLlm
+
+    class SlowLlm(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            word = self.model
+            for piece in (f"{word}-1", f"{word}-2"):
+                await asyncio.sleep(0.01)
+                yield _reply(piece, partial=True)
+            yield _reply(f"{word}-1{word}-2", partial=False, usage=(len(word), 2))
+
+    _stream(_scripted_runner([], agent=ParallelAgent(name="both", sub_agents=[
+        LlmAgent(name="one", model=SlowLlm(model="a")), LlmAgent(name="two", model=SlowLlm(model="bb"))])))
+    (trace,) = _flushed(client)
+    assert {(c.agent_name, c.output["content"], c.input_tokens) for c in trace.llm_calls} == {
+        ("one", "a-1a-2", 1), ("two", "bb-1bb-2", 2)}
+
+
+# ── the conversation a run belongs to ───────────────────────
+
+
+def test_a_sessions_turns_are_one_conversation(client):
+    runner = _scripted_runner([[_reply("one")], [_reply("two")], [_reply("three")]])
+    for session in ("chat-7", "chat-7", "chat-8"):
+        _stream(runner, session=session)
+    assert [t.session_id for t in _flushed(client)] == ["chat-7", "chat-7", "chat-8"]
+
+
+def test_the_programs_own_session_id_wins(client):
+    from decimalai import start_trace
+
+    with start_trace(agent_name="outer", session_id="mine", auto_send=False):
+        _stream(_scripted_runner([[_reply("one")]]), session="adks")
+    assert [t.session_id for t in _flushed(client)] == ["mine"]
+
+
+def test_an_agent_run_as_a_tool_is_in_the_conversation_that_asked(client):
+    """ADK gives it a throwaway session of its own."""
+    from google.adk.agents import LlmAgent
+    from google.adk.tools.agent_tool import AgentTool
+
+    helper = LlmAgent(name="helper", description="Helps.", instruction="Help.",
+                      model=_agent("x", _reply("helped")).model)
+    _stream(_scripted_runner([
+        [_reply(call=("helper", {"request": "help"}, "call_1"))], [_reply("done")]],
+        tools=[AgentTool(agent=helper)]), session="chat-7")
+    traces = _flushed(client)
+    assert sorted(t.agent_name for t in traces) == ["helper", "streamer"]
+    assert {t.session_id for t in traces} == {"chat-7"}

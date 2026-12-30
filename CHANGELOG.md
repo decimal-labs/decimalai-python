@@ -56,6 +56,10 @@ and patch releases are fixes.
   to the command.
 - `decimalai eval push` validates scores before creating a client, so malformed or missing scores are
   reported even without an API key.
+- Google ADK with streaming (`StreamingMode.SSE`): a run was saved with only the first word of its answer, no tokens and
+  no cost. It now has the whole answer and its tokens. When your program stops reading an answer halfway, the run keeps
+  the part that was read and no tokens, since the model hadn't counted them. On google-adk 2.17 such a run also counted
+  as failed; it no longer does.
 
 ## [0.32.0] — 2026-12-26
 
