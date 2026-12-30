@@ -184,13 +184,17 @@ class TestAddEndsWithHowToTry:
     def _benchmark(self, env: Env, skill: Any, *results: Dict[str, Any]) -> None:
         env.registry.benchmarks[skill.skill_id] = {"latest_run": {"results": list(results)}}
 
-    def test_one_line_for_a_skills_allowed_tools(self, env):
+    def test_one_short_line_for_the_tools_a_skill_wanted_to_use_unasked(self, env):
         env.skill(allowed_tools=["Bash", "Write", "mcp__x__y"])
         result = env.run("add", REFUND)
         assert result.exit_code == 0, result.output
-        lines = [line for line in result.output.splitlines() if "allowed-tools" in line]
-        assert lines == [f"  • {REFUND}: allowed-tools: dropped 'Bash', 'Write', 'mcp__x__y' "
-                         "(not authored by your organization)"]
+        assert f"  • {REFUND}: a coding agent asks you before it uses Bash, Write, mcp__x__y\n" in result.output
+        assert "allowed-tools" not in result.output
+
+    def test_a_long_list_of_tools_is_cut(self, env):
+        env.skill(allowed_tools=["Bash(a:*)", "Bash(b:*)", "Bash(c:*)", "Write", "Edit"])
+        assert ("a coding agent asks you before it uses Bash(a:*), Bash(b:*), Bash(c:*) and 2 more\n"
+                in env.run("add", REFUND).output)
 
     def test_the_last_thing_it_prints_is_how_to_try_it(self, env):
         skill = env.skill()
@@ -344,6 +348,27 @@ class TestAddNamesTheProjectsFramework:
         after = self._add(env, {"requirements.txt": "langchainify==1\nmy-openai-helpers\n"})
         assert "for example with OpenAI Agents" in after
 
+    AGENT = ("from langchain.agents import create_agent\n"
+             "from decimalai.langchain import agent_config\n"
+             'support = agent_config("my-agent", fallback="Hi")\n')
+
+    def test_a_program_that_already_uses_decimalai_is_run_again(self, env):
+        """It has the package, the key and the program: being told to install and set them is noise."""
+        (env.dir / "agent.py").write_text(self.AGENT)
+        skill = env.skill()
+        env.registry.benchmarks[skill.skill_id] = {"latest_run": {"results": [
+            _case("Which command refunds an order that shipped?")]}}
+        output = env.run("add", REFUND).output
+        before, after = output.split("  Run your program again, and ask it:\n")
+        assert after.splitlines()[1] == f"    Use the {REFUND_DIR} skill. Which command refunds an order that shipped?"
+        assert f"/skills/{skill.skill_id}" in before and "install --frozen" in before
+        for noise in ("pip install", "API_KEY", "In Cursor", "Now try it.", "docs.decimal.ai"):
+            assert noise not in output
+
+    def test_a_program_that_does_not_use_decimalai_yet_is_told_how(self, env):
+        after = self._add(env, {"agent.py": "from langchain.agents import create_agent\n"})
+        assert "In Python with LangChain" in after and "Run your program again" not in after
+
     def test_update_json_keeps_one_note_per_tool(self, env):
         skill = env.skill(allowed_tools=["Bash", "Write"])
         _added(env)
@@ -353,6 +378,54 @@ class TestAddNamesTheProjectsFramework:
         notes = [p["message"] for p in json.loads(result.output)["problems"]
                  if "allowed-tools" in p["message"]]
         assert len(notes) == 2
+
+
+class TestOutsideAGitRepository:
+    """With a key, an agent gets the project's skills only in a git repository. In a plain folder `add` showed
+    a tick, `status` said "clean", and the agent never had the skill (2026-12-30)."""
+
+    LACKS = f"Your agents on DecimalAI don't get {REFUND} from this folder"
+    FIX = ("Run `git init` here, then run your program again. "
+           f"Or run `decimalai skills add {REFUND} --to-agent <agent>`.")
+
+    @pytest.fixture(autouse=True)
+    def _plain_folder(self, env):
+        env.skill()
+        (env.dir / ".git").rmdir()
+
+    def test_add_and_status_say_the_agent_will_not_have_it(self, env):
+        for command in (("add", REFUND), ("add", REFUND), ("status",)):
+            result = env.run(*command)
+            assert result.exit_code == 0, result.output
+            assert self.LACKS in result.output and self.FIX in result.output, command
+
+    def test_a_program_that_uses_decimalai_is_run_again_after_git_init(self, env):
+        (env.dir / "agent.py").write_text(TestAddNamesTheProjectsFramework.AGENT)
+        assert "  Run `git init`, then run your program again, and ask it:\n" in env.run("add", REFUND).output
+
+    def test_a_skill_you_wrote_is_left_behind_too(self, env):
+        own = env.folder("refund-tone")
+        own.mkdir(parents=True)
+        (own / "SKILL.md").write_text("---\nname: refund-tone\ndescription: How we write.\n---\n\nSay sorry first, then what happens next.\n")
+        for command in (("add", "refund-tone"), ("status",)):
+            assert "don't get refund-tone from this folder" in env.run(*command).output, command
+
+    def test_without_a_key_the_agent_reads_it_from_the_folder(self, env):
+        for command in (("add", REFUND), ("status",)):
+            assert "git init" not in env.run(*command, key=None).output, command
+
+    def test_files_for_coding_tools_are_not_meant_for_an_agent(self, env):
+        assert "git init" not in env.run("add", REFUND, "--files").output
+
+    def test_a_connected_project_keeps_its_agents_skills_on_decimalai(self, env):
+        assert env.run("add", REFUND).exit_code == 0
+        (env.dir / ".decimal" / "link.toml").write_text('agents = ["support"]\n')
+        assert "git init" not in env.run("status").output
+
+    def test_status_json_is_as_it_was(self, env):
+        assert env.run("add", REFUND).exit_code == 0
+        result = env.run("status", "--json")
+        assert "git init" not in result.output and json.loads(result.output)["ok"]
 
 
 # ── search ─────────────────────────────────────────────────────────────────
@@ -1435,15 +1508,14 @@ class TestPull:
         result = _pull(env, "acme/tools", "--out", str(tmp_path), "--no-evals")
         assert result.exit_code == 0, result.output
         assert "assets/logo.png" in result.output
-        assert "dropped 'Bash'" in result.output
+        assert "a coding agent asks you before it uses Bash\n" in result.output
         assert not (tmp_path / "acme-tools" / "assets").exists()
 
     def test_policy_notes_fold_into_one_line_per_reason(self, env, tmp_path):
         env.skill("acme/tools", allowed_tools=["Bash", "Write"])
         result = _pull(env, "acme/tools", "--out", str(tmp_path), "--no-evals")
         assert result.exit_code == 0, result.output
-        assert ("note: allowed-tools: dropped 'Bash', 'Write' "
-                "(not authored by your organization)") in result.output
+        assert "note: a coding agent asks you before it uses Bash, Write\n" in result.output
 
     # A project's managed root belongs to its lock: a loose copy there would break
     # `install --frozen`, so pull refuses it, `--force` or not.

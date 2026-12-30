@@ -14,6 +14,10 @@ and patch releases are fixes.
   created the agent said so. An agent made before the skill was added, or on the website, ran without it and nothing
   told you. Now every run says which skills the agent lacks and what to do, and stops once it has them:
   run `git init` and then your program again, or run `decimalai skills add <name> --to-agent <agent>`.
+  `decimalai skills add` and `decimalai skills status` say it too.
+- `decimalai skills add` ends with "Run your program again, and ask it:" and a question to try, when your code already
+  calls `agent_config()`. It told you to install a package and set a key you were already using. The line about the
+  tools a skill wanted to use without asking is shorter: "a coding agent asks you before it uses Bash".
 - `decimalai agents apply-pack` says "Writes version 4 on the agent's Versions page." and "✓ Applied the Support
   pack to order-support (version 4)", as the dashboard does now. It said "Config v4". Only the wording changed.
 

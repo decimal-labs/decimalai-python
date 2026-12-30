@@ -60,6 +60,8 @@ _TRY_IT_HTTP_TIMEOUT = 6.0
 
 #: skillfmt writes one of these per tool, so a skill with three tools printed three lines.
 _TOOL_NOTE = re.compile(r"allowed-tools: dropped (?P<tool>'.*') (?P<why>\(.*\))")
+#: Its reason for a skill somebody else wrote.
+_NOT_YOURS = "(not authored by your organization)"
 
 #: A question longer than this does not read as something to paste at an agent.
 _TRY_IT_MAX_QUESTION = 300
@@ -140,7 +142,7 @@ def _gate() -> Dict[str, Any]:
 
 
 def _fold_tool_notes(problems: Iterable[Any]) -> List[Any]:
-    """``problems`` with one allowed-tools note per skill and reason, naming every tool.
+    """``problems`` with one allowed-tools note per skill and reason, naming its tools.
 
     Takes notices or plain strings. Only what is printed folds: ``--json`` and the engine
     keep one note per tool.
@@ -159,7 +161,13 @@ def _fold_tool_notes(problems: Iterable[Any]) -> List[Any]:
             folded.append(problem)
         tools[key][1].append(match["tool"])
     for (_, why), (index, names) in tools.items():
-        message = f"allowed-tools: dropped {', '.join(names)} {why}"
+        if why == _NOT_YOURS:
+            # What it means for the person, where the engine's note names the rule.
+            some = ", ".join(name.strip("'") for name in names[:3])
+            more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+            message = f"a coding agent asks you before it uses {some}{more}"
+        else:
+            message = f"allowed-tools: dropped {', '.join(names)} {why}"
         first = folded[index]
         folded[index] = message if isinstance(first, str) else dataclasses.replace(first, message=message)
     return folded
@@ -271,20 +279,14 @@ _GUESS_MAX_BYTES = 200_000
 _GUESS_SKIP_DIRS = {"node_modules", "site-packages", "__pycache__", "build", "dist", "venv", "env"}
 
 
-def _project_framework(directory: Path) -> Optional[str]:
-    """The framework this project's code or dependency files name, or None.
-
-    Why (onboarding walkthrough, 2026-11-26): `skills add` told every project to
-    `pip install "decimalai[openai-agents]"` and set OPENAI_API_KEY, so a Claude Agent SDK or
-    CrewAI project was sent the wrong install line and the wrong key. Reads files only; never
-    imports anything, and never fails the command.
-    """
+def _project_texts(directory: Path) -> Tuple[List[str], List[str]]:
+    """The project's Python files, and its dependency files (pyproject.toml, requirements*)."""
     def wanted(f: Path) -> bool:
         return f.suffix == ".py" or f.name == "pyproject.toml" or (
             f.name.startswith("requirements") and f.suffix in (".txt", ".in"))
 
-    code: List[str] = []   # .py files
-    deps: List[str] = []   # pyproject.toml, requirements*.txt / .in
+    code: List[str] = []
+    deps: List[str] = []
     try:
         folders = [directory] + sorted(
             d for d in directory.iterdir()
@@ -294,7 +296,23 @@ def _project_framework(directory: Path) -> Optional[str]:
             with open(f, "r", encoding="utf-8", errors="replace") as fh:
                 (code if f.suffix == ".py" else deps).append(fh.read(_GUESS_MAX_BYTES))
     except OSError:
-        return None
+        return [], []
+    return code, deps
+
+
+#: A program whose agent already gets its skills from DecimalAI's library.
+_AGENT_CONFIG = re.compile(r"\bagent_config\s*\(")
+
+
+def _project_framework(directory: Path) -> Optional[str]:
+    """The framework this project's code or dependency files name, or None.
+
+    Why (onboarding walkthrough, 2026-11-26): `skills add` told every project to
+    `pip install "decimalai[openai-agents]"` and set OPENAI_API_KEY, so a Claude Agent SDK or
+    CrewAI project was sent the wrong install line and the wrong key. Reads files only; never
+    imports anything, and never fails the command.
+    """
+    code, deps = _project_texts(directory)
     for key, packages, imports in _FRAMEWORK_SIGNS:
         # A dependency line: the name, then a version, an extra, a marker, a quote or the end.
         dep = re.compile(r"(?im)(?:^|[\"'\s])(?:%s)\s*(?:[\[<>=~!;\"',]|$)"
@@ -338,15 +356,17 @@ def _python_step(project: Any, question: str) -> None:
 
 
 def _next_steps(project: Any, change: Any, base_url: str, *, python: bool = True,
-                link: bool = False) -> None:
+                link: bool = False, git_first: bool = False) -> None:
     """What to commit, then how to try the skill, with nothing but this text to go on.
 
     ``python=False`` leaves out the agent_config() example: in a connected project an
     agent's skills come from DecimalAI, not from these files. ``link``: the command
-    changed ``.decimal/link.toml`` too.
-    """
-    from .main import _dashboard_url
+    changed ``.decimal/link.toml`` too. ``git_first``: the program's agent gets the skill
+    only once the folder is a git repository.
 
+    A project whose code calls agent_config() has the package, the key and the program
+    already, so it is told to run that again and what to ask it, last.
+    """
     files = ".decimal/skills.toml, .decimal/skills.lock" + (
         ", .decimal/link.toml and .agents/" if link else " and .agents/")
     click.echo("")
@@ -361,19 +381,38 @@ def _next_steps(project: Any, change: Any, base_url: str, *, python: bool = True
     question = (f"Use the {change.install_name} skill. "
                 f"{from_tests or 'What can it help me with?'}")
 
+    code, _deps = _project_texts(project.directory) if python else ([], [])
+    if _project_framework(project.directory) and any(_AGENT_CONFIG.search(text) for text in code):
+        _about(name, skill_id, base_url)
+        click.echo("")
+        click.echo(f"  {'Run `git init`, then run' if git_first else 'Run'} your program again, and ask it:")
+        _ask(question, from_tests)
+        return
+
     click.echo("")
     click.echo("  Now try it. Ask your agent:")
+    _ask(question, from_tests)
+    click.echo("")
+    click.echo("  In Cursor, Copilot, Cline, Warp or Codex: start a new chat in this project.")
+    click.echo(f"  In Claude Code: claude --plugin-dir {shlex.quote(str(project.agents_dir))}")
+    if python:
+        _python_step(project, question)
+    _about(name, skill_id, base_url)
+
+
+def _ask(question: str, from_tests: Optional[str]) -> None:
     click.echo("")
     click.echo(f"    {question}")
     if from_tests:
         click.echo("")
         click.echo("  This one is from the skill's tests: a model failed it without the skill "
                    "and passed it with the skill.")
-    click.echo("")
-    click.echo("  In Cursor, Copilot, Cline, Warp or Codex: start a new chat in this project.")
-    click.echo(f"  In Claude Code: claude --plugin-dir {shlex.quote(str(project.agents_dir))}")
-    if python:
-        _python_step(project, question)
+
+
+def _about(name: str, skill_id: Optional[str], base_url: str) -> None:
+    """The skill's page."""
+    from .main import _dashboard_url
+
     click.echo("")
     click.echo("  What this skill changes, and how it tested:")
     # The page's route is one path segment: a namespaced name ("owner/skill") 404s there, and
@@ -381,6 +420,25 @@ def _next_steps(project: Any, change: Any, base_url: str, *, python: bool = True
     # the lock keeps (cold walk, 2026-11-10: a5c-ai/file-watcher-setup).
     page_ref = skill_id if ("/" in name and skill_id) else name
     click.echo(f"    {_dashboard_url(base_url)}/skills/{urllib.parse.quote(page_ref, safe='/')}")
+
+
+def _say_left_behind(names: List[str]) -> None:
+    """Outside a git checkout, that the agents on DecimalAI do not get ``names`` from here."""
+    from .. import _keyless
+
+    click.echo(f"  ⚠ Your agents on DecimalAI don't get {_keyless.some(names)} from this folder: "
+               f"{_keyless.how_to_give(names)}", err=True)
+
+
+def _left_behind(project: Any, api_key: Optional[str]) -> List[str]:
+    """The project's skills that no agent on DecimalAI gets from it (`_keyless.left_behind`).
+    Empty without a key: a keyless agent reads them from the folder."""
+    from .. import _keyless
+
+    try:
+        return _keyless.left_behind(project) if api_key else []
+    except (OSError, SkillpkgError, ValueError):
+        return []   # what is wrong with the project's files is the command's own to say
 
 
 # ── add ─────────────────────────────────────────────────────────────────────
@@ -518,6 +576,8 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
                            f"{project.rel(_authored.skill_md(project, name))}")
             else:
                 click.echo(f"  • {name} is already listed in {where}")
+            if to_agent is None and not files and name in _left_behind(project, api_key):
+                _say_left_behind([name])
         if to_agent is not None:
             _add_to_agent(project, ref, to_agent, yes=yes, api_key=api_key, base_url=base_url,
                           connected=False)
@@ -530,6 +590,12 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
                           directory=directory, api_key=api_key or None, base_url=base_url,
                           **_gate())
     _print_result(result)
+    behind: List[str] = []
+    if result.ok and to_agent is None and not files:
+        behind = sorted({c.skill for c in result.changes if getattr(c, "skill", None)}
+                        & set(_left_behind(project, api_key)))
+    if behind:
+        _say_left_behind(behind)
     if result.ok and files and connected:
         # The project's agents get their skills from DecimalAI, so this one is for coding
         # tools: link.toml records it, and no agent's start asks for it unless it is named.
@@ -545,7 +611,7 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
     if result.ok and added is not None:
         link_after = link_file.read_bytes() if link_file.is_file() else None
         _next_steps(project, added, base_url, python=not connected,
-                    link=link_after != link_before)
+                    link=link_after != link_before, git_first=bool(behind))
     _exit(result)
 
 
@@ -1031,11 +1097,16 @@ def skills_status(skills_dir, remote, check, as_json, directory, api_key, base_u
         _print_problems(result.problems)   # a refusal (a bad --directory, the network)
         _exit(result)
 
+    behind: List[str] = []
     try:
-        where = (Project.at(directory) if directory else Project.find()).directory
+        project = Project.at(directory) if directory else Project.find()
+        where = project.directory
+        behind = _left_behind(project, api_key)
     except (OSError, SkillpkgError):
         where = Path(directory or os.getcwd())
     _print_installed(result, where)
+    if behind:
+        _say_left_behind(behind)
 
     code = result.exit_code
     authored = Path(directory, "skills") if directory else Path("skills")
