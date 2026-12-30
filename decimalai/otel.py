@@ -1708,6 +1708,24 @@ class DecimalSpanExporter:
             if _carries_content(_wrapper) and not _carries_content(_call):
                 content_from_wrapper[_kids[0]] = _wrapper
 
+        # A wrapper around one call and nothing else is that call told twice, so it is no step of
+        # the run either: what is under it goes under what it was under. Unless it failed and the
+        # call didn't, which only its own step can say.
+        children: Dict[str, List[Any]] = {}
+        for otel_span in otel_spans:
+            children.setdefault(_get_parent_span_id(otel_span) or "", []).append(otel_span)
+        told_twice = {
+            _get_span_id(otel_span): _get_parent_span_id(otel_span) for otel_span in otel_spans
+            if _get_span_id(otel_span) in wrapper_llm_span_ids and len(children[_get_span_id(otel_span) or ""]) == 1
+            and _status_of(otel_span) == _status_of(children[_get_span_id(otel_span) or ""][0])
+        }
+        for sid, over in told_twice.items():
+            for _ in told_twice:
+                if over not in told_twice:
+                    break
+                over = told_twice[over]
+            span_uuids[sid] = span_uuids.get(over) if over else None
+
         # ── Whose run was this? ──
         # The exporter's own ``default_agent_name`` is fixed when the exporter
         # is BUILT, and on this rail that is once per process: OTel honours
@@ -1806,8 +1824,8 @@ class DecimalSpanExporter:
             if model and _get_span_id(otel_span) in wrapper_llm_span_ids:
                 # A wrapper around another LLM span, not a second call to the
                 # model. Skipped so the nested instrumentor pair above counts
-                # once. It is still a span in the waterfall; it just is not an
-                # llm_call.
+                # once. It is still a span in the waterfall if anything else is
+                # under it; it just is not an llm_call.
                 model = None
 
             if model:
@@ -1898,6 +1916,8 @@ class DecimalSpanExporter:
                     asked["agent"] = _question(attrs) or asked.get("agent")
                     answered["agent"] = _answer(attrs) or answered.get("agent")
 
+                if span_id_str in told_twice:
+                    continue
                 trace_span = TraceSpan(
                     id=span_uuid,
                     parent_span_id=parent_uuid,

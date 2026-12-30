@@ -77,6 +77,8 @@ and patch releases are fixes.
 - A long conversation keeps its question, its answer, its tokens and its cost. OpenTelemetry drops what doesn't fit in
   128 fields of a model call, and a loop of ten tool calls on Claude was enough to lose the end of it.
 - `decimalai.log_tool_call()` works inside a run of `agent_config()`. It stopped the program with "No active trace".
+- Pydantic AI on Claude: a run's full timeline showed each model call twice, one inside the other. It shows it once.
+  The number of calls, the tokens and the cost were right already.
 
 ## [0.32.0] — 2026-12-26
 

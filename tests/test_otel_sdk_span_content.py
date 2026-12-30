@@ -181,6 +181,42 @@ def test_a_wrapper_around_several_calls_lends_its_content_to_none():
 # ── the SDK's call span beside OpenInference's: messages.stream() ─────────────
 
 
+#: Pydantic AI's span around a model call. The Anthropic SDK's own is inside it.
+CHAT_ATTRS = {"gen_ai.operation.name": "chat", "gen_ai.request.model": "claude-haiku-4-5",
+              "gen_ai.output.messages": '[{"role": "assistant", "parts": [{"type": "text", "content": "pong"}]}]'}
+
+
+def _steps(trace):
+    names = {step.id: step.name for step in trace.spans}
+    return [(step.name, names.get(step.parent_span_id)) for step in trace.spans]
+
+
+def test_one_call_recorded_twice_is_one_step():
+    """The full timeline showed each of Pydantic AI's calls to Claude twice, one inside the other."""
+    outer, inner = 0x11, 0x12
+    trace = _assemble([
+        _Span("anthropic.messages.create", SDK, inner, SDK_ATTRS), _Span("retry", inner, outer, CHAT_ATTRS),
+        _Span("chat", outer, ROOT, CHAT_ATTRS), _Span("agent.run", ROOT, None, RUN_ATTRS)])[0]
+    assert _steps(trace) == [("llm:claude-haiku-4-5", "agent.run"), ("agent.run", None)]
+    assert trace.llm_calls[0].span_id == trace.spans[0].id
+    assert (trace.spans[0].output_preview, trace.final_output, trace.llm_calls[0].input_tokens) == ("pong", "pong", 12)
+
+
+def test_a_step_around_a_call_stays_when_it_says_something_of_its_own():
+    called = _Span("anthropic.messages.create", SDK, OPENINFERENCE, SDK_ATTRS)
+    root = _Span("agent.run", ROOT, None, RUN_ATTRS)
+    # Something else ran in it.
+    tool = _Span("execute_tool", 0x13, OPENINFERENCE, {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "t"})
+    trace = _assemble([called, tool, _Span("chat", OPENINFERENCE, ROOT, CHAT_ATTRS), root])[0]
+    assert ("t", "chat") in _steps(trace) and ("llm:claude-haiku-4-5", "chat") in _steps(trace)
+    # The model answered, and what was made of the answer failed.
+    failed = _Span("chat", OPENINFERENCE, ROOT, CHAT_ATTRS)
+    failed.status = type("Failed", (), {"status_code": "ERROR", "description": "not the form asked for"})()
+    trace = _assemble([called, failed, root])[0]
+    assert ("chat", "agent.run") in _steps(trace)
+    assert [step.status.value for step in trace.spans] == ["success", "error", "success"]
+
+
 class _Scope:
     def __init__(self, name):
         self.name = name
