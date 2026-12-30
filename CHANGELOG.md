@@ -8,11 +8,17 @@ and patch releases are fixes.
 
 ### Changed
 
+- When a streamed OpenAI call ends without token counts, its run shows no tokens and no cost. The library now says so,
+  once per process, with the fix: `stream_options={"include_usage": True}`. It said nothing.
 - `decimalai agents apply-pack` says "Writes version 4 on the agent's Versions page." and "✓ Applied the Support
   pack to order-support (version 4)", as the dashboard does now. It said "Config v4". Only the wording changed.
 
 ### Fixed
 
+- CrewAI on an OpenAI model: since 0.32.0 each run showed a model call that never happened. It was CrewAI's free check
+  of how long the prompt is. Only calls a model answered, or failed to answer, are model calls now.
+- An OpenAI moderation check or text-to-speech request made inside a run counted as a model call too, since 0.32.0.
+  Made before the answer, it became the model in the agent's version, and the run's question was stored as JSON.
 - `decimalai eval push` validates scores before creating a client, so malformed or missing scores are
   reported even without an API key.
 

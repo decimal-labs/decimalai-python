@@ -1778,6 +1778,8 @@ class DecimalSpanExporter:
                 if failure and not llm_call.output:
                     llm_call.output = {"error": failure}
                 llm_calls.append(llm_call)
+                if _streamed_without_usage(attrs, llm_call):
+                    _say_streams_need_usage()
 
                 # Harvest tools for manifest auto-detection. Frameworks that
                 # inline tool calls in the LLM span (OpenInference — CrewAI,
@@ -1826,7 +1828,7 @@ class DecimalSpanExporter:
             else:
                 # Non-LLM span — classify by name/kind
                 span_type = (SpanType.OTHER if _is_anthropic_token_count(otel_span)
-                             else _classify_span(name, attrs))
+                             or _is_openai_non_call(otel_span, attrs) else _classify_span(name, attrs))
 
                 # A tool's step goes by the tool's own name, and so does the tool in the
                 # version: that is how anybody can tell which runs used it. Spans are named
@@ -2303,14 +2305,51 @@ def _model_called(span: Any, attrs: Dict[str, Any]) -> Optional[str]:
     An explicit non-LLM ``gen_ai.operation.name`` wins over the model attribute, see
     ``_NON_LLM_OPERATIONS``. The model is the one that answered, where one did: OpenInference's
     spans of OpenAI's chat API name none after a call that failed, only the one asked for.
+
+    Only a step that failed goes by the model it asked for. OpenInference labels every request of
+    the OpenAI client "LLM", and one that went well without a model answering is no call to a model:
+    a moderation check, text to speech, or the free count of a prompt's tokens that CrewAI makes.
     """
     operation = str(attrs.get("gen_ai.operation.name") or "").lower()
     if operation in _NON_LLM_OPERATIONS or _is_anthropic_sdk_non_call(span, operation):
         return None
     model = _get_first(attrs, _GENAI_MODEL, *_ALT_MODEL_KEYS)
-    if model is None and str(attrs.get("openinference.span.kind") or "").upper() == "LLM":
+    if (model is None and _status_of(span) == Status.ERROR
+            and str(attrs.get("openinference.span.kind") or "").upper() == "LLM"):
         model = _asked_model(attrs)
     return model
+
+
+def _streamed_without_usage(attrs: Dict[str, Any], call: LlmCallRecord) -> bool:
+    """Whether ``call`` is an OpenAI Chat Completions stream that ended with no token counts.
+
+    OpenAI sends them only when the request asks, with ``stream_options={"include_usage": True}``.
+    One that asked and still got none is a server that doesn't count, which no option fixes.
+    """
+    if call.input_tokens is not None or call.output_tokens is not None or call.status == Status.ERROR:
+        return False
+    if str(call.provider or "").lower() != "openai":
+        return False
+    asked = _from_json(attrs.get("llm.invocation_parameters"))
+    if not isinstance(asked, dict) or asked.get("stream") is not True:
+        return False
+    options = asked.get("stream_options")
+    return not (isinstance(options, dict) and options.get("include_usage"))
+
+
+_told_about_stream_usage = False
+
+
+def _say_streams_need_usage() -> None:
+    """Once per process: why a streamed run shows no tokens and no cost, and the fix."""
+    global _told_about_stream_usage
+    if _told_about_stream_usage:
+        return
+    _told_about_stream_usage = True
+    logger.warning(
+        "decimalai: a streamed OpenAI call ended without token counts, so its run shows no tokens "
+        "and no cost. OpenAI sends them when you ask: add stream_options={\"include_usage\": True} "
+        "to the call. (Said once.)")
 
 
 def _asked_model(attrs: Dict[str, Any]) -> Optional[str]:
@@ -2866,6 +2905,12 @@ def _is_anthropic_token_count(span: Any) -> bool:
     return ((scope.startswith(_ANTHROPIC_SDK_SCOPE)
              or scope == "openinference.instrumentation.anthropic")
             and str(getattr(span, "name", "") or "").rsplit(".", 1)[-1] == "count_tokens")
+
+
+def _is_openai_non_call(span: Any, attrs: Dict[str, Any]) -> bool:
+    """A request of the OpenAI client that no model answered, see ``_model_called``."""
+    return (_scope_name(span) == "openinference.instrumentation.openai"
+            and _model_called(span, attrs) is None)
 
 
 def _is_anthropic_sdk_call(span: Any) -> bool:

@@ -642,6 +642,104 @@ def test_one_call_of_a_providers_client_is_a_whole_run(platform, ask, client, do
     assert "prompt" in [part.component_type for part in platform.versions[run.manifest_id].components]
 
 
+#: What the OpenAI client is also asked, that no model answers.
+CHECKS: Dict[str, Callable[[Any], Any]] = {
+    "how long is it": lambda client: client.responses.input_tokens.count(model="gpt-4o-mini", input=ASKED),
+    "is it allowed": lambda client: client.moderations.create(model="omni-moderation-latest", input=ASKED),
+    "say it aloud": lambda client: client.audio.speech.create(model="gpt-4o-mini-tts", voice="alloy", input=ASKED),
+}
+
+
+@pytest.fixture
+def openai_client(request: Any) -> Any:
+    """OpenAI's client, watched as `decimalai.init(openai=True)` watches it. Every answer is made up here."""
+    openai = pytest.importorskip("openai")
+    OpenAIInstrumentor = pytest.importorskip("openinference.instrumentation.openai").OpenAIInstrumentor
+    import openai._base_client as base
+
+    http = getattr(base, "httpx2", None) or base.httpx  # what openai 3 and openai 2 are built on
+    provider = _watched_by_opentelemetry()
+    OpenAIInstrumentor().instrument(tracer_provider=provider)
+    request.addfinalizer(OpenAIInstrumentor().uninstrument)
+    usage = {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}
+
+    def answer(sent: Any) -> Any:
+        asked = json.loads(sent.content)
+        chat = {"id": "x", "object": "chat.completion", "created": 0, "model": asked.get("model")}
+        if sent.url.path.endswith("/input_tokens"):
+            return http.Response(200, json={"object": "response.input_tokens", "input_tokens": 15})
+        if sent.url.path.endswith("/moderations"):
+            return http.Response(200, json={"id": "m", "model": asked["model"], "results": []})
+        if sent.url.path.endswith("/speech"):
+            return http.Response(200, content=b"RIFF")
+        if asked.get("stream"):
+            told = (asked.get("stream_options") or {}).get("include_usage")
+            chat["object"] = "chat.completion.chunk"
+            chunks = [
+                {**chat, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ANSWERED}, "finish_reason": None}]},
+                {**chat, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                *([{**chat, "choices": [], "usage": usage}] if told else []),
+            ]
+            said = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+            return http.Response(200, headers={"content-type": "text/event-stream"}, content=said.encode())
+        return http.Response(200, json={
+            **chat, "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": ANSWERED}}],
+            "usage": usage})
+
+    client = openai.OpenAI(api_key="x", max_retries=0, http_client=http.Client(transport=http.MockTransport(answer)))
+    client.watched_by = provider
+    return client
+
+
+@pytest.mark.parametrize("check", CHECKS)
+def test_a_request_no_model_answers_is_not_a_model_call(platform, openai_client, check):
+    """CrewAI asks how long a prompt is before it sends it, and that free check was stored as a model call."""
+    from decimalai.otel import agent_run
+
+    with agent_run("support", tracer_provider=openai_client.watched_by):
+        CHECKS[check](openai_client)
+        openai_client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "content": ASKED}])
+    (run,) = platform.runs_of()
+    assert [call.model_name for call in run.llm_calls] == ["gpt-4o-mini"]
+    assert (platform.models(run), run.user_input_preview, run.final_output) == (["gpt-4o-mini"], ASKED, ANSWERED)
+    # The check is a step of the run all the same.
+    assert sorted(step.span_type.value for step in run.spans) == ["agent", "llm", "other"]
+
+
+@pytest.fixture
+def told_nothing_yet(monkeypatch: Any) -> None:
+    import decimalai.otel as otel
+
+    monkeypatch.setattr(otel, "_told_about_stream_usage", False)
+
+
+def _stream(client: Any, **more: Any) -> None:
+    for _ in client.chat.completions.create(
+            model="gpt-4o-mini", messages=[{"role": "user", "content": ASKED}], stream=True, **more):
+        pass
+
+
+def test_a_stream_without_token_counts_says_once_how_to_get_them(platform, openai_client, told_nothing_yet, caplog):
+    with caplog.at_level(logging.WARNING, logger="decimalai.otel"):
+        _stream(openai_client)
+        _stream(openai_client)
+    assert [run.llm_calls[0].input_tokens for run in platform.runs_of()] == [None, None]
+    (line,) = [record.getMessage() for record in caplog.records if "token counts" in record.getMessage()]
+    assert 'stream_options={"include_usage": True}' in line
+
+
+@pytest.mark.parametrize("call", ["a stream that asks for them", "a call that does not stream"])
+def test_a_call_with_token_counts_says_nothing(platform, openai_client, told_nothing_yet, caplog, call):
+    with caplog.at_level(logging.WARNING, logger="decimalai.otel"):
+        if call == "a stream that asks for them":
+            _stream(openai_client, stream_options={"include_usage": True})
+        else:
+            openai_client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "content": ASKED}])
+    (run,) = platform.runs_of()
+    assert (run.llm_calls[0].input_tokens, run.llm_calls[0].output_tokens) == (9, 4)
+    assert "token counts" not in caplog.text
+
+
 # ── what each framework has of its own ─────────────────────────────────────────────────────────────
 
 
