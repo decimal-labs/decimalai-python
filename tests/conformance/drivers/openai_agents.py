@@ -52,6 +52,7 @@ from . import (
     fanout_threads,
     stub_script,
     tool_result,
+    trace_observer,
     user_message,
 )
 from ._openai_wire import OpenAIWire
@@ -169,6 +170,21 @@ def run(ctx: Ctx) -> Any:
     agent = _agent(ctx)
     instrument(agent=agent, agent_name=ctx.agent_name, exclusive=True)
     return Runner.run_sync(agent, user_message(ctx))
+
+
+def run_nested(ctx: Ctx) -> Any:
+    """The same snippet, with the suite's observer given to ``instrument()``."""
+    from agents import Runner
+
+    import decimalai.openai_agents as oa
+
+    _wire().register(ctx)
+    agent = _agent(ctx)
+    oa.instrument(agent=agent, agent_name=ctx.agent_name, exclusive=True, on_trace=trace_observer(ctx))
+    try:
+        return Runner.run_sync(agent, user_message(ctx))
+    finally:
+        oa._tracing_processor.on_trace = None
 
 
 def run_error(ctx: Ctx) -> Any:
@@ -381,6 +397,7 @@ DRIVER = Driver(
     run_concurrent=run_concurrent,
     run_error=run_error,
     run_degenerate=run_degenerate,
+    run_nested=run_nested,
     run_skills=run_skills,
     run_unnamed=run_unnamed,
     run_conversation=run_conversation,
@@ -413,7 +430,6 @@ DRIVER = Driver(
         supports_concurrency=True,
         supports_error_path=True,
         supports_degenerate=True,
-        has_invocation_observer=False,
         failed_call_holds_its_input=False,
         reasons={
             "failed_call_holds_its_input": (
@@ -421,18 +437,6 @@ DRIVER = Driver(
                 "there, so when the first call fails no span holds the question. A run of "
                 "agent_config() says it all the same: it reads the run's message before the "
                 "model is asked. test_openai_agents_ask_others checks both halves."
-            ),
-            "has_invocation_observer": (
-                "decimalai/openai_agents.py hands its caller no run: instrument() "
-                "takes no on_trace, so C15 has no observer to grade, and a trace takes "
-                "a parent only from an explicit set_parent_trace() on its thread, "
-                "never from an enclosing decimalai.start_trace(). C16 grades that link "
-                "as the second half of the same hand-over, so it is N/A with C15 — "
-                "which leaves a known gap: a run wrapped in start_trace() ships "
-                "unlinked, and a routed delivery is credited on both traces. Not a "
-                "framework limit and not this suite's opinion: test_coverage reads "
-                "this flag off instrument()'s own signature, so the commit that gives "
-                "it on_trace turns both items on."
             ),
         },
     ),

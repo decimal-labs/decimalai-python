@@ -409,8 +409,7 @@ the CrewAI spans to `decimalai.flush()`, which is how a short-lived process gets
 that trace before it reports. The flag is not declared by judgement:
 `test_coverage` reads it off each adapter's own surface (a named `on_trace` on
 its `instrument()`, or on what replaced it: ADK's `DecimalaiPlugin`, Anthropic's
-`agent_config()`), so the five adapters without an observer are N/A until the commit
-that gives them one — and that commit is graded on the link too.
+`agent_config()`). Since 2026-12-31 every adapter has one, and is graded on both.
 
 Exact token counts are **not** asserted here — a stub model's numbers are
 arbitrary. Presence and plausibility are Tier A's job; exact counts are Tier B's.
@@ -838,13 +837,6 @@ Stated so nobody mistakes a green cell for a guarantee.
   `[conformance-tests]` *alone* would skip it — loudly under
   `DECIMAL_CONFORMANCE_REQUIRE_ALL=1`, silently without. If the extras are ever
   reorganised, `journey_requirements()` names exactly what is missing.
-- **The parent link on adapters with no observer.** C16 is graded only where
-  C15 is: on the four adapters that hand their caller a run (langchain, adk,
-  crewai, and anthropic's `agent_config()`). The other five are N/A, and two of
-  those carry a skills rail — a run on openai-agents or pydantic-ai wrapped in
-  `decimalai.start_trace()` ships unlinked today, so a routed delivery is
-  credited on both traces. Their N/A reasons say so, and giving either an
-  `on_trace` turns both items on.
 - **Exact token counts, cost, latency.** Tier B's job.
 - **Cross-driver isolation.** Fixed: each driver's phases now run in their own
   process (see [One driver, one process](#one-driver-one-process)), so a late

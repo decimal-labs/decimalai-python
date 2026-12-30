@@ -47,6 +47,7 @@ from . import (
     DriverError,
     stub_script,
     tool_result,
+    trace_observer,
     user_message,
 )
 
@@ -294,6 +295,17 @@ def run(ctx: Ctx) -> Any:
     return asyncio.run(_drain(ctx))
 
 
+def run_nested(ctx: Ctx) -> Any:
+    """The same run, with the suite's observer given to ``instrument()``."""
+    import decimalai.claude_agent_sdk as cas
+
+    cas.instrument(on_trace=trace_observer(ctx))
+    try:
+        return run(ctx)
+    finally:
+        cas._on_trace = None
+
+
 def run_error(ctx: Ctx) -> Any:
     """The same run with the CLI dying after the first model turn."""
     return asyncio.run(_drain(ctx, fail_after=2))
@@ -366,6 +378,7 @@ DRIVER = Driver(
     run_concurrent=run_concurrent,
     run_error=run_error,
     run_degenerate=run_degenerate,
+    run_nested=run_nested,
     run_skills=run_skills,
     run_unnamed=run_unnamed,
     run_conversation=run_conversation,
@@ -377,19 +390,5 @@ DRIVER = Driver(
         supports_concurrency=True,
         supports_error_path=True,
         supports_degenerate=True,
-        has_invocation_observer=False,
-        reasons={
-            "has_invocation_observer": (
-                "decimalai/claude_agent_sdk.py hands its caller no run: instrument() "
-                "takes no on_trace, so C15 has no observer to grade, and a run is "
-                "linked to a parent only through the explicit parent_trace_id= of "
-                "trace_stream() / traced_query(), never from an enclosing "
-                "decimalai.start_trace(). C16 grades that link as the second half of "
-                "the same hand-over, so it is N/A with C15. Not a framework limit and "
-                "not this suite's opinion: test_coverage reads this flag off "
-                "instrument()'s own signature, so the commit that gives it on_trace "
-                "turns both items on."
-            ),
-        },
     ),
 )

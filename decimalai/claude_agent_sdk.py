@@ -96,6 +96,7 @@ from uuid import UUID, uuid4
 
 from . import _claude_skill_render as _render
 from ._native import Load, NativeLoads, record
+from ._provider_run import _enclosing_trace_id
 from .schema.common import (
     CallRole,
     FinishReason,
@@ -146,6 +147,8 @@ def _remember_version(snapshot: Any, manifest_id: str) -> None:
 # Set by instrument(); the fallback agent_name when a wrapped stream supplies none.
 _install_agent_name: Optional[str] = None
 _query_patched = False
+#: `instrument(on_trace=...)`: given a copy of each finished trace.
+_on_trace: Optional[Callable[[RunTrace], None]] = None
 # The streams a patched `query()` gave out, each with the one it reads and what it was told. Somebody
 # who passes one to `trace_stream()` traces the run themselves, so it isn't traced a second time.
 _traced_by_itself: "weakref.WeakKeyDictionary[Any, Dict[str, Any]]" = weakref.WeakKeyDictionary()
@@ -396,7 +399,7 @@ class _RunState:
         self.agent_name = (
             agent_name or _install_agent_name or default_agent_name() or "claude-agent"
         )
-        self.parent_trace_id = parent_trace_id
+        self.parent_trace_id = parent_trace_id or _enclosing_trace_id()
         self.started_at = _now()
         self.ended_at: Optional[datetime] = None
         self.user_input_preview = _preview(user_input) if isinstance(user_input, str) else None
@@ -1354,6 +1357,11 @@ def _finalize(state: _RunState) -> None:
     trial = getattr(state.config_run, "_evaluation", None)
     if trial is not None:
         trace.source_type = SourceType.EVALUATION
+    if _on_trace is not None:
+        from .otel import _notify_trace_observer
+
+        _notify_trace_observer(_on_trace, trace)
+    if trial is not None:
         try:
             if trial._take(trace):
                 return
@@ -1429,7 +1437,8 @@ async def trace_stream(
             ``instrument()`` name, then the agent ``decimalai.init()`` named
             (or ``DECIMAL_AGENT_NAME``), then ``"claude-agent"``.
         user_input: The prompt text, for ``user_input_preview``.
-        parent_trace_id: Link this run to a parent orchestrator trace.
+        parent_trace_id: Link this run to a parent orchestrator trace. By default the
+            ``decimalai.start_trace()`` it is read inside.
         options: The ``ClaudeAgentOptions`` used for the run — read for manifest
             extraction (model / system_prompt / allowed_tools / agents).
     """
@@ -1504,7 +1513,11 @@ def traced_query(
     )
 
 
-def instrument(agent_name: Optional[str] = None) -> None:
+def instrument(
+    agent_name: Optional[str] = None,
+    *,
+    on_trace: Optional[Callable[[RunTrace], None]] = None,
+) -> None:
     """Install DecimalAI tracing globally for the Claude Agent SDK.
 
     Monkeypatches ``claude_agent_sdk.query`` so every call is wrapped with
@@ -1516,11 +1529,19 @@ def instrument(agent_name: Optional[str] = None) -> None:
         agent_name: Default agent name for traces whose stream supplies none.
             Defaults to the agent ``decimalai.init()`` named (or
             ``DECIMAL_AGENT_NAME``).
+        on_trace: Called with a copy of each run's finished trace, before it is
+            sent and before the stream yields its ``ResultMessage``:
+            ``trace.id`` is what :func:`decimalai.eval` takes. Also for the runs
+            of an :func:`agent_config` agent, :func:`trace_stream` and
+            :func:`traced_query`. An error in it is logged, and the run and its
+            trace go on. A later call that gives none keeps it.
     """
-    global _install_agent_name, _query_patched
+    global _install_agent_name, _query_patched, _on_trace
     from ._config import default_agent_name
 
     _install_agent_name = agent_name = default_agent_name(agent_name)
+    if on_trace is not None:
+        _on_trace = on_trace
 
     if _query_patched:
         return

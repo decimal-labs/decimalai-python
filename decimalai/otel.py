@@ -89,6 +89,8 @@ _ALT_MODEL_KEYS = ("llm.request.model", "llm.model", "llm.model_name", "model")
 #: The model a call asked for, kept by `_AgentNameStamper` when the call begins. OpenInference's
 #: Gemini instrumentor writes the build that answered over it.
 _DECIMAL_ASKED_MODEL = "decimal.asked_model"
+#: On a trace's first span: the `decimalai.start_trace()` it was started inside.
+_DECIMAL_ENCLOSING_TRACE = "decimal.enclosing_trace_id"
 # `gen_ai.provider.name` is what current GenAI semconv calls the provider
 # (`gen_ai.system` is the older spelling); AG2 emits only the new one, so
 # without it every AG2 span fell through to guessing from the model id.
@@ -562,6 +564,11 @@ def _reset_run_links() -> None:
         _run_links.clear()
 
 
+#: `instrument(on_trace=...)`. The process's, not one exporter's: OpenTelemetry keeps the first
+#: tracer provider it is given, so the exporter of a second `instrument()` call may see no run.
+_on_trace: Optional[Callable[[RunTrace], None]] = None
+
+
 def _notify_trace_observer(observer: Callable[[RunTrace], None], trace: RunTrace) -> None:
     """Hand ``observer`` a detached copy of ``trace``. Never raises.
 
@@ -711,6 +718,12 @@ class _AgentNameStamper:
             asked = existing.get("llm.model_name")
             if asked:
                 span.set_attribute(_DECIMAL_ASKED_MODEL, asked)
+            if getattr(span, "parent", None) is None:
+                from ._provider_run import _enclosing_trace_id
+
+                enclosing = _enclosing_trace_id()
+                if enclosing:
+                    span.set_attribute(_DECIMAL_ENCLOSING_TRACE, enclosing)
             name = _active_agent_name.get()
             if not name:
                 return
@@ -881,6 +894,7 @@ def instrument(
     skills: Optional[List[Dict[str, Any]]] = None,
     skill_dirs: Optional[List[str]] = None,
     prompts: Optional[Dict[str, str]] = None,
+    on_trace: Optional[Callable[[RunTrace], None]] = None,
 ) -> Any:
     """Install DecimalAI as an OpenTelemetry span exporter.
 
@@ -900,6 +914,10 @@ def instrument(
             manifest instead of the rendered system prompt auto-harvested from
             spans — use this when the rendered prompt carries per-run content
             (RAG chunks, dates) that would otherwise flip the manifest hash.
+        on_trace: Called with a copy of each run's finished trace, before it is
+            sent: ``trace.id`` is what :func:`decimalai.eval` takes. It is called
+            on the exporter's thread, :func:`decimalai.flush` waits for it, and an
+            error in it is logged. A later call that gives none keeps it.
 
     Returns:
         The ``TracerProvider`` the exporter was installed on (also set as
@@ -936,6 +954,9 @@ def instrument(
 
     from ._config import default_agent_name
 
+    global _on_trace
+    if on_trace is not None:
+        _on_trace = on_trace
     agent_name = default_agent_name(agent_name)
     resource = Resource.create({SERVICE_NAME: service_name})
     # shutdown_on_exit=False + our own earlier hook: the SDK's default exit
@@ -1479,11 +1500,15 @@ class DecimalSpanExporter:
                 # of what the observer is handed, and the observer must see
                 # exactly the trace that is exported.
                 link = _pop_run_link(tid)
+                if not run_trace.parent_trace_id:
+                    run_trace.parent_trace_id = (link and link.parent_trace_id) or next(
+                        (inside for span in group if (inside := (span.attributes or {}).get(_DECIMAL_ENCLOSING_TRACE))),
+                        None)
                 if link is not None:
-                    if link.parent_trace_id and not run_trace.parent_trace_id:
-                        run_trace.parent_trace_id = link.parent_trace_id
                     if link.on_trace is not None:
                         _notify_trace_observer(link.on_trace, run_trace)
+                if _on_trace is not None:
+                    _notify_trace_observer(_on_trace, run_trace)
                 self._send(run_trace)
         except Exception:
             logger.exception(

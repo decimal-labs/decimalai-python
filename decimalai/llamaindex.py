@@ -50,11 +50,17 @@ import weakref
 from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import UUID, uuid4
 
+from ._provider_run import _enclosing_trace_id
 from ._usage import anthropic_cache_split
-from .schema.trace import FINAL_OUTPUT_MAX_CHARS, ToolCallRecord, chat_tool_call
+from .schema.trace import (
+    FINAL_OUTPUT_MAX_CHARS,
+    RunTrace,
+    ToolCallRecord,
+    chat_tool_call,
+)
 
 logger = logging.getLogger("decimalai.llamaindex")
 
@@ -95,6 +101,8 @@ class DecimalSpanHandler:
         # publishes ONE handler process-wide, so treating this as the answer
         # filed every agent's traffic under whoever installed first.
         self.agent_name = agent_name or "llamaindex-agent"
+        #: `instrument(on_trace=...)`: given a copy of each finished trace.
+        self.on_trace: Optional[Callable[[RunTrace], None]] = None
         # span_id → span data dict
         self._spans: Dict[str, Dict[str, Any]] = {}
         # root_span_id → list of child span_ids (including root)
@@ -109,6 +117,8 @@ class DecimalSpanHandler:
         # flush-time read is right by luck on the sync path and wrong on the
         # rest. Popped by `_cleanup_tree` alongside `_trees`.
         self._tree_agents: Dict[str, str] = {}
+        # root_span_id → the `decimalai.start_trace()` the tree opened inside, for the same reason.
+        self._tree_parents: Dict[str, Optional[str]] = {}
         # Manifest auto-detection state: version the model config
         # so manifest diff / compat gating engages for LlamaIndex (RAG) agents.
         #
@@ -391,6 +401,7 @@ class DecimalSpanHandler:
         # pass`, so anything that raises here would silently drop the ENTIRE
         # trace with no log line at all.
         if root_id not in self._tree_agents:
+            self._tree_parents[root_id] = _enclosing_trace_id()
             try:
                 self._tree_agents[root_id] = self._resolve_agent_name(tags)
             except Exception:  # pragma: no cover - defensive
@@ -786,7 +797,7 @@ class DecimalSpanHandler:
         """Assemble one buffered tree into a RunTrace and hand it to the sender."""
         from . import _config
         from .schema.common import SpanType, Status, source_of_a_run
-        from .schema.trace import LlmCallRecord, RunTrace, TraceSpan
+        from .schema.trace import LlmCallRecord, TraceSpan
 
         if not _config._is_enabled():
             return
@@ -962,8 +973,13 @@ class DecimalSpanHandler:
             spans=trace_spans,
             llm_calls=llm_calls,
             manifest_id=manifest_id,
+            parent_trace_id=self._tree_parents.get(root_id),
         )
 
+        if self.on_trace is not None:
+            from .otel import _notify_trace_observer
+
+            _notify_trace_observer(self.on_trace, trace)
         _config.submit_trace(client, trace)
         logger.debug(
             "LlamaIndex trace flushed: %s (%d spans, %d LLM calls)",
@@ -1132,6 +1148,7 @@ class DecimalSpanHandler:
         """
         span_ids = self._trees.pop(root_id, [])
         self._tree_agents.pop(root_id, None)
+        self._tree_parents.pop(root_id, None)
         self._deferred_roots.discard(root_id)
         finalizer = self._llm_stream_roots.pop(root_id, None)
         if finalizer is not None:
@@ -1921,7 +1938,11 @@ def _in_a_run() -> Optional[bool]:
     return (_installed is not None and active_span_id.get() in _installed._spans) or None
 
 
-def instrument(agent_name: Optional[str] = None) -> "DecimalSpanHandler":
+def instrument(
+    agent_name: Optional[str] = None,
+    *,
+    on_trace: Optional[Callable[[RunTrace], None]] = None,
+) -> "DecimalSpanHandler":
     """Install DecimalAI as a span handler for LlamaIndex.
 
     Registers a ``DecimalSpanHandler`` with LlamaIndex's root
@@ -1941,6 +1962,10 @@ def instrument(agent_name: Optional[str] = None) -> "DecimalSpanHandler":
         agent_name: The name runs are filed under when nothing names them.
             Defaults to the agent ``decimalai.init()`` named (or
             ``DECIMAL_AGENT_NAME``), then ``"llamaindex-agent"``.
+        on_trace: Called with a copy of each run's finished trace, before it is
+            sent: ``trace.id`` is what :func:`decimalai.eval` takes. An error in
+            it is logged, and the run and its trace go on. Use this call in
+            place of ``init(llamaindex=True)``, not beside it.
 
     Returns:
         The ``DecimalSpanHandler`` instance.
@@ -1990,6 +2015,7 @@ def instrument(agent_name: Optional[str] = None) -> "DecimalSpanHandler":
 
     global _installed
     handler = DecimalSpanHandler(agent_name=default_agent_name(agent_name))
+    handler.on_trace = on_trace
     dispatcher = get_dispatcher()
     dispatcher.add_span_handler(handler)
     _install_llm_event_handler(dispatcher, handler)

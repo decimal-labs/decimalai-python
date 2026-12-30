@@ -59,7 +59,18 @@ import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, Iterator, List, NoReturn, Optional, Set, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    NoReturn,
+    Optional,
+    Set,
+    Tuple,
+)
 from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 
 from ._agent_binding import AgentBinding, attach_prompt_records, is_claude
@@ -67,6 +78,7 @@ from ._agent_binding import MissingPromptVariable as MissingPromptVariable
 from ._agent_binding import template_variables as template_variables
 from ._native import Load, NativeLoads
 from ._native import record as _record_native_load
+from ._provider_run import _enclosing_trace_id
 from ._session_ids import FrameworkId, enclosing_session_id, framework_session_id
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 
@@ -1179,6 +1191,7 @@ def _register_processor(
     set_trace_processors: Any,
     agent_binding: Optional[Tuple[str, str]] = None,
     fallback_agent_name: Optional[str] = None,
+    on_trace: Optional[Callable[[RunTrace], None]] = None,
 ) -> "DecimalTracingProcessor":
     """Register this process's one processor, configured by THIS call.
 
@@ -1210,6 +1223,8 @@ def _register_processor(
             processor.agent_names[agent_binding[0]] = agent_binding[1]
         if fallback_agent_name is not None:
             processor.fallback_agent_name = fallback_agent_name
+        if on_trace is not None:
+            processor.on_trace = on_trace
         if exclusive:
             set_trace_processors([processor])
         elif not _processor_is_registered(processor):
@@ -1226,6 +1241,7 @@ def instrument(
     skills: Optional[List[Dict[str, Any]]] = None,
     skill_dirs: Optional[List[str]] = None,
     disk_sync: Optional[bool] = None,
+    on_trace: Optional[Callable[[RunTrace], None]] = None,
 ) -> None:
     """Register DecimalAI as a trace processor for OpenAI Agents SDK.
 
@@ -1260,10 +1276,15 @@ def instrument(
             wrote to the platform. Off by default, because an OpenAI agent's
             skills come from DecimalAI through :func:`agent_config`; on with
             ``skill_dirs``, or with ``init(skill_authority="harness")``.
+        on_trace: Called with a copy of each run's finished trace, before it is
+            sent and before ``Runner.run()`` returns: ``trace.id`` is what
+            :func:`decimalai.eval` takes. Also for the runs of an
+            :func:`agent_config` agent. An error in it is logged, and the run
+            and its trace go on.
 
     Safe to call more than once. There is only ever one DecimalAI processor,
     so each run is sent once; a later call replaces the skills registry and
-    (when it names one) the DecimalAI agent name.
+    (when it gives them) the DecimalAI agent name and ``on_trace``.
 
     Raises:
         ImportError: If ``openai-agents`` is not installed.
@@ -1414,6 +1435,7 @@ def instrument(
         set_trace_processors=set_trace_processors,
         agent_binding=agent_binding,
         fallback_agent_name=fallback_name,
+        on_trace=on_trace,
     )
     agent_name = processor.decimal_name_for(own_name)
 
@@ -2250,6 +2272,8 @@ class _TraceAccumulator:
         # The conversation the run is a turn of: the session the program gave the
         # ``start_trace()`` around it, else its ``RunConfig(group_id=...)``.
         self.session_id: Optional[str] = None
+        # The ``decimalai.start_trace()`` the run was started inside.
+        self.enclosing_trace_id: Optional[str] = None
         self.started_at: Optional[datetime] = None
         self.spans: List[TraceSpan] = []
         self.llm_calls: List[LlmCallRecord] = []
@@ -2365,6 +2389,8 @@ class DecimalTracingProcessor:
         # The name for a trace no agent span named: the Agent handed to
         # `instrument(agent=...)`, by its DecimalAI name when it was given one.
         self.fallback_agent_name: Optional[str] = None
+        #: `instrument(on_trace=...)`: given a copy of each finished trace.
+        self.on_trace: Optional[Callable[[RunTrace], None]] = None
         self._skills_registry = skills_registry or []
         self._traces: Dict[str, _TraceAccumulator] = {}
         self._lock = threading.Lock()
@@ -2406,6 +2432,7 @@ class DecimalTracingProcessor:
         acc.started_at = datetime.now(timezone.utc)
         acc.session_id = enclosing_session_id() or framework_session_id(getattr(trace, "group_id", None))
         acc.keeps_text_out = _settings_keep_text_out()
+        acc.enclosing_trace_id = _enclosing_trace_id()
 
         with self._lock:
             self._traces[trace_id] = acc
@@ -3249,7 +3276,7 @@ class DecimalTracingProcessor:
             llm_calls=acc.llm_calls,
             active_skills=active_skills_list,
             manifest_id=manifest_id,
-            parent_trace_id=get_parent_trace(),
+            parent_trace_id=get_parent_trace() or acc.enclosing_trace_id,
             routing_id=acc.routing_id,
             # Sorted for deterministic output (tests, diffs).
             skills_offered_in_prompt=sorted(acc.skills_offered_in_prompt),
@@ -3284,6 +3311,11 @@ class DecimalTracingProcessor:
         trial = run_rail.get("evaluation")
         if trial is not None:
             trace.source_type = SourceType.EVALUATION
+        if self.on_trace is not None:
+            from .otel import _notify_trace_observer
+
+            _notify_trace_observer(self.on_trace, trace)
+        if trial is not None:
             try:
                 if trial._take(trace):
                     return

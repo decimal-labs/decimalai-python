@@ -83,28 +83,8 @@ DECLARED_NA: Dict[str, str] = {
     # form for a manifest to be fabricated from.
     "crewai:C7b": "supports_degenerate",
     "pydantic-ai:C7b": "supports_degenerate",
-    # No invocation observer: the adapter's instrument() takes no on_trace, so a
-    # caller is never handed a run's trace (C15), and the parent link that makes
-    # a handed-over trace safe to count (C16) is graded with it. Added
-    # 2026-10-08 with the items. Unlike every line above, none of these is a
-    # judgement: test_coverage.test_observer_declarations_match_the_adapter_signatures
-    # reads has_invocation_observer off each adapter's signature, so the commit
-    # that adds on_trace to one of them fails until its two lines are deleted
-    # here and both items are graded. Two are rail adapters, and for them the
-    # missing link is a live gap the reasons name: a run wrapped in
-    # decimalai.start_trace() ships unlinked and a delivery is credited twice.
-    # Anthropic's two came off on 2026-10-20 (decimalai 0.23): agent_config()
-    # takes on_trace, so the observer and the parent link are graded.
-    "openai-agents:C15": "has_invocation_observer",
-    "openai-agents:C16": "has_invocation_observer",
     # The Agents SDK writes a request's input down once it is answered.
     "openai-agents:C10b": "failed_call_holds_its_input",
-    "llamaindex:C15": "has_invocation_observer",
-    "llamaindex:C16": "has_invocation_observer",
-    "generic-otel:C15": "has_invocation_observer",
-    "generic-otel:C16": "has_invocation_observer",
-    "claude-agent-sdk:C15": "has_invocation_observer",
-    "claude-agent-sdk:C16": "has_invocation_observer",
 }
 
 #: The number above, written down. Redundant with ``len(DECLARED_NA)`` on
@@ -138,7 +118,9 @@ DECLARED_NA: Dict[str, str] = {
 # keeps conversation turns routed; the six old no-rail exemptions are removed.
 # Raised 23 -> 24 on 2026-12-24 by a new ITEM: C10b, a failing run says what it was asked.
 # Eleven drivers are graded on it.
-NA_BUDGET = 24
+# Lowered 24 -> 16 on 2026-12-31: C15 and C16 are graded everywhere. instrument() takes
+# on_trace on the last four adapters, and their runs are linked under decimalai.start_trace().
+NA_BUDGET = 16
 
 # ── delivery-axis N/As ───────────────────────────────────────────────────────
 

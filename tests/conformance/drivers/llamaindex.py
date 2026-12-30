@@ -54,6 +54,7 @@ from . import (
     fanout_threads,
     stub_script,
     tool_result,
+    trace_observer,
     user_message,
 )
 
@@ -212,6 +213,16 @@ def run(ctx: Ctx) -> Any:
     return plain, delivered
 
 
+def run_nested(ctx: Ctx) -> Any:
+    """One query, with the suite's observer on the installed handler, where ``instrument(on_trace=)`` puts it."""
+    handler = _instrument_once(ctx)
+    handler.on_trace = trace_observer(ctx)
+    try:
+        return _plain_query(ctx)
+    finally:
+        handler.on_trace = None
+
+
 def run_error(ctx: Ctx) -> Any:
     """The same query engine, with the synthesis model raising."""
     _instrument_once(ctx)
@@ -247,6 +258,7 @@ DRIVER = Driver(
     run_concurrent=fanout_threads(_plain_query),
     run_error=run_error,
     run_degenerate=run_degenerate,
+    run_nested=run_nested,
     capabilities=Capabilities(
         # Gates C5 only. A RAG query engine has no tool calls; the multi-step
         # structure C5 grades comes from query → retrieve → synthesize → llm,
@@ -256,18 +268,7 @@ DRIVER = Driver(
         supports_concurrency=True,
         supports_error_path=True,
         supports_degenerate=True,
-        has_invocation_observer=False,
         reasons={
-            "has_invocation_observer": (
-                "decimalai/llamaindex.py hands its caller no run: instrument() takes "
-                "agent_name and nothing else, so C15 has no observer to grade, and the "
-                "adapter never consults an enclosing decimalai.start_trace(), so a "
-                "wrapped run ships as a second, unlinked root trace. C16 grades that "
-                "link as the second half of the same hand-over, so it is N/A with C15. "
-                "Not a framework limit and not this suite's opinion: test_coverage "
-                "reads this flag off instrument()'s own signature, so the commit that "
-                "gives it on_trace turns both items on."
-            ),
             "has_skills_rail": (
                 "the adapter has no skills rail — decimalai.llamaindex.instrument() "
                 "takes agent_name and nothing else, and the docs capability table "

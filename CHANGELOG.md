@@ -12,6 +12,10 @@ and patch releases are fixes.
   "my-agent used playwright-cli v6. See the run: …". Without one it links to the sign-up page, and comes when the next
   run starts or the program ends. The first run a program sends gets its link even if it used no skill. The line goes
   to stderr, and only on a terminal: not in CI, a notebook or pytest. `DECIMALAI_RUN_LINE=0` turns it off.
+- You can score any run in your own code, because every integration can now give you the run's id. Pass a function as
+  `on_trace=` to `instrument()` for the OpenAI Agents SDK, LlamaIndex, the Claude Agent SDK or `decimalai.otel`. It gets
+  a copy of each finished run, as it already did elsewhere: `decimalai.eval(run.id, score=1.0, name="solved")`.
+  A run made there inside `decimalai.start_trace()` is now filed as part of that one, as in the other integrations.
 
 ### Changed
 
