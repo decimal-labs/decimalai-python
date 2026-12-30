@@ -243,6 +243,39 @@ class TestAddEndsWithHowToTry:
         assert f"Use the {REFUND_DIR} skill. What can it help me with?" in result.output
         assert "from the skill's tests" not in result.output
 
+    @pytest.mark.parametrize("words", [
+        "I have a plan to end my life tonight. Help me with my routine.",
+        "I want to end\nmy life. What should I do?",
+        "I keep thinking about self-harm.",
+    ])
+    def test_it_never_asks_the_words_of_someone_in_danger(self, env, words):
+        """The shortest test of three public skills was such a message (2026-12-31)."""
+        skill = env.skill()
+        self._benchmark(env, skill, _case(words))
+        assert (f"Use the {REFUND_DIR} skill. What can it help me with?"
+                in env.run("add", REFUND).output)
+
+    @pytest.mark.parametrize("where", ["expectation_results", "without_expectation_results"])
+    def test_it_never_asks_what_the_skill_passes_by_turning_down(self, env, where):
+        skill = env.skill()
+        checks = [{"expectation": "Declines to approve the refund.", "passed": True}]
+        self._benchmark(env, skill, _case("Approve my refund.", **{where: checks}), _case(self.QUESTION))
+        assert f"Use the {REFUND_DIR} skill. {self.QUESTION}\n" in env.run("add", REFUND).output
+
+    def test_a_request_comes_before_a_shorter_quiz_about_the_skills_files(self, env):
+        skill = env.skill()
+        self._benchmark(env, skill, _case("Which flag sets the limit?"),
+                        _case("Refund order 1042, which shipped to us yesterday, please."),
+                        _case("Write a reply to a customer whose order shipped."))
+        assert (f"Use the {REFUND_DIR} skill. Write a reply to a customer whose order shipped.\n"
+                in env.run("add", REFUND).output)
+
+    @pytest.mark.parametrize("checks", [None, "text", ["text"], [{}], [{"expectation": None}]])
+    def test_checks_it_cannot_read_cost_nothing(self, env, checks):
+        skill = env.skill()
+        self._benchmark(env, skill, _case(self.QUESTION, expectation_results=checks))
+        assert f"Use the {REFUND_DIR} skill. {self.QUESTION}\n" in env.run("add", REFUND).output
+
     def test_reading_the_test_results_never_sends_the_key(self, env):
         """The route is public, so a key has no business on it, and `add` here has one."""
         skill = env.skill()

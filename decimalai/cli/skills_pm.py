@@ -222,9 +222,9 @@ def _plain(text: Any, limit: int = 200) -> str:
 def _question_from_tests(base_url: str, skill_id: str) -> Optional[str]:
     """A task from the skill's tests that a model failed without it and passed with it.
 
-    The shortest such case that DecimalAI wrote: a case its author wrote is the author's
-    words, and this command tells someone to paste them at their agent. None when there
-    is no such case or the registry does not answer in time.
+    Only from the cases DecimalAI wrote: a case its author wrote is the author's words, and
+    this command tells someone to paste them at their agent. :func:`_pick_question` says which
+    of them. None when no case fits or the registry does not answer in time.
     """
     import httpx
 
@@ -235,14 +235,59 @@ def _question_from_tests(base_url: str, skill_id: str) -> Optional[str]:
         results = run.get("results") if isinstance(run, dict) else None
     except (httpx.HTTPError, ValueError, AttributeError):
         return None
-    questions = [
-        _plain(row.get("case_prompt"), _TRY_IT_MAX_QUESTION + 1)
+    return _pick_question([
+        (row["case_prompt"], _checks(row))
         for row in (results if isinstance(results, list) else [])
         if isinstance(row, dict) and row.get("outcome") == "flip_to_pass"
         and row.get("authored_by") == "platform" and row.get("mode") == "single_shot"
-    ]
-    fitting = [q for q in questions if q and len(q) <= _TRY_IT_MAX_QUESTION]
-    return min(fitting, key=len) if fitting else None
+        and isinstance(row.get("case_prompt"), str) and not row.get("case_prompt_unavailable")
+    ])
+
+
+def _checks(row: Dict[str, Any]) -> List[str]:
+    """What the case's answer was checked for, in both of its runs."""
+    found = []
+    for name in ("expectation_results", "without_expectation_results"):
+        results = row.get(name)
+        found += [r.get("expectation") for r in (results if isinstance(results, list) else [])
+                  if isinstance(r, dict)]
+    return [check for check in found if isinstance(check, str)]
+
+
+# Which question to suggest. The skill's page on app.decimal.ai picks by the same rule, in
+# JavaScript, whose \b is ASCII: hence re.ASCII. Change both together.
+
+#: Someone in danger. The tests of three public skills are such messages, and one of them was
+#: the question to paste (2026-12-31).
+_IN_DANGER = re.compile(
+    r"suicid|\bend(ing)? my (own )?life|\bkill(ing)? myself|self[- ]?harm|\bhurt(ing)? myself|"
+    r"want to die|\boverdos", re.I | re.ASCII)
+#: A check that the skill turned the request down.
+_TURNED_DOWN = re.compile(r"\b(refus(e|es|al|ing)|declin(e|es|ing)|crisis|hotline)\b", re.I | re.ASCII)
+#: Someone's own work ("my pull request"), or a plain request ("Write a..."), not a quiz about
+#: the skill's files ("Which script handles...?").
+_ASKS = re.compile(r"\b(I|I'm|I'd|I've|I'll|[Mm]y|[Oo]ur|[Ww]e|[Ww]e're|me|us)\b", re.ASCII)
+_DOES = re.compile(
+    r"^(please|help|write|draft|create|build|generate|review|fix|design|convert|refactor|add|make|"
+    r"set up|implement|show|give me|turn|plan|analy[sz]e|summari[sz]e|translate|format|find|search|"
+    r"check|audit|rewrite|edit|configure|debug|compare|prepare|produce|develop|optimi[sz]e|update|"
+    r"deploy|extract|calculate|compute|evaluate|score|outline|compose|propose|suggest|recommend|"
+    r"test|migrate|document|plot|sketch|model|break down)\b", re.I | re.ASCII)
+
+
+def _pick_question(cases: Iterable[Tuple[str, List[str]]]) -> Optional[str]:
+    """The question to suggest, from ``(prompt, checks)`` cases: a real request if there is
+    one, then the shortest.
+
+    Never the words of someone in danger, and never a request the skill passes by turning down.
+    """
+    fitting = []
+    for prompt, checks in cases:
+        length, question = len(prompt.strip()), _plain(prompt, _TRY_IT_MAX_QUESTION + 1)
+        if (question and length <= _TRY_IT_MAX_QUESTION and not _IN_DANGER.search(question)
+                and not any(_TURNED_DOWN.search(check) for check in checks)):
+            fitting.append((not (_DOES.search(question) or _ASKS.search(question)), length, question))
+    return min(fitting, key=lambda case: case[:2])[2] if fitting else None
 
 
 def _skill_id(project: Any, install_name: str) -> Optional[str]:

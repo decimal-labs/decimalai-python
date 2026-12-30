@@ -27,6 +27,9 @@ and patch releases are fixes.
 - `decimalai skills add` ends with "Run your program again, and ask it:" and a question to try, when your code already
   calls `agent_config()`. It told you to install a package and set a key you were already using. The line about the
   tools a skill wanted to use without asking is shorter: "a coding agent asks you before it uses Bash".
+- The question `decimalai skills add` suggests, from the skill's own tests, is a request someone would make when there
+  is one ("Write a reply to…"), before a quiz about the skill's files. It is never a message from someone in danger, or
+  a request the skill is there to turn down. It was the shortest test, whatever it said.
 - `decimalai agents apply-pack` says "Writes version 4 on the agent's Versions page." and "✓ Applied the Support
   pack to order-support (version 4)", as the dashboard does now. It said "Config v4". Only the wording changed.
 - The messages of one chat are kept together. A run now goes under its LangGraph `thread_id`, its OpenAI Agents SDK
