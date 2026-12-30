@@ -29,6 +29,27 @@ def session_id_of(*candidates: Any) -> Optional[str]:
     return None
 
 
+class FrameworkId(str):
+    """A session id the program gave a framework, such as a LangGraph ``thread_id``, and not DecimalAI.
+
+    It can be an email address or a name, so a run sent without its texts carries its hash
+    (``RunTrace._framework_session_id``).
+    """
+
+    __slots__ = ()
+
+
+def framework_session_id(value: Any) -> Optional[FrameworkId]:
+    """The conversation a framework says a run belongs to, or None."""
+    named = session_id_of(value)
+    return None if named is None else FrameworkId(named)
+
+
+def hashed_session_id(session_id: str) -> str:
+    """The same id for the same conversation, which does not say what it was."""
+    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+
+
 def enclosing_session_id() -> Optional[str]:
     """The ``session_id`` the program gave the ``decimalai.start_trace()`` this run is in, or None."""
     try:

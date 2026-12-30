@@ -67,7 +67,7 @@ from ._agent_binding import MissingPromptVariable as MissingPromptVariable
 from ._agent_binding import template_variables as template_variables
 from ._native import Load, NativeLoads
 from ._native import record as _record_native_load
-from ._session_ids import enclosing_session_id, session_id_of
+from ._session_ids import FrameworkId, enclosing_session_id, framework_session_id
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
 
 
@@ -2396,7 +2396,7 @@ class DecimalTracingProcessor:
 
         acc = _TraceAccumulator(trace_id=trace_id, trace_name=trace_name)
         acc.started_at = datetime.now(timezone.utc)
-        acc.session_id = enclosing_session_id() or session_id_of(getattr(trace, "group_id", None))
+        acc.session_id = enclosing_session_id() or framework_session_id(getattr(trace, "group_id", None))
         acc.keeps_text_out = _settings_keep_text_out()
 
         with self._lock:
@@ -3257,6 +3257,7 @@ class DecimalTracingProcessor:
             # Answered steps without a question or an answer: the texts were kept out of them.
             keeps = _default_keeps_text_out() or acc.textless_step
         trace._keeps_text_out = keeps
+        trace._framework_session_id = isinstance(acc.session_id, FrameworkId)
 
         # What the sandbox's own Skills capability listed and loaded on this run, with
         # the version of the copy the model read (see `_observe_sandbox_load`).

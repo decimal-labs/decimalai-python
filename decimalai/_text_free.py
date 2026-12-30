@@ -10,7 +10,9 @@ local evaluators read) keeps its text.
 
 Kept: ids, names, timings, statuses, models and their settings, token counts and cost,
 tool NAMES, skill names, versions and hashes, prompt versions and hashes, variable NAMES,
-routing ids, scores and pass/fail, error codes, and the app's own ``session_metadata``.
+routing ids, scores and pass/fail, error codes, and the app's own ``session_metadata`` and
+``session_id``. A session id read from a framework is hashed where the trace is sent
+(``_client._outgoing_trace``): only the trace says whose it is.
 Dropped: every message and completion (``rendered_input``, ``output``), every preview,
 the final answer, tool inputs and outputs, error messages, the words in an answer's format
 (``response_format``; its fields stay), span attributes other than

@@ -273,8 +273,8 @@ class DecimalConfig:
     # private documents: traces keep their shape, timings, token counts, models, prompt
     # versions and skill versions, and lose every message, completion, preview, tool
     # input and output and error message (`decimalai._text_free`); manifests keep each
-    # prompt's hash and lose its text; and runs are ranked without their message (the
-    # agent's whole skill list). Explicit calls that exist to send text
+    # prompt's hash and lose its text; the conversation id a framework had is sent as its
+    # hash; and runs are ranked without their message (the agent's whole skill list). Explicit calls that exist to send text
     # (`SkillRouter.smart_route(query)`, dataset uploads, trace imports) are unchanged.
     send_text: bool = field(
         default_factory=lambda: os.environ.get("DECIMALAI_SEND_TEXT", "1").strip().lower()

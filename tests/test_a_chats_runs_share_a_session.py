@@ -6,6 +6,7 @@ Up to 0.32 only plain OpenAI and Anthropic runs carried theirs. (Google ADK's: `
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any, List
 from unittest.mock import MagicMock
 from uuid import UUID
@@ -16,6 +17,8 @@ import decimalai._config as cfg
 from decimalai import start_trace
 from decimalai._config import DecimalConfig
 from decimalai._session_ids import session_id_of
+from decimalai.schema.trace import RunTrace
+from tests.test_send_text import _Wire
 
 
 @pytest.fixture(autouse=True)
@@ -130,3 +133,86 @@ def test_an_agents_sdk_groups_runs_are_one_conversation(client):
     finally:
         set_trace_processors([])
     assert _sessions(client) == ["ticket-1", "ticket-1", None, "around"]
+
+
+# ── init(send_text=False) ───────────────────────────────────
+
+EMAIL = "jo@example.com"
+HASHED = hashlib.sha256(EMAIL.encode()).hexdigest()
+
+
+@pytest.fixture
+def wire(monkeypatch: pytest.MonkeyPatch) -> _Wire:
+    """What leaves the process, when it was asked to send no text."""
+    wire = _Wire()
+    monkeypatch.setattr(cfg, "_client", wire.client)
+    monkeypatch.setattr(cfg, "_config", DecimalConfig(
+        api_key="dai_sk_test", base_url=wire.client.base_url, enabled=True, send_text=False))
+    return wire
+
+
+def _sent_sessions(wire: _Wire) -> List[Any]:
+    cfg._sender.flush()
+    return [body["session_id"] for body in wire.bodies("/api/v1/traces")]
+
+
+def _on_langgraph(**given: Any) -> None:
+    from decimalai.langchain import CallbackHandler
+
+    _ask(_graph(), EMAIL, CallbackHandler(agent_name="support", **given))
+
+
+def _on_the_agents_sdk() -> None:
+    pytest.importorskip("agents")
+    from agents.tracing import set_trace_processors
+
+    from decimalai.openai_agents import DecimalTracingProcessor
+
+    set_trace_processors([DecimalTracingProcessor()])
+    try:
+        _agents_run(group_id=EMAIL)
+    finally:
+        set_trace_processors([])
+
+
+def _on_adk() -> None:
+    pytest.importorskip("google.adk")
+    from tests.test_adk_plugin import _reply, _scripted_runner, _stream
+
+    _stream(_scripted_runner([[_reply("hello")]]), session=EMAIL)
+
+
+@pytest.mark.parametrize("run", [_on_langgraph, _on_the_agents_sdk, _on_adk])
+def test_with_send_text_off_a_frameworks_id_is_sent_as_its_hash(wire, run):
+    """People use an email address as the id of a chat."""
+    run()
+    run()
+    assert _sent_sessions(wire) == [HASHED, HASHED]
+    assert EMAIL not in wire.everything()
+
+
+def test_with_send_text_off_the_id_given_to_decimalai_stays(wire):
+    _on_langgraph(session_id="mine")
+    with start_trace(agent_name="outer", session_id="around", auto_send=False):
+        _on_langgraph()
+        _on_the_agents_sdk()
+        _on_adk()
+    with start_trace(agent_name="outer", session_id="around"):
+        pass
+    assert _sent_sessions(wire) == ["mine", "around", "around", "around", "around"]
+
+
+def test_an_agents_sdk_run_that_keeps_its_texts_out_hashes_it_too(wire, monkeypatch):
+    monkeypatch.setattr(cfg._config, "send_text", True)
+    _on_the_agents_sdk()
+    monkeypatch.setenv("OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", "false")
+    _on_the_agents_sdk()
+    assert _sent_sessions(wire) == [EMAIL, HASHED]
+
+
+def test_a_batch_hashes_it_too(wire):
+    ours, theirs = RunTrace(agent_name="a", session_id=EMAIL), RunTrace(agent_name="a", session_id="mine")
+    ours._framework_session_id = True
+    wire.client.ingest_traces_batch([ours, theirs])
+    assert [body["session_id"] for body in wire.bodies("/api/v1/traces/batch")[0]] == [HASHED, "mine"]
+    assert ours.session_id == EMAIL, "in the process it is what it was"

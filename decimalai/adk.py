@@ -104,7 +104,7 @@ from ._agent_binding import (
 )
 from ._error_message import exception_message
 from ._native import Load, NativeLoads, record
-from ._session_ids import enclosing_session_id, session_id_of
+from ._session_ids import FrameworkId, enclosing_session_id, framework_session_id
 from ._skill_witness import copy_delivered_versions
 from ._usage import anthropic_cache_split
 from .schema.common import CallRole, FinishReason, SpanType, Status, source_of_a_run
@@ -1045,7 +1045,7 @@ def _plugin_class() -> Any:
             # conversation of the agent that asked.
             state.session_id = enclosing_session_id() or (
                 asked_by.session_id if asked_by is not None
-                else session_id_of(_session_id(invocation_context)))
+                else framework_session_id(_session_id(invocation_context)))
             state.root_agent_name = own_name
             state.user_input_preview = _content_to_text(
                 getattr(invocation_context, "user_content", None)
@@ -1607,6 +1607,7 @@ def _plugin_class() -> Any:
                         for name in sorted(loaded) if loaded_hashes.get(name)
                     ],
                 )
+                trace._framework_session_id = isinstance(state.session_id, FrameworkId)
                 # Each config's prompt version and variable names (never values)
                 # on its agent's span.
                 attach_prompt_records(trace.spans, prompts)

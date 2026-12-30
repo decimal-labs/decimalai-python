@@ -52,7 +52,12 @@ except Exception:  # noqa: BLE001 - any import failure means "not installed"
     _CallbackBase = object  # type: ignore[assignment,misc]
     _Message = type("_Message", (), {})  # type: ignore[assignment,misc]
 
-from ._session_ids import enclosing_session_id, session_id_of
+from ._session_ids import (
+    FrameworkId,
+    enclosing_session_id,
+    framework_session_id,
+    session_id_of,
+)
 from ._usage import anthropic_cache_split
 from .integrations._lc_compat import (
     declared_model,
@@ -1737,7 +1742,7 @@ class CallbackHandler(_CallbackBase):
         ``metadata`` is what the run was started with. LangGraph puts its thread there."""
         state = _RunState(root_run_id, is_leaf_root=is_leaf_root)
         state.enclosing_trace_id = _enclosing_generic_trace_id()
-        state.session_id = enclosing_session_id() or session_id_of((metadata or {}).get("thread_id"))
+        state.session_id = enclosing_session_id() or framework_session_id((metadata or {}).get("thread_id"))
         evicted: Optional[_RunState] = None
         with self._state_lock:
             if len(self._runs) >= _MAX_LIVE_RUNS:
@@ -2880,10 +2885,11 @@ class CallbackHandler(_CallbackBase):
         ):
             trace_status = Status.ERROR
 
+        session_id = session_id_of(self.session_id) or state.session_id
         trace = RunTrace(
             id=state.trace_id,
             agent_name=agent_name,
-            session_id=session_id_of(self.session_id, state.session_id),
+            session_id=session_id,
             # An explicit sub-agent parent always wins; the enclosing generic
             # trace is the fallback, never an override.
             parent_trace_id=self.parent_trace_id or state.enclosing_trace_id,
@@ -2914,6 +2920,7 @@ class CallbackHandler(_CallbackBase):
                 state.skills_delivered_versions, names=state.skills_delivered,
             ),
         )
+        trace._framework_session_id = isinstance(session_id, FrameworkId)
         # Skills the agent's own loader delivered (Deep Agents), with the version each
         # one was. Last, so a native activation replaces a bare entry of the same name.
         if state.native_loads:

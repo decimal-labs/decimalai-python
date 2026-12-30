@@ -1012,7 +1012,11 @@ def init(
             output and error message; a manifest keeps each prompt's hash and
             not its text; and runs are ranked without their message, so each
             gets the agent's whole skill list (or the skills it names with
-            ``run(skills=[...])``). What stays in the process is unchanged
+            ``run(skills=[...])``). A LangGraph ``thread_id``, an OpenAI
+            Agents SDK ``group_id`` or a Google ADK session id, which can be
+            an email address, is sent as its SHA-256 hash: a chat's runs stay
+            together. A ``session_id`` you give DecimalAI itself is sent as
+            you gave it. What stays in the process is unchanged
             (``on_trace`` observers, local evaluators). Calls that exist to
             send text (``SkillRouter.smart_route(query)``, dataset uploads,
             trace imports) still do. Unset, it falls back to the

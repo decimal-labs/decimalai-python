@@ -269,9 +269,13 @@ def _outgoing_trace(payload: Any, trace: Any = None) -> Any:
 
     if _sends_text() and not getattr(trace, "_keeps_text_out", False):
         return payload
+    from ._session_ids import hashed_session_id
     from ._text_free import trace_without_text
 
-    return trace_without_text(payload)
+    sent = trace_without_text(payload)
+    if getattr(trace, "_framework_session_id", False) and sent.get("session_id"):
+        sent["session_id"] = hashed_session_id(sent["session_id"])
+    return sent
 
 
 #: The platform refuses a request over 25 MB, and with it the whole run.
