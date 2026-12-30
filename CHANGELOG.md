@@ -30,6 +30,12 @@ and patch releases are fixes.
 
 ### Fixed
 
+- When DecimalAI took a connection and never answered, an agent waited about 50 seconds to start, and then every run
+  held its answer back for 35 seconds, or 95 with LangChain and `@decimalai.trace`. Now an agent with a prompt to go on
+  with (a saved copy or your `fallback=`) waits 5 seconds to start. After that a run waits only now and then, for up to
+  5 seconds, to see whether DecimalAI is back. On a slow connection runs are still sent, in the background.
+- An agent whose saved prompt can't be read because DecimalAI is overloaded (HTTP 429) uses its saved copy or
+  `fallback=`, as it does for any other outage. It stopped.
 - CrewAI on an OpenAI model: since 0.32.0 each run showed a model call that never happened. It was CrewAI's free check
   of how long the prompt is. Only calls a model answered, or failed to answer, are model calls now.
 - An OpenAI moderation check or text-to-speech request made inside a run counted as a model call too, since 0.32.0.

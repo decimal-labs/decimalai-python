@@ -345,8 +345,17 @@ def read_prompt(
                 return cached
 
     client = _get_client()
+    with _prompt_cache_lock:
+        have_copy = key in _prompt_cache
     try:
-        payload = client.get_agent_prompt(agent_name, version=version)
+        if have_copy or last_known is not None or fallback is not None:
+            # There is something to run on, so the program doesn't stand still for this.
+            from ._client import _PROGRAM_WAIT_S, _answer_within
+
+            with _answer_within(_PROGRAM_WAIT_S):
+                payload = client.get_agent_prompt(agent_name, version=version)
+        else:
+            payload = client.get_agent_prompt(agent_name, version=version)
     except Exception as exc:
         # Only availability failures may be softened. A 404 (no such agent) or a
         # 409 (unresolvable pin) is a real answer from a reachable platform and
@@ -354,38 +363,10 @@ def read_prompt(
         # worse than stopping.
         if not _is_availability_failure(exc):
             raise
-        with _prompt_cache_lock:
-            entry = _prompt_cache.get(key)
-        if entry is not None:
-            cached, fetched_at = entry
-            age = time.monotonic() - fetched_at
-            logger.warning(
-                "decimalai: platform unreachable reading the prompt of %r (%s) — serving the "
-                "cached copy, %.0fs old.",
-                agent_name, exc, age,
-            )
-            return replace(cached, is_fallback=True, stale_age_seconds=age)
-        if last_known is not None:
-            from ._last_known import prompt_of
-
-            logger.warning(
-                "decimalai: platform unreachable reading the prompt of %r (%s) and nothing "
-                "cached — running on the last known version (taken %s).",
-                agent_name, exc, last_known.get("taken_at"),
-            )
-            return prompt_of(last_known, keyless=False)
-        if fallback is not None:
-            logger.warning(
-                "decimalai: platform unreachable reading the prompt of %r (%s) and nothing "
-                "cached — using the fallback prompt.",
-                agent_name, exc,
-            )
-            return SavedPrompt(
-                agent_name=str(agent_name),
-                system_prompt=fallback,
-                is_fallback=True,
-            )
-        raise
+        stand_in = _stand_in(client, agent_name, exc, key=key, fallback=fallback, last_known=last_known)
+        if stand_in is None:
+            raise
+        return stand_in
 
     # `get_agent_prompt` only returns None for a 304, which needs a conditional
     # request this call never makes.
@@ -396,17 +377,61 @@ def read_prompt(
     return config
 
 
+def _stand_in(client: Any, agent_name: str, exc: BaseException, *, key: str, fallback: Optional[str],
+              last_known: Optional[Dict[str, Any]]) -> Optional[SavedPrompt]:
+    """What the agent runs on while DecimalAI can't be read, best first: this process's own copy,
+    the app's last known version, the code's fallback. None when there is none of them."""
+    import httpx
+
+    if isinstance(exc, httpx.TimeoutException) and isinstance(getattr(client, "base_url", None), str):
+        # This read waited out its limit. The first run, seconds later, doesn't wait for its skills too.
+        from . import skill_router
+
+        skill_router._hot_path_breakers.for_host(client.base_url).open_now(exc)
+    with _prompt_cache_lock:
+        entry = _prompt_cache.get(key)
+    if entry is not None:
+        cached, fetched_at = entry
+        age = time.monotonic() - fetched_at
+        logger.warning(
+            "decimalai: platform unreachable reading the prompt of %r (%s) — serving the "
+            "cached copy, %.0fs old.",
+            agent_name, exc, age,
+        )
+        return replace(cached, is_fallback=True, stale_age_seconds=age)
+    if last_known is not None:
+        from ._last_known import prompt_of
+
+        logger.warning(
+            "decimalai: platform unreachable reading the prompt of %r (%s) and nothing "
+            "cached — running on the last known version (taken %s).",
+            agent_name, exc, last_known.get("taken_at"),
+        )
+        return prompt_of(last_known, keyless=False)
+    if fallback is not None:
+        logger.warning(
+            "decimalai: platform unreachable reading the prompt of %r (%s) and nothing "
+            "cached — using the fallback prompt.",
+            agent_name, exc,
+        )
+        return SavedPrompt(agent_name=str(agent_name), system_prompt=fallback, is_fallback=True)
+    return None
+
+
 def _is_availability_failure(exc: BaseException) -> bool:
     """Whether this failure means "could not reach the platform" rather than
     "the platform answered, and the answer was no"."""
     import httpx
 
-    if isinstance(exc, (httpx.TransportError, httpx.TimeoutException)):
+    from ._client import _EDGE_RETRYABLE_STATUSES, DecimalRateLimitError
+
+    # A 429 is a server without room for the request, which used to be waited out for up to 30 s.
+    if isinstance(exc, (httpx.TransportError, httpx.TimeoutException, DecimalRateLimitError)):
         return True
     status = getattr(getattr(exc, "response", None), "status_code", None)
     if status is None:
         status = getattr(exc, "status_code", None)
-    return status in (500, 502, 503, 504)
+    return status in (500, 502, 503, 504) or status in _EDGE_RETRYABLE_STATUSES
 
 
 # ── what decimalai.agent_config() returns ──────────────────────────────────────
@@ -503,7 +528,15 @@ def _open_prompt(agent_name: str, fallback: Optional[str],
         # An agent exists once it is used (traces or manifests make one on the
         # platform), so a name the workspace has not seen is a new agent, not a typo
         # to refuse. Created without a prompt: the code's own prompt is not saved.
-        created = keyless.create_agent(str(agent_name))
+        try:
+            created = keyless.create_agent(str(agent_name))
+        except Exception as exc:
+            if fallback is None or not _is_availability_failure(exc):
+                raise
+            logger.warning(
+                "decimalai: could not create agent %r on DecimalAI (%s), so this run uses the fallback "
+                "prompt. The next start tries again.", agent_name, exc)
+            return SavedPrompt(agent_name=str(agent_name), system_prompt=fallback, is_fallback=True)
         prompt = read_prompt(agent_name, fallback=fallback, **copy_kwargs)
     if not _disabled_by_init() and not prompt.is_fallback:
         keyless.connect(prompt.agent_name, router=_get_skill_router, created=created)

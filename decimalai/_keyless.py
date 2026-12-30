@@ -696,6 +696,10 @@ def record(project: Any, *, agent_name: Optional[str] = None,
 
 # ── the first keyed run ──────────────────────────────────────────────────────
 
+#: The longest one request of an agent's first keyed run may take, but for the upload of the skills
+#: you wrote. The program is waiting, and what isn't done now is done by the next run.
+_FIRST_RUN_WAIT_S = 10.0
+
 
 def create_agent(agent_name: str) -> bool:
     """Create the agent the key's workspace has no agent by: ``POST /api/v1/agents``.
@@ -703,11 +707,12 @@ def create_agent(agent_name: str) -> bool:
     No prompt goes with it (the code's prompt is never saved). A 409 means another
     process created it first, which is the same outcome. True when this call created it.
     """
-    from ._client import DecimalAPIError
+    from ._client import DecimalAPIError, _answer_within
     from ._config import _get_client
 
     try:
-        _get_client().create_agent(agent_name)
+        with _answer_within(_FIRST_RUN_WAIT_S):
+            _get_client().create_agent(agent_name)
     except DecimalAPIError as exc:
         if getattr(exc, "status_code", None) != 409:
             raise
@@ -779,9 +784,9 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
                      f"this repository copies them; then commit {project.rel(link_path(project))}.")
         else:
             _connect(project, agent_name, link if isinstance(link, dict) else None, router)
-    except Exception:
+    except Exception as exc:
         logger.warning("decimalai: could not connect this project for agent %r (continuing); "
-                       "the next run tries again.", agent_name, exc_info=True)
+                       "the next run tries again.", agent_name, exc_info=not _unanswered(exc))
 
 
 def in_git(project: Any) -> bool:
@@ -917,20 +922,34 @@ def _assign(router: Any, agent_name: str, todo: Mapping[str, _Wanted]
             ) -> Tuple[Dict[str, str], List[str], List[str]]:
     """Assign each of ``todo`` to the agent: ``(assigned name -> spec, labels, failures)``.
 
-    A failure is not recorded, so the next keyed start tries it again."""
+    A failure is not recorded, so the next keyed start tries it again. No answer at all ends the
+    whole copy (`_unanswered`)."""
+    from ._client import _answer_within
+
     done: Dict[str, str] = {}
     labels: List[str] = []
     failed: List[str] = []
     for name, want in sorted(todo.items()):
         try:
-            router.assign_skill(agent_name, want.skill_id, pin_version_id=want.pin_version_id)
+            with _answer_within(_FIRST_RUN_WAIT_S):
+                router.assign_skill(agent_name, want.skill_id, pin_version_id=want.pin_version_id)
         except Exception as exc:
+            if _unanswered(exc):
+                raise
             logger.debug("assign_skill failed", exc_info=True)
             failed.append(f"{name} ({str(exc)[:120]})")
             continue
         done[name] = want.spec
         labels.append(want.label)
     return done, labels, failed
+
+
+def _unanswered(exc: BaseException) -> bool:
+    """Whether DecimalAI gave no answer. Then the rest of the copy isn't tried, each part waiting
+    out its limit: nothing is recorded, and the next run copies it all."""
+    import httpx
+
+    return isinstance(exc, httpx.TransportError) or isinstance(exc.__cause__, httpx.TransportError)
 
 
 def _say_failed(agent_name: str, failed: Sequence[str]) -> None:
@@ -1019,6 +1038,8 @@ def _upload(project: Any, router: Any, agent_name: str, own: Mapping[str, Dict[s
                                install_label=ident.get("install_label"),
                                agent_name=agent_name, add_to_agent="all")
     except Exception as exc:
+        if _unanswered(exc):
+            raise
         logger.debug("sync_skills failed", exc_info=True)
         return {}, [], [f"{', '.join(sorted(own))} ({str(exc)[:120]})"], {}
     if result.get("agent_not_found"):
@@ -1081,10 +1102,12 @@ def _say_edited(project: Any, agent_name: str, wanted: Mapping[str, _Wanted]) ->
 
 
 def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], router: Any) -> None:
+    from ._client import _answer_within
     from ._config import _get_client, _get_config
 
     url = _get_config().base_url.rstrip("/")
-    identity = _identity(_get_client())
+    with _answer_within(_FIRST_RUN_WAIT_S):
+        identity = _identity(_get_client())
     if identity is None:
         return
     if link and not link.get("damaged") and _elsewhere(link, url, identity):

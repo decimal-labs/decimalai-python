@@ -92,6 +92,22 @@ _SAFE_TRY_TIMEOUT_S = 15.0
 # never gets an answer gives up after about 45 s, plus the backoff waits.
 _MAX_NO_ANSWER_RETRIES = 2
 
+# The longest a program waits for DecimalAI when it can go on without the answer:
+# its agent's prompt while it holds a copy or a fallback, and storing the agent's
+# version at the end of a run. In total, tries and waits together. An agent on
+# 0.32 whose DecimalAI took its connections and never replied read its prompt for
+# 47 s, and each run then held its answer 35 s more (95 s in LangChain, which asks
+# three times), although the version is stored in the background either way.
+_PROGRAM_WAIT_S = 5.0
+# Of which for opening the connection: enough for one lost packet to be sent again
+# (see `skill_router._HOT_PATH_CONNECT_S`).
+_PROGRAM_CONNECT_S = 2.0
+# How long after a registration that got no answer the next runs leave theirs to
+# the background sender at once.
+_REGISTER_LATER_S = 30.0
+# With less than this left, another try isn't worth making.
+_LEAST_TRY_S = 1.0
+
 # How long `buffer_trace` stops triggering an AUTOMATIC flush after one failed
 # retryably. Without it, a preserved buffer sits exactly AT
 # `_AUTO_FLUSH_THRESHOLD`, so every single trace the caller records afterwards
@@ -181,6 +197,36 @@ def _one_attempt_per_request() -> Iterator[_OuterLadder]:
         yield ladder
     finally:
         _outer_ladder.reset(token)
+
+
+# The most time each request may take in all, tries and waits together, or None for the
+# usual limits. Read here and by `SkillRouter._request`.
+_time_limit: "ContextVar[Optional[float]]" = ContextVar("decimalai_time_limit", default=None)
+
+
+@contextmanager
+def _answer_within(seconds: float) -> Iterator[None]:
+    """Give each request in this block ``seconds`` in all: somebody's program waits for it."""
+    token = _time_limit.set(seconds)
+    try:
+        yield
+    finally:
+        _time_limit.reset(token)
+
+
+# Set while a caller that has no use for a quick failure registers a version (see
+# `DecimalAIClient.register_manifest`).
+_patient: "ContextVar[bool]" = ContextVar("decimalai_patient", default=False)
+
+
+@contextmanager
+def _patiently() -> Iterator[None]:
+    """Let `register_manifest` in this block take the time it needs: its caller wants the answer."""
+    token = _patient.set(True)
+    try:
+        yield
+    finally:
+        _patient.reset(token)
 
 
 # Warn-once latch. ``init(verify=True)`` caches the backend's
@@ -498,11 +544,13 @@ def _retry_is_futile(exc: BaseException) -> bool:
     524 on a request safe to send twice) or as the server's verdict on the
     payload (4xx). A 520/522/524 on a write is not retried anywhere: it may have
     been applied. Calling again re-runs that whole ladder, so each outer
-    attempt multiplied what a refusing platform received. What is left — a
-    transport error, a 500, anything unrecognised — is what the inner ladder does
-    not retry, and an outer attempt is still worth something there.
+    attempt multiplied what a refusing platform received. A request that ran out of
+    time has cost its caller the whole wait, and the next one would cost it again.
+    What is left — a refused or dropped connection, a 500, anything unrecognised — is
+    what the inner ladder does not retry, and an outer attempt is still worth
+    something there.
     """
-    if isinstance(exc, (DecimalRateLimitError, DecimalQuotaExceededError)):
+    if isinstance(exc, (DecimalRateLimitError, DecimalQuotaExceededError, httpx.TimeoutException)):
         return True
     return isinstance(exc, DecimalAPIError) and exc.status_code != 500
 
@@ -626,6 +674,10 @@ class DecimalAIClient:
           ``_SAFE_TRY_TIMEOUT_S``. The last failure raises the same httpx error as
           before. Writes still make one attempt at a timeout, because a write that
           timed out may have been applied.
+
+        Inside `_answer_within` the whole call has a limit: a try gets what is left of it,
+        and another is made only while enough is left. One that gets no answer is therefore
+        the only one.
         """
         last_exc: Optional[httpx.HTTPStatusError] = None
         waited = 0.0
@@ -637,8 +689,20 @@ class DecimalAIClient:
         if safe and "timeout" not in kwargs and safe_try_timeout is not None:
             kwargs["timeout"] = safe_try_timeout
         no_answer_retries = 0
+        within_s = _time_limit.get()
+        started = time.monotonic()
+
+        def time_left() -> float:
+            # The waits are counted too, for a test that doesn't really sleep.
+            return math.inf if within_s is None else within_s - max(time.monotonic() - started, waited)
+
+        def may_wait(delay: float) -> bool:
+            return waited + delay <= _MAX_RETRY_WAIT and delay + _LEAST_TRY_S <= time_left()
 
         for attempt in range(max_retries + 1):  # 0, 1, 2, 3
+            if within_s is not None:
+                left = min(max(_LEAST_TRY_S, time_left()), safe_try_timeout or _SAFE_TRY_TIMEOUT_S)
+                kwargs["timeout"] = httpx.Timeout(left, connect=min(left, _PROGRAM_CONNECT_S))
             try:
                 resp = self._http.request(method, url, **kwargs)
             except (httpx.TimeoutException, httpx.RemoteProtocolError) as exc:
@@ -647,7 +711,7 @@ class DecimalAIClient:
                         or no_answer_retries >= _MAX_NO_ANSWER_RETRIES):
                     raise
                 delay = _backoff_delay(attempt)
-                if waited + delay > _MAX_RETRY_WAIT:
+                if not may_wait(delay):
                     raise
                 no_answer_retries += 1
                 logger.warning(
@@ -690,7 +754,7 @@ class DecimalAIClient:
                     response=resp,
                 )
 
-                if attempt < max_retries and waited + delay <= _MAX_RETRY_WAIT:
+                if attempt < max_retries and may_wait(delay):
                     logger.warning(
                         "Rate limited (429). Retrying in %.1fs (attempt %d/%d)",
                         delay, attempt + 1, max_retries,
@@ -720,7 +784,7 @@ class DecimalAIClient:
                     ladder.retry_after = max(ladder.retry_after, retry_after)
                 if attempt < max_retries:
                     delay = _backoff_delay(attempt, retry_after)
-                    if waited + delay > _MAX_RETRY_WAIT:
+                    if not may_wait(delay):
                         _raise_for_status(resp)
                     logger.warning(
                         "Server error (HTTP %d) on %s %s. Retrying in %.1fs (attempt %d/%d)",
@@ -1277,6 +1341,12 @@ class DecimalAIClient:
 
         Returns:
             Registration response with manifest_id and compatibility info.
+
+        Every adapter calls this on the program's own thread before it hands the run's
+        answer back, and has the background sender store the version when this fails. So
+        there it waits ``_PROGRAM_WAIT_S`` at most, and not at all while DecimalAI is known
+        not to answer. The sender (`_one_attempt_per_request`), a CI step and
+        ``decimalai.register_manifest()`` (`_patiently`) have nothing else to go by, and wait.
         """
         payload = _outgoing_manifest(_scrub_surrogates(manifest.model_dump(mode="json")))
 
@@ -1297,12 +1367,37 @@ class DecimalAIClient:
         # NOT set: that flag only adds 500 to the retry set, and a 500 here means
         # the write may have partly happened. 429 and the transient 502/503/504
         # are retried without it, which is the whole gap being closed.
-        resp = self._request_with_retry(
-            "POST", "/api/v1/manifests", json=payload
-        )
+        from ._config import _is_manifest_only
+
+        if _outer_ladder.get() is None and not _patient.get() and not _is_manifest_only():
+            resp = self._register_while_a_run_waits(payload)
+        else:
+            resp = self._request_with_retry("POST", "/api/v1/manifests", json=payload)
         _raise_for_status(resp)
         logger.debug("Registered manifest %s (hash=%s)", manifest.id, manifest.manifest_hash)
         return cast(ManifestRegistrationResponse, resp.json())
+
+    #: Until then (`time.monotonic`), no run waits to have its version stored.
+    _registers_later_until = 0.0
+
+    def _register_while_a_run_waits(self, payload: Dict[str, Any]) -> httpx.Response:
+        """One short registration. After one that got no answer, the next runs don't wait for
+        theirs, nor does one that starts while skill routing knows the host to be silent."""
+        from . import skill_router
+
+        host = skill_router._hot_path_breakers.for_host(self.base_url)
+        if time.monotonic() < self._registers_later_until or host.is_open():
+            raise httpx.ReadTimeout("DecimalAI gave no answer a moment ago, so this run didn't wait for one")
+        try:
+            with _answer_within(_PROGRAM_WAIT_S):
+                resp = self._request_with_retry("POST", "/api/v1/manifests", json=payload)
+        except httpx.TransportError as exc:
+            host.record_failure(exc)
+            if isinstance(exc, httpx.TimeoutException):
+                self._registers_later_until = time.monotonic() + _REGISTER_LATER_S
+            raise
+        host.record_reachable()
+        return resp
 
     def list_manifests(
         self,

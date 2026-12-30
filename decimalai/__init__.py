@@ -1482,6 +1482,7 @@ def register_manifest(
         )
 
     from . import _config
+    from ._client import _patiently
     from .schema.manifest import extract_from_config
 
     declared = dict(
@@ -1508,7 +1509,8 @@ def register_manifest(
         snapshot.contract_mode = contract_mode
 
     try:
-        response = _config._get_client().register_manifest(snapshot)
+        with _patiently():
+            response = _config._get_client().register_manifest(snapshot)
     except Exception as exc:
         if not _config._is_final(exc):  # else the agent's runs would wait for a version that never comes
             _config.declare(agent_name, **declared)

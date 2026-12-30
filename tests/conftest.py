@@ -628,3 +628,15 @@ def _clear_route_pauses():
     _clear()
     yield
     _clear()
+
+
+@pytest.fixture(autouse=True)
+def _forget_unreachable_hosts(monkeypatch):
+    """A host that gave no answer is left alone for a while, process-wide: skill routing pauses
+    for it and a run doesn't wait to register its version. Most tests share one made-up host."""
+    try:
+        from decimalai import skill_router
+    except ImportError:  # the keyless notebook job: see the note above _clear_prompt_cache
+        return
+
+    monkeypatch.setattr(skill_router, "_hot_path_breakers", skill_router._HotPathBreakers())

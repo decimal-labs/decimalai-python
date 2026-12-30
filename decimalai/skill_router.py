@@ -973,10 +973,27 @@ class _CircuitBreaker:
                 # it, so a platform that fails every probe keeps backing off
                 # instead of retrying every 5 s forever.
                 self._opened_at = None
-                self._consecutive_failures = 0
+                # One more failure opens it again, not `threshold` of them: each waits out
+                # its timeout while somebody's agent holds its answer back.
+                self._consecutive_failures = self.threshold - 1
                 return False
             self.totals.skipped()
             return True
+
+    def open_now(self, error: BaseException) -> None:
+        """Open on this one failure: it already held a starting program for all the time it had.
+
+        Quiet, because whoever waited says so; the first run after it goes without skills
+        instead of waiting for the same silence again.
+        """
+        with self._lock:
+            self.last_used_at = time.monotonic()
+            self.last_error = f"{type(error).__name__}: {error}"
+            self.totals.failure(self.last_error, None)
+            if self._opened_at is None:
+                self._opened_at = time.monotonic()
+                self._consecutive_opens += 1
+                self.totals.opened()
 
     def record_failure(
         self,
@@ -2012,6 +2029,12 @@ class SkillRouter:
                 min(_HOT_PATH_READ_RETRY_S, read_budget_s or _hot_path_read_budget())
                 if hot else _COLD_PATH_TIMEOUT
             )
+        from ._client import _time_limit
+
+        cold_s = _COLD_PATH_TIMEOUT
+        limit = None if hot else _time_limit.get()
+        if limit is not None:  # a program waits for this one, so it isn't sent again either
+            cold_s, read_retry_s = min(cold_s, limit), 0.0
         retry_read_timeout = replay_safe and path != _ROUTE_PATH and read_retry_s > 0
         headers = dict(self._headers())
         request_json = deepcopy(json)
@@ -2025,7 +2048,7 @@ class SkillRouter:
         # One spare attempt per transport failure kind, for the whole call (see
         # "Transport" above `_platform_client`).
         spare = {"connect": True, "dropped": replay_safe, "read": retry_read_timeout}
-        base_timeout: Any = _hot_path_timeout(read_budget_s) if hot else _COLD_PATH_TIMEOUT
+        base_timeout: Any = _hot_path_timeout(read_budget_s) if hot else cold_s
         if path == _ROUTE_PATH:
             # Every route attempt reads with base_timeout (read retries are off for the
             # route), so one value holds for the connect and dropped-connection retries too.

@@ -277,9 +277,11 @@ def test_every_generic_run_of_an_outage_arrives(prod, generic_state, monkeypatch
 # steps x 4 = 20 more: 24. The generic tracer re-ran the client's ladder three
 # times on the caller's thread (32), and LangChain's re-registration also ran its
 # own loop inside every sender step (72). Now: the client's ladder once on the
-# caller's thread, then ONE request per sender step.
+# caller's thread, then ONE request per sender step. The ladder on the caller's
+# thread stops after `_PROGRAM_WAIT_S`, so a long random wait leaves out its last try.
 
-_REGISTRATIONS_PER_HELD_TRACE = (_MAX_RETRIES + 1) + len(cfg._MANIFEST_RETRY_BACKOFFS_S)
+_STEPS_IN_THE_BACKGROUND = len(cfg._MANIFEST_RETRY_BACKOFFS_S)
+_REGISTRATIONS_PER_HELD_TRACE = (_MAX_RETRIES + 1) + _STEPS_IN_THE_BACKGROUND
 
 
 def test_one_held_langchain_trace_costs_a_bounded_number_of_registrations(prod):
@@ -287,7 +289,7 @@ def test_one_held_langchain_trace_costs_a_bounded_number_of_registrations(prod):
     handler = lc.CallbackHandler(auto_send=False, agent_name="support-bot")
     handler._auto_send(_one_run())
     cfg._sender.flush(timeout=60.0)
-    assert len(prod.aborted) == _REGISTRATIONS_PER_HELD_TRACE, (
+    assert _STEPS_IN_THE_BACKGROUND < len(prod.aborted) <= _REGISTRATIONS_PER_HELD_TRACE, (
         f"one refused trace sent {len(prod.aborted)} registrations to a platform that "
         f"was refusing them; the bound is {_REGISTRATIONS_PER_HELD_TRACE}"
     )
@@ -303,7 +305,7 @@ def test_one_held_generic_trace_costs_a_bounded_number_of_registrations(prod, ge
             output={"role": "assistant", "content": "hello"},
         )
     cfg._sender.flush(timeout=60.0)
-    assert len(prod.aborted) == _REGISTRATIONS_PER_HELD_TRACE, (
+    assert _STEPS_IN_THE_BACKGROUND < len(prod.aborted) <= _REGISTRATIONS_PER_HELD_TRACE, (
         f"one refused trace sent {len(prod.aborted)} registrations to a platform that "
         f"was refusing them; the bound is {_REGISTRATIONS_PER_HELD_TRACE}"
     )
