@@ -124,6 +124,17 @@ def test_a_skill_you_wrote_can_be_loaded_as_soon_as_it_is_added(project):
     assert {p: p.read_bytes() for p in project.directory.rglob("*") if p.is_file()} == before
 
 
+def test_a_skill_you_wrote_in_a_linked_folder_is_listed(project):
+    """`.agents/skills` as a link to a coding tool's own folder. agent_config() reads it; a loader never does."""
+    skills = project.directory / ".agents" / "skills"
+    (project.directory / ".claude").mkdir()
+    skills.rename(project.directory / ".claude" / "skills")
+    skills.symlink_to("../.claude/skills")
+    result = run("add", "refund-tone")
+    assert (result.exit_code, _authored.listed(project)) == (0, ["refund-tone"]), result.output
+    assert "the other loaders may not" in result.output and "`.agents/skills` is a symlink" in result.output
+
+
 def test_only_recording_a_skill_you_wrote_writes_no_lock(project):
     assert run("add", "refund-tone", "--no-install").exit_code == 0
     assert not project.lock_path.exists()

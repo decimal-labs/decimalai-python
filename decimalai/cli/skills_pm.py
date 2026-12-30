@@ -651,8 +651,9 @@ def _lock_for_loaders(project: Any) -> None:
         return
     result = skillpkg.install(directory=str(project.directory))
     if not result.ok:
-        _print_result(result)
-        _exit(result)
+        # Listed is what was asked for, and agent_config() goes by the list: only a loader minds.
+        click.echo("  ⚠ agent_config() agents use it. `sandbox_skills()` and the other loaders may not:", err=True)
+        _print_problems(result.problems)
 
 
 def _agents_unchanged(project: Any, ref: str, agents: List[str]) -> None:
