@@ -372,11 +372,11 @@ run* — and is what C18 and C19 join traces against.
 | C14 `skills_body_delivered` | a skill's **body** reached the model, by any channel |
 | C15 `invocation_observer` | the adapter's `on_trace` is handed each run's trace once — a detached `RunTrace` matching the wire — and an observer that raises costs neither the run nor its trace |
 | C16 `parent_link` | a run made inside the caller's `decimalai.start_trace()` ships as that trace's child (`parent_trace_id`) |
-| C17 `tool_result` | a tool call recorded as done (`status=success`) carries what the tool returned |
+| C17 `tool_result` | a tool call recorded as done (`status=success`) carries what the tool returned, and one whose result the model was given back is recorded as done, with one step of the run |
 | C18 `routed_as_traced` | the agent a run is routed for is the agent its trace is filed under — including an agent the framework does not name |
-| C19 `conversation_routed` | every turn of a conversation is routed, on that turn's own message |
+| C19 `conversation_routed` | every turn of a conversation is routed, on that turn's own message, and a conversation the program named is one session |
 | D1 `delivery_channel` | …and each channel delivers **on its own**, with the other switched off |
-| S1 `entry_shape` | a second documented way into the framework constructs, ships one trace per run under the agent asked for, every model call recorded with its question, and is routed |
+| S1 `entry_shape` | a second documented way into the framework constructs, ships one trace per run under the agent asked for, with its answer and every model call's question and tokens, and is routed |
 | J1 `journey` | the whole path: an agent on the platform → `decimalai init` → a file that runs → its prompt and a skill body in front of the model |
 
 C7b is the second clause of C7, split out so a framework with no degenerate form
@@ -433,10 +433,12 @@ fixes and green after them, run with the same task environments:
 
 **C17** reads every `llm_calls[].tool_calls[]` entry in every phase. A record
 that says the call **finished** must carry what the tool returned; a record the
-adapter only saw REQUESTED — the OTel rail reads it off the model span, and the
-tool runs where no hook of ours sees it — is written `status=running` and is
-not asked for a result it never had. `ToolCallRecord.status` defaults to
-`success`, which is exactly how a resultless record ends up claiming a success.
+adapter only saw REQUESTED is written `status=running` and is not asked for a
+result it never had. `ToolCallRecord.status` defaults to `success`, which is
+exactly how a resultless record ends up claiming a success. But a later model
+call of the same run that carries what the tool returned shows that it ran. So
+that call must be finished, and the run must have one step for it: up to 0.32 a
+hand-written loop's own tools read as still running, for ever, and C17 passed.
 
 **C18** joins each trace's `routing_id` to the routing request that minted it
 (the probe's own log: the `agent_name` in the `POST /skills/route` body or the
@@ -452,7 +454,10 @@ adapter documents taking it.
 documents (`message_history=`, the previous result's input list, the same ADK
 session, a message list) and requires a routing decision per turn, minted for
 that turn's own message — read from the probe's record of the query each
-routing id was minted for.
+routing id was minted for. Where the program gives the conversation a name
+(`Driver.conversation_named_by`: LangGraph's `thread_id`, the ADK session,
+`RunConfig(group_id=...)`, `conversation()`), both turns must be filed under
+one `session_id`.
 
 ### The shape axis (S1)
 
@@ -462,14 +467,17 @@ was green. A driver names the second shapes it knows as `drivers.Shape` entries;
 each runs as its own phase (`shape:<name>`, last of all) in the SAME child
 process as the per-driver matrix, and `contract.grade_shape` holds it to the run
 contract: it constructs and runs without raising, every run ships exactly one
-accepted trace under the agent asked for, and a `routed` shape has its own
+accepted trace under the agent asked for with the whole answer and each model
+call's tokens, and a `routed` shape has its own
 routing id on each trace and the offered menu in front of the model. Its cells
 are (driver, shape) pairs, like the delivery axis's (driver, mode): a driver
 with no second shape has no cell rather than an N/A.
 
 Today's shapes: `adk:app_runner` (`InMemoryRunner(app=App(...))` as `adk web`
 builds it, then `Runner(app=App(..., plugins=[DecimalAIPlugin(...)]))`, both
-after the global install), `openai-agents:sandbox_agent`,
+after the global install) and `adk:streaming` (`StreamingMode.SSE`, whose answer
+comes in pieces and then whole), `crewai:akickoff` and `crewai:stream` (one job
+each, which the instrumentor saw as several runs), `openai-agents:sandbox_agent`,
 `openai-agents:init_flag_then_load_agent`, and Anthropic's three:
 `anthropic:messages_create_loop` and `anthropic:messages_stream` (a hand-written
 loop inside `agent_config(name).run(message)`, taking `run.tool_params` and
@@ -804,18 +812,15 @@ Stated so nobody mistakes a green cell for a guarantee.
   LangChain it is currently `{"input": "{'query': '…'}"}` — the dict
   stringified under an invented key. Worth an item of its own; deliberately out
   of v1 scope. (Renumbered from "C13", which now names the activation item above.)
-- **A tool result the adapter never recorded.** C17 holds a record that CLAIMS a
-  finished call to carrying the result, and accepts one recorded as requested
-  (`status=running`) with none. So it does not catch an adapter that could have
-  seen the result and wrote the call down as requested anyway: the CrewAI trace
-  carries the tool's output on its `conformance_lookup.run` span while its
-  `tool_calls[]` entry stays `running` with no result, and C17 passes it. Nor
-  does it hold the result's FORM: on LangChain the result is the `ToolMessage`
-  repr (`content='…' name='…' tool_call_id='…'`), which carries the text.
+- **A tool result no model call carries.** C17 knows a tool ran from the model
+  call that was given its result. A call the trace has as requested, with no
+  such call after it, is accepted as requested: the program may have stopped
+  there. Nor does C17 hold the result's FORM: on LangChain the result is the
+  `ToolMessage` repr (`content='…' name='…' tool_call_id='…'`), which carries the text.
 - **Second shapes nobody declared.** S1 grades the shapes drivers name. A
-  framework's other documented entry points — streaming on the agent
-  frameworks, `Agent.kickoff()` on CrewAI outside a conversation, the async
-  entry points — have no S1 cell until a driver declares one.
+  framework's other documented entry points — streaming outside ADK, CrewAI and
+  Anthropic, `Agent.kickoff()` on CrewAI outside a conversation, most async entry
+  points — have no S1 cell until a driver declares one.
 - **What the model DOES with a delivered skill.** C14, D1 and J1 all stop at the
   same line: the body was in the context the model was handed. The model here is
   a stub, so nothing in Tier A says a real one read it, followed it, or answered

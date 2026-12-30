@@ -91,6 +91,19 @@ def _model_response(turn: Any, ctx: Ctx) -> Any:
     )
 
 
+def _in_pieces(response: Any) -> List[Dict[str, Any]]:
+    """The same answer as LiteLLM's stream takes it: a few letters at a time, then the tool call and the usage."""
+    (choice,) = response.choices
+    piece = {"text": "", "tool_use": None, "is_finished": False, "finish_reason": "", "usage": None, "index": 0}
+    calls = [{"id": call.id, "type": "function", "index": i,
+              "function": {"name": call.function.name, "arguments": call.function.arguments}}
+             for i, call in enumerate(choice.message.tool_calls or ())]
+    usage = {name: response.usage[name] for name in ("prompt_tokens", "completion_tokens", "total_tokens")}
+    return [*({**piece, "text": text} for text in re.findall(r"(?s).{1,6}", choice.message.content or "")),
+            *({**piece, "tool_use": call} for call in calls),
+            {**piece, "is_finished": True, "finish_reason": choice.finish_reason, "usage": usage}]
+
+
 class _StubHandler:
     """One scripted conversation, keyed by the lane that owns it.
 
@@ -197,6 +210,10 @@ def _stub_provider() -> Any:
                 async def acompletion(self, *args: Any, **kwargs: Any) -> Any:
                     return _HANDLER._next(kwargs.get("messages"))
 
+                async def astreaming(self, *args: Any, **kwargs: Any) -> Any:
+                    for piece in _in_pieces(_HANDLER._next(kwargs.get("messages"))):
+                        yield piece
+
             existing = list(getattr(litellm, "custom_provider_map", None) or [])
             existing.append({"provider": _PROVIDER, "custom_handler": _ConformanceLLM()})
             litellm.custom_provider_map = existing
@@ -284,7 +301,7 @@ def _runner(ctx: Ctx, agent: Any, *, on_trace: Any = None) -> Any:
     ))
 
 
-async def _drive(ctx: Ctx, runner: Any) -> str:
+async def _drive(ctx: Ctx, runner: Any, **more: Any) -> str:
     from google.genai import types
 
     session = await runner.session_service.create_session(
@@ -293,7 +310,7 @@ async def _drive(ctx: Ctx, runner: Any) -> str:
     message = types.Content(role="user", parts=[types.Part(text=user_message(ctx))])
     final = ""
     async for event in runner.run_async(
-        user_id="conformance", session_id=session.id, new_message=message,
+        user_id="conformance", session_id=session.id, new_message=message, **more,
     ):
         if event.content and event.content.parts:
             text = "".join(p.text or "" for p in event.content.parts)
@@ -471,6 +488,19 @@ def _app_runner_shape(ctxs: Sequence[Ctx]) -> Any:
     return out
 
 
+def _streaming_shape(ctxs: Sequence[Ctx]) -> Any:
+    """``RunConfig(streaming_mode=StreamingMode.SSE)``: the answer comes a piece at a
+    time, then whole."""
+    from google.adk.agents.run_config import RunConfig, StreamingMode
+
+    out = []
+    for ctx in ctxs:
+        _HANDLER.register(ctx, script=_skill_script(ctx))
+        out.append(asyncio.run(_drive(
+            ctx, _runner(ctx, _agent(ctx)), run_config=RunConfig(streaming_mode=StreamingMode.SSE))))
+    return out
+
+
 DRIVER = Driver(
     name="adk",
     covers=frozenset({"google-adk"}),
@@ -485,6 +515,7 @@ DRIVER = Driver(
     run_nested=run_nested,
     run_unnamed=run_unnamed,
     run_conversation=run_conversation,
+    conversation_named_by="the ADK session",
     loads_agent_from_platform=True,
     shapes=(
         Shape(
@@ -496,6 +527,12 @@ DRIVER = Driver(
             ),
             run=_app_runner_shape,
             lanes=2,
+            routed=True,
+        ),
+        Shape(
+            name="streaming",
+            doc="runner.run_async(..., run_config=RunConfig(streaming_mode=StreamingMode.SSE))",
+            run=_streaming_shape,
             routed=True,
         ),
     ),

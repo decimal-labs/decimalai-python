@@ -331,6 +331,7 @@ DRIVER = Driver(
     run_nested=run_nested,
     run_unnamed=run_unnamed,
     run_conversation=run_conversation,
+    conversation_named_by="LangGraph's thread_id",
     loads_agent_from_platform=True,
     shapes=(
         Shape(

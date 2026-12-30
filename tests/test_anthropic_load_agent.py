@@ -809,8 +809,8 @@ def test_a_load_agent_runs_rendered_prompt_never_becomes_the_manifest_prompt(pla
     monkeypatch.setattr(dex, "_send", lambda trace: seen.setdefault("trace", trace))
     real = dex._assemble_trace
 
-    def with_a_rendered_prompt(group):
-        trace, model, tools, prompts = real(group)
+    def with_a_rendered_prompt(*group):
+        trace, model, tools, prompts = real(*group)
         return trace, model, tools, {"system": "Hello Sam. ## Available Skills"}
 
     monkeypatch.setattr(dex, "_assemble_trace", with_a_rendered_prompt)

@@ -70,10 +70,10 @@ and patch releases are fixes.
   `kickoff()` inside an event loop had both faults. All of them now leave the run that `kickoff()` does.
 - CrewAI on Claude: `pip install "crewai[anthropic]"` installs an `anthropic` package too old to be recorded, so runs
   were saved without their model calls, tokens and cost. The warning now names the fix: `pip install -U anthropic`.
-- An agent you write as a loop on OpenAI's or Anthropic's client has its own tools on its run. The run showed the
+- An agent you write as a loop on OpenAI's, Anthropic's or Gemini's client has its own tools on its run. The run showed the
   model's calls alone, also when a tool had broken. Each tool is now a step with what it was given, what it gave back
-  and whether it failed, read from the loop's next request, so there is nothing to add to your code. OpenAI has no
-  field for a failure: a result that starts with `Error:`, an exception's name or `{"error": …}` counts as one.
+  and whether it failed, read from the loop's next request, so there is nothing to add to your code. OpenAI and
+  Gemini have no field for a failure: a result that starts with `Error:`, an exception's name or `{"error": …}` counts as one.
 - A long conversation keeps its question, its answer, its tokens and its cost. OpenTelemetry drops what doesn't fit in
   128 fields of a model call, and a loop of ten tool calls on Claude was enough to lose the end of it.
 - `decimalai.log_tool_call()` works inside a run of `agent_config()`. It stopped the program with "No active trace".

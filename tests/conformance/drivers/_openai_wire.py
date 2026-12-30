@@ -26,6 +26,7 @@ stub. NO ASSERTIONS — same rule as a driver.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import uuid
@@ -76,9 +77,10 @@ class OpenAIWire:
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
                 status, payload = wire.answer(self.path, raw)
-                body = json.dumps(payload).encode("utf-8")
+                streamed = status == 200 and payload.get("object") == "chat.completion" and json.loads(raw).get("stream")
+                body = _in_pieces(payload) if streamed else json.dumps(payload).encode("utf-8")
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "text/event-stream" if streamed else "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -266,6 +268,20 @@ def _responses_payload(
             "total_tokens": in_tokens + out_tokens,
         },
     }
+
+
+def _in_pieces(completion: Dict[str, Any]) -> bytes:
+    """A ``chat.completion`` as the server-sent events ``stream=True`` is answered with, a few letters each."""
+    (choice,) = completion["choices"]
+    message = choice["message"]
+    deltas: List[Dict[str, Any]] = [{"role": "assistant", "content": ""}]
+    deltas += [{"content": piece} for piece in re.findall(r"(?s).{1,6}", message["content"] or "")]
+    deltas += [{"tool_calls": [{"index": i, **call}]} for i, call in enumerate(message.get("tool_calls") or ())]
+    choices = [[{"index": 0, "delta": delta, "finish_reason": None}] for delta in deltas]
+    choices += [[{"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}], []]
+    events = [{**completion, "object": "chat.completion.chunk", "choices": each, "usage": None} for each in choices]
+    events[-1]["usage"] = completion["usage"]
+    return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode() + b"data: [DONE]\n\n"
 
 
 def _chat_payload(model: str, turn: StubTurn) -> Dict[str, Any]:

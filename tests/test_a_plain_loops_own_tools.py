@@ -1,4 +1,4 @@
-"""An agent written as a loop on OpenAI's or Anthropic's client: what its run keeps of the tools it ran itself.
+"""An agent written as a loop on OpenAI's, Anthropic's or Gemini's client: what its run keeps of the tools it ran itself.
 
 Nothing records those tools. The run had the model's calls alone, each tool it asked for "running" for ever, also
 when the tool had broken. What a tool gave back is in the loop's next request, so it is read there. The clients and
@@ -38,6 +38,16 @@ def look_up(tool: str, order: str) -> str:
     return f"{tool} {order}: fine"
 
 
+def _watched() -> Any:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+
+    provider = TracerProvider(span_limits=span_limits())
+    provider.add_span_processor(_AgentNameStamper())
+    provider.add_span_processor(SimpleSpanProcessor(DecimalSpanExporter(agent_name="support")))
+    return provider
+
+
 class Loop:
     """An agent's loop on one of the APIs, against a model that follows a script."""
 
@@ -47,12 +57,7 @@ class Loop:
         self.ran: Callable[[str, str, str], None] = lambda tool, order, call_id: None
         self.history: List[Any] = []
         self.replies = 0
-        from opentelemetry.sdk.trace import TracerProvider
-        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-
-        self.watched_by = TracerProvider(span_limits=span_limits())
-        self.watched_by.add_span_processor(_AgentNameStamper())
-        self.watched_by.add_span_processor(SimpleSpanProcessor(DecimalSpanExporter(agent_name="support")))
+        self.watched_by = _watched()
         name = "anthropic" if api == CLAUDE else "openai"
         library = pytest.importorskip(name)
         instrumentation = pytest.importorskip(f"openinference.instrumentation.{name}")
@@ -201,6 +206,52 @@ def test_loading_a_skill_is_no_tool_of_the_agents(platform, loop):  # noqa: F811
     assert [asked[2] for asked in _asked_for(run)] == ["success", "success"]
 
 
+@pytest.mark.parametrize("numbered", [False, True])
+def test_a_gemini_loops_tools_are_on_its_run_too(platform, request, numbered):  # noqa: F811
+    """Gemini may give a call no id, and its instrumentor never says what the id was."""
+    genai, http = pytest.importorskip("google.genai"), pytest.importorskip("httpx")
+    instrumentor = pytest.importorskip("openinference.instrumentation.google_genai").GoogleGenAIInstrumentor()
+    from google.genai import types
+
+    watched_by = _watched()
+    instrumentor.instrument(tracer_provider=watched_by)
+    request.addfinalizer(instrumentor.uninstrument)
+    script = iter(SCRIPT)
+
+    def reply(sent: Any) -> Any:
+        step = next(script)
+        parts = [{"text": step}] if isinstance(step, str) else [
+            {"functionCall": {"name": tool, "args": {"order": order}, **({"id": tool + order} if numbered else {})}}
+            for tool, order in step]
+        return http.Response(200, json={
+            "modelVersion": "gemini-3.5-flash",
+            "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 4, "totalTokenCount": 13}})
+
+    client = genai.Client(api_key="x", http_options=types.HttpOptions(
+        httpx_client=http.Client(transport=http.MockTransport(reply))))
+    said = [types.Content(role="user", parts=[types.Part(text=ASKED)])]
+    with agent_run("support", tracer_provider=watched_by):
+        while True:
+            answer = client.models.generate_content(model="gemini-3.5-flash", contents=said)
+            if not answer.function_calls:
+                break
+            results = []
+            for call in answer.function_calls:
+                try:
+                    given = {"result": look_up(call.name, call.args["order"])}
+                except LookupError as error:
+                    given = {"error": str(error)}
+                results.append(types.Part(function_response=types.FunctionResponse(
+                    name=call.name, id=call.id, response=given)))
+            said += [answer.candidates[0].content, types.Content(role="user", parts=results)]
+    (run,) = platform.runs_of()
+    assert [(step.name, step.input_preview, step.status.value) for step in _tools(run)] == [
+        ("look_up", '{"order": "A1"}', "success"), ("look_up", '{"order": "B2"}', "error"),
+        ("carrier", '{"order": "A1"}', "success")]
+    assert [asked[2] for asked in _asked_for(run)] == ["success", "error", "success"]
+
+
 def test_a_server_that_numbers_its_calls_afresh_on_every_reply(platform, chat):  # noqa: F811
     chat.name_call = lambda reply, i: f"call_{i}"
     chat.run()
@@ -304,7 +355,8 @@ def test_every_provider_made_here_keeps_a_long_conversation(monkeypatch):
 ])
 def test_what_reads_as_a_tools_failure(text, failed):
     message = "llm.input_messages.2.message."
-    assert _tool_results({f"{message}tool_call_id": "c", f"{message}content": text}) == {"c": [(text, failed)]}
+    assert _tool_results({f"{message}role": "tool", f"{message}tool_call_id": "c", f"{message}content": text}) == {
+        "c": [(text, failed)]}
 
 
 def test_what_anthropic_was_told_of_a_failure_goes_before_how_it_reads():
@@ -314,7 +366,7 @@ def test_what_anthropic_was_told_of_a_failure_goes_before_how_it_reads():
     message = "llm.input_messages."
     assert _tool_results({
         "input.value": json.dumps(sent),
-        f"{message}0.message.tool_call_id": "a", f"{message}0.message.content": "Error: a page about errors",
-        f"{message}1.message.tool_call_id": "b", f"{message}1.message.content": '[{"type": "text", "text": "gone"}]',
+        f"{message}0.message.role": "user", f"{message}0.message.tool_call_id": "a", f"{message}0.message.content": "Error: a page about errors",
+        f"{message}1.message.role": "tool", f"{message}1.message.tool_call_id": "b", f"{message}1.message.content": '[{"type": "text", "text": "gone"}]',
         f"{message}2.message.role": "user", f"{message}2.message.content": "Thanks",
     }) == {"a": [("Error: a page about errors", False)], "b": [("gone", True)]}

@@ -1857,9 +1857,8 @@ class DecimalSpanExporter:
                 for tc in llm_call.tool_calls if not inside_a_tool else ():
                     if tc.tool_name not in for_the_answer:
                         seen_tools["called"].setdefault(tc.tool_name, {"name": tc.tool_name})
-                asked_for = [(call_id, tc) for tc, (part_name, call_id)
-                             in zip(llm_call.tool_calls, _tool_call_ids(attrs))
-                             if call_id and tc.tool_name == part_name]
+                asked_for = [(call_id or part_name, tc) for tc, (part_name, call_id)
+                             in zip(llm_call.tool_calls, _tool_call_ids(attrs)) if tc.tool_name == part_name]
                 requested_calls.update(asked_for)
                 tool_turns.append(_ToolTurn(span_id_str, started_at, ended_at, asked_for, _tool_results(attrs)))
 
@@ -1980,7 +1979,7 @@ class DecimalSpanExporter:
                 parent_span_id=span_uuids.get(parent_id) if parent_id else None,
                 span_type=SpanType.TOOL,
                 name=call.record.tool_name,
-                attributes={"gen_ai.tool.call.id": call.call_id},
+                attributes={"gen_ai.tool.call.id": call.call_id} if call.call_id != call.record.tool_name else {},
                 status=Status.ERROR if call.failed else Status.SUCCESS,
                 started_at=at,
                 ended_at=at,
@@ -2660,20 +2659,25 @@ _FAILED_TEXT_RE = re.compile(
 def _tool_results(attrs: Dict[str, Any]) -> Dict[str, List[Tuple[str, bool]]]:
     """``{call id: [(what the tool gave back, whether it failed)]}`` of the results a request carries.
 
-    OpenInference gives a Chat ``tool`` message, a Responses ``function_call_output`` and an
-    Anthropic ``tool_result`` one form: a message with a ``tool_call_id``. Only the request as
-    sent has Anthropic's ``is_error``, and older instrumentors kept the last of a message's results.
+    OpenInference gives a Chat ``tool`` message, a Responses ``function_call_output``, an Anthropic
+    ``tool_result`` and a Gemini ``function_response`` one form: a message with a ``tool_call_id``.
+    Gemini's has the tool's name too, and its results are here under that as well: the call that
+    asked is recorded without an id. Only the request as sent has Anthropic's ``is_error``, and
+    older instrumentors kept the last of a message's results.
     """
     found: List[Tuple[str, Any, Any]] = []
-    for key, call_id in attrs.items():
-        if not (key.startswith("llm.input_messages.") and key.endswith(".message.tool_call_id") and call_id):
+    for key, role in attrs.items():
+        if not (key.startswith("llm.input_messages.") and key.endswith(".message.role")):
             continue
-        message = key[:-len("tool_call_id")]
+        message = key[:-len("role")]
+        told_as = [attrs.get(f"{message}tool_call_id"), attrs.get(f"{message}name") if role == "tool" else None]
+        if not any(told_as):
+            continue
         content = attrs.get(f"{message}content")
         if content is None:
             parts = (attrs.get(f"{message}contents.{i}.message_content.text") for i in itertools.count())
             content = "".join(str(part) for part in itertools.takewhile(lambda part: part is not None, parts))
-        found.append((str(call_id), content, None))
+        found += [(str(call), content, None) for call in told_as if call]
     request = attrs.get("input.value")
     if isinstance(request, str) and '"tool_use_id"' in request and (
             '"is_error"' in request or request.count('"tool_use_id"') > len(found)):
@@ -2739,8 +2743,8 @@ def _answered_calls(turns: List[_ToolTurn]) -> List[_AnsweredCall]:
     waiting: Dict[str, List[Tuple[_ToolTurn, ToolCallRecord]]] = {}
     for turn in sorted((turn for turn in turns if turn.started_at), key=lambda turn: turn.started_at or 0):
         for call_id, results in turn.told.items():
-            for (asked, record), (text, failed) in zip(
-                    reversed(waiting.pop(call_id, [])), reversed(results)):
+            asks = waiting.pop(call_id, [])
+            for (asked, record), (text, failed) in zip(asks, results[-len(asks):] if asks else ()):
                 answered.append(_AnsweredCall(call_id, record, asked, turn, text, failed))
         for call_id, record in turn.asked:
             waiting.setdefault(call_id, []).append((turn, record))

@@ -369,6 +369,7 @@ DRIVER = Driver(
     run_skills=run_skills,
     run_unnamed=run_unnamed,
     run_conversation=run_conversation,
+    conversation_named_by="agent_config().conversation()",
     loads_agent_from_platform=True,
     capabilities=Capabilities(
         has_tools=True,

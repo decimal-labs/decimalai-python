@@ -485,6 +485,10 @@ class Driver:
     #: second turn's prompt sentinel CONTAINS the first's, so a stub keyed on the
     #: longest sentinel answers each turn as itself. C19 grades both turns routed.
     run_conversation: Optional[FanoutFn] = None
+    #: What names the conversation in ``run_conversation`` (LangGraph's ``thread_id``,
+    #: ADK's session, ``agent_config().conversation()``), where the framework has such
+    #: a thing. C19 then also grades that both turns are filed under one session.
+    conversation_named_by: Optional[str] = None
     #: Second documented shapes, each its own phase — see ``Shape``.
     shapes: Tuple[Shape, ...] = ()
     #: The documented snippet loads its agent FROM DecimalAI (``agent_config(name)``),

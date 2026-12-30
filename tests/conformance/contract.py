@@ -1433,8 +1433,34 @@ def c16_parent_link(obs: Observation) -> Result:
 _DONE_TOOL_STATUSES = ("success",)
 
 
+def _tools_without_a_step(trace: Dict[str, Any], phase: Phase) -> List[str]:
+    """The calls of ``trace`` whose result the model was given back, without one step each.
+
+    Where nothing of ours sees the tool run (a hand-written loop), the model's next
+    request still carries what it returned. So the call is finished, and it is a step.
+    """
+    shown = _rendered_text(trace)
+    steps = [s.get("name") for s in _tool_spans(trace)]
+    problems: List[str] = []
+    for name in sorted({c.tool_name for c in phase.ctxs if c.tool_sentinel in shown}):
+        asked = [e for e in _tool_call_entries(trace) if e.get("tool_name") == name]
+        unfinished = [e.get("status") for e in asked if e.get("status") not in ("success", "error")]
+        if unfinished:
+            problems.append(
+                f"[{phase.name}] the model was given back what {name} returned, and the "
+                f"call is recorded as {unfinished[0]!r}: a tool that ran reads as one "
+                f"still running"
+            )
+        if asked and steps.count(name) != len(asked):
+            problems.append(
+                f"[{phase.name}] {name} was called {len(asked)} time(s) and the run has "
+                f"{steps.count(name)} step(s) for it (its tool steps: {steps})"
+            )
+    return problems
+
+
 def c17_tool_result(obs: Observation) -> Result:
-    """A tool call recorded as done carries what the tool returned."""
+    """A finished tool call carries what the tool returned, and is one step of its run."""
     item, title = "C17", "tool_result"
     problems: List[str] = []
     done = 0
@@ -1443,6 +1469,7 @@ def c17_tool_result(obs: Observation) -> Result:
         tool_names = {c.tool_name for c in phase.ctxs}
         tool_texts = [c.tool_sentinel for c in phase.ctxs]
         for t in phase.attempted:
+            problems += _tools_without_a_step(t, phase)
             for i, call in enumerate(t.get("llm_calls") or []):
                 for j, entry in enumerate(call.get("tool_calls") or []):
                     if not isinstance(entry, dict):
@@ -1677,12 +1704,21 @@ def c19_conversation_routed(obs: Observation) -> Result:
         problems.append(
             f"the router was called {routes} time(s) for a two-turn conversation"
         )
+    named_by = obs.driver.conversation_named_by
+    sessions = {t.get("session_id") for _, _, traces in turns for t in traces}
+    if named_by and (len(sessions) != 1 or not all(sessions)):
+        problems.append(
+            f"the program named the conversation ({named_by}) and its two turns are "
+            f"filed under session_id(s) {sorted(map(str, sessions))}: nothing says "
+            f"they are one chat"
+        )
     if problems:
         return _fail(item, title, _summarize(problems))
     return _pass(
         item, title,
         f"both turns routed on their own message: {routes} routing call(s), turn 1 "
-        f"{sorted(rids.get(1, ()))}, turn 2 {sorted(rids.get(2, ()))}",
+        f"{sorted(rids.get(1, ()))}, turn 2 {sorted(rids.get(2, ()))}"
+        + (f"; both under the session {named_by} names" if named_by else ""),
     )
 
 
@@ -1703,7 +1739,7 @@ SHAPE_ITEM = "S1"
 
 
 def grade_shape(obs: Observation, shape_name: str) -> Result:
-    """A second documented shape constructs, runs, traces once, and is routed."""
+    """A second documented shape constructs, runs, traces once with its answer and tokens, and is routed."""
     from .harness import shape_phase
 
     item, title = f"{SHAPE_ITEM}[{shape_name}]", "entry_shape"
@@ -1741,6 +1777,20 @@ def grade_shape(obs: Observation, shape_name: str) -> Result:
                 f"{len(mine)} times, with the skill telemetry on at most one copy)"
             )
         problems += _calls_without_the_question(mine, ctx)
+        for t in mine:
+            answer = t.get("final_output") or t.get("final_output_preview") or ""
+            if ctx.reply_sentinel not in answer:
+                problems.append(
+                    f"the run for {ctx.agent_name!r} answered {ctx.reply_sentinel!r} and "
+                    f"its trace says {answer[:80]!r}"
+                )
+            uncounted = [i for i, call in enumerate(t.get("llm_calls") or []) if not (
+                call.get("input_tokens") and call.get("output_tokens"))]
+            if uncounted or not t.get("llm_calls"):
+                problems.append(
+                    f"the run for {ctx.agent_name!r} has no token counts on model call(s) "
+                    f"{uncounted} of {len(t.get('llm_calls') or [])}, so it costs nothing"
+                )
         if not shape.routed:
             continue
         for t in mine:

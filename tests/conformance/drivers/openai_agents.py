@@ -306,18 +306,20 @@ def run_unnamed(ctx: Ctx) -> Any:
 
 def run_conversation(ctxs: Sequence[Ctx]) -> Any:
     """Two turns: the second run's input is the first's ``to_input_list()`` plus
-    a new user message — the SDK's documented manual conversation pattern."""
-    from agents import Runner
+    a new user message — the SDK's documented manual conversation pattern, with the
+    ``group_id`` it documents for linking the runs of one chat."""
+    from agents import RunConfig, Runner
 
     first, second = ctxs
     for ctx in ctxs:
         _wire().register(ctx, script=_skill_script(ctx))
     agent = _skills_agent(first)
-    turn_one = Runner.run_sync(agent, user_message(first))
+    one_chat = RunConfig(group_id=f"conformance-{first.agent_name}")
+    turn_one = Runner.run_sync(agent, user_message(first), run_config=one_chat)
     history = turn_one.to_input_list() + [
         {"role": "user", "content": user_message(second)}
     ]
-    return Runner.run_sync(agent, history)
+    return Runner.run_sync(agent, history, run_config=one_chat)
 
 
 def _sandbox_shape(ctxs: Sequence[Ctx]) -> Any:
@@ -382,6 +384,7 @@ DRIVER = Driver(
     run_skills=run_skills,
     run_unnamed=run_unnamed,
     run_conversation=run_conversation,
+    conversation_named_by="RunConfig(group_id=...)",
     loads_agent_from_platform=True,
     shapes=(
         Shape(

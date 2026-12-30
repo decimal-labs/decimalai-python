@@ -67,6 +67,7 @@ NO ASSERTIONS BELOW THIS LINE. That is the driver contract.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 from typing import Any, List, Optional, Sequence
@@ -79,6 +80,7 @@ from . import (
     Ctx,
     Driver,
     FrameworkLimit,
+    Shape,
     fanout_threads,
     tool_result,
     trace_observer,
@@ -177,7 +179,7 @@ def _flush() -> None:
 # ── the documented snippet ───────────────────────────────────────────────────
 
 
-def _crew(ctx: Ctx) -> Any:
+def _crew(ctx: Ctx, **more: Any) -> Any:
     from crewai import LLM, Agent, Crew, Task
     from crewai.tools import tool
 
@@ -205,7 +207,7 @@ def _crew(ctx: Ctx) -> Any:
         expected_output="The looked-up value, reported back verbatim.",
         agent=agent,
     )
-    return Crew(agents=[agent], tasks=[task], verbose=False, memory=False)
+    return Crew(agents=[agent], tasks=[task], verbose=False, memory=False, **more)
 
 
 def run(ctx: Ctx) -> Any:
@@ -357,6 +359,36 @@ def run_conversation(ctxs: Sequence[Ctx]) -> Any:
         _flush()
 
 
+# ── second documented shapes ─────────────────────────────────────────────────
+
+
+def _native_async_shape(ctxs: Sequence[Ctx]) -> Any:
+    """``await crew.akickoff()``, CrewAI's native async way to start the same crew."""
+    out = []
+    for ctx in ctxs:
+        _wire().register(ctx)
+        _instrument(ctx)
+        try:
+            out.append(asyncio.run(_crew(ctx).akickoff()))
+        finally:
+            _flush()
+    return out
+
+
+def _streaming_shape(ctxs: Sequence[Ctx]) -> Any:
+    """``Crew(stream=True)``: ``kickoff()`` returns the pieces, read to the end here."""
+    out = []
+    for ctx in ctxs:
+        _wire().register(ctx)
+        _instrument(ctx)
+        try:
+            pieces = _crew(ctx, stream=True).kickoff()
+            out.append("".join(piece.content or "" for piece in pieces))
+        finally:
+            _flush()
+    return out
+
+
 DRIVER = Driver(
     name="crewai",
     covers=frozenset({"crewai"}),
@@ -382,6 +414,10 @@ DRIVER = Driver(
     run_nested=run_nested,
     run_unnamed=run_unnamed,
     run_conversation=run_conversation,
+    shapes=(
+        Shape(name="akickoff", doc="await Crew(...).akickoff()", run=_native_async_shape),
+        Shape(name="stream", doc="Crew(..., stream=True).kickoff(), read to its end", run=_streaming_shape),
+    ),
     capabilities=Capabilities(
         has_skills_rail=True,
         model_can_load_skill_bodies=False,
