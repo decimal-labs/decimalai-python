@@ -484,7 +484,11 @@ answering `load_skill` with `run.tool_result(block)`, over `messages.create()` a
 `messages.stream()`) and `anthropic:async_tool_runner` (`async with` around the
 async Tool Runner); the raw OpenAI SDK's two, `openai:responses_api_loop` (the same
 run on the Responses API, `run.response_tools`) and `openai:async_chat_loop` (`async
-with` around an `AsyncOpenAI` loop answering with `await run.atool_result(call)`); and
+with` around an `AsyncOpenAI` loop answering with `await run.atool_result(call)`);
+the three whose tool fails without raising (`Shape.tool_fails`: its step and its call must
+read as failed, and the run as a success), `langchain:handled_tool_error`
+(`handle_tool_error=True`), `adk:tool_says_it_failed` (`{"status": "error", ...}`) and
+`openai-agents:tool_out_of_time` (`function_tool(timeout=...)`); and
 `langchain:hand_built_graph` (a `StateGraph` whose model node takes
 `support.system_message(...)` and binds `support.tools`, the most common LangGraph
 shape, which has no middleware to take); and the Gemini API's two,

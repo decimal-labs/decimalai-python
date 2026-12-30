@@ -424,6 +424,20 @@ def _recorded_tool_result(tool: Any, result: Any) -> Any:
     return _bounded_tool_result(result)
 
 
+def _handed_back_an_error(tool: Any, result: Any) -> bool:
+    """Whether a tool that returned told the model it failed.
+
+    ADK's own reading of what the tool gave back (``{"error": ...}``, an MCP result with ``isError``),
+    and the ``{"status": "error", "error_message": ...}`` that its docs have a tool return.
+    """
+    if isinstance(result, dict) and result.get("status") == "error" and result.get("error_message"):
+        return True
+    try:
+        return bool(tool._detect_error_in_response(result))
+    except Exception:  # noqa: BLE001 - a tool without it, or an ADK that moved it
+        return isinstance(result, dict) and bool(result.get("error"))
+
+
 # ── native mode: ADK's own SkillToolset ─────────────────────
 #
 # Recognised by class name and module, through the MRO, like `_is_skill_tool`:
@@ -1477,8 +1491,10 @@ def _plugin_class() -> Any:
                 if state.llm_calls:
                     state.llm_calls[-1].tool_calls.append(target)
             target.result = recorded
-            if error is not None:
+            failed = error is not None or _handed_back_an_error(tool, result)
+            if failed:
                 target.status = Status.ERROR
+            if error is not None:
                 if call_id:
                     state.failed_tool_calls[call_id] = target
 
@@ -1486,7 +1502,7 @@ def _plugin_class() -> Any:
                 _rec, span, started = pending
                 target.latency_ms = int((ended - started).total_seconds() * 1000)
                 span.ended_at = ended
-                if error is not None:
+                if failed:
                     span.status = Status.ERROR
                 span.output_preview = preview
                 state.spans.append(span)

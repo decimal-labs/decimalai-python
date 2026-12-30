@@ -38,6 +38,7 @@ NO ASSERTIONS BELOW THIS LINE. That is the driver contract.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..delivery import INJECTED
@@ -81,14 +82,16 @@ def _model() -> Any:
     )
 
 
-def _tool(ctx: Ctx) -> Any:
+def _tool(ctx: Ctx, **settings: Any) -> Any:
     from agents import function_tool
 
-    def lookup(query: str) -> str:
+    async def lookup(query: str) -> str:
         """Look a value up for the conformance run."""
+        if "timeout" in settings:
+            await asyncio.sleep(5)
         return tool_result(ctx, query)
 
-    return function_tool(lookup, name_override=ctx.tool_name)
+    return function_tool(lookup, name_override=ctx.tool_name, **settings)
 
 
 def _agent(
@@ -387,6 +390,22 @@ def _init_flag_shape(ctxs: Sequence[Ctx]) -> Any:
     return out
 
 
+def _tool_out_of_time(ctxs: Sequence[Ctx]) -> Any:
+    """``function_tool(timeout=...)``: the SDK tells the model that the time ran out, and marks no span."""
+    from agents import Runner
+
+    from decimalai.openai_agents import instrument
+
+    out = []
+    for ctx in ctxs:
+        _wire().register(ctx)
+        agent = _agent(ctx, tools=False)
+        agent.tools = [_tool(ctx, timeout=0.01)]
+        instrument(agent=agent, agent_name=ctx.agent_name, exclusive=True)
+        out.append(Runner.run_sync(agent, user_message(ctx)))
+    return out
+
+
 DRIVER = Driver(
     name="openai-agents",
     covers=frozenset({"openai-agents"}),
@@ -422,6 +441,12 @@ DRIVER = Driver(
             ),
             run=_init_flag_shape,
             routed=True,
+        ),
+        Shape(
+            name="tool_out_of_time",
+            doc="a function_tool(timeout=...) that takes longer",
+            run=_tool_out_of_time,
+            tool_fails=True,
         ),
     ),
     capabilities=Capabilities(

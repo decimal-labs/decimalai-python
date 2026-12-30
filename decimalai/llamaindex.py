@@ -351,6 +351,8 @@ class DecimalSpanHandler:
             "cache_creation_tokens": None,
             "temperature": None,
             "tool_name": _tool_name(instance) if span_type == "tool" else None,
+            # (the model's id for the call, what the tool said, whether it failed), on an agent's `call_tool`.
+            "came_of_it": None,
             "is_llm_call": False,
             # The exact request/response text, for LlmCallRecord. Distinct from
             # the previews above: a preview is truncated for a human, these two
@@ -437,6 +439,11 @@ class DecimalSpanHandler:
         span_data["ended_at"] = datetime.now(timezone.utc)
         span_data["status"] = "success"
         span_data["output_preview"] = _safe_preview(result)
+        if span_data["tool_name"] and getattr(result, "is_error", None) is True:
+            span_data["status"] = "error"  # a ToolOutput that says so: nothing was raised
+        call_id, said = getattr(result, "tool_id", None), getattr(result, "tool_output", None)
+        if isinstance(call_id, str) and isinstance(getattr(said, "is_error", None), bool):
+            span_data["came_of_it"] = (call_id, str(said.content)[:_TOOL_RESULT_MAX_CHARS], said.is_error)
 
         # Extract LLM response metadata
         if span_data["is_llm_call"] and result is not None:
@@ -873,6 +880,12 @@ class DecimalSpanHandler:
                 else:
                     group.append(sd)
 
+        def asked(call_id: str, name: str, args: Dict[str, Any]) -> ToolCallRecord:
+            said, failed = came_of.get(call_id, (None, False))
+            return ToolCallRecord(tool_name=name, args=args, result=said,
+                                  status=Status.ERROR if failed else Status.SUCCESS)
+
+        came_of = {sd["came_of_it"][0]: sd["came_of_it"][1:] for sd in spans_data if sd.get("came_of_it")}
         llm_calls: List[LlmCallRecord] = []
         trace_spans: List[TraceSpan] = []
         # Manifest auto-detection: the agent's first call, else one a tool made for it.
@@ -905,8 +918,7 @@ class DecimalSpanHandler:
                     {"role": "assistant", "content": sd.get("output_text") or ""}
                     if sd.get("output_text") or sd.get("tool_calls") else None
                 ),
-                # What came of a call is in the model's next request, where the platform reads it.
-                tool_calls=[ToolCallRecord(tool_name=name, args=args) for _, name, args in sd.get("tool_calls") or []],
+                tool_calls=[asked(*call) for call in sd.get("tool_calls") or []],
                 input_tokens=sd.get("input_tokens"),
                 output_tokens=sd.get("output_tokens"),
                 cache_read_tokens=sd.get("cache_read_tokens"),
@@ -1398,6 +1410,7 @@ def _detect_provider(instance: Any) -> Optional[str]:
 
 
 _PREVIEW_MAX = 300
+_TOOL_RESULT_MAX_CHARS = 2000
 
 
 def _truncate(text: str, max_len: int = _PREVIEW_MAX) -> Optional[str]:

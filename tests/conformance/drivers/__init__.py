@@ -438,6 +438,9 @@ class Shape:
     #: a routing call made for each run, its routing_id on that run's trace, the
     #: offered menu in front of the model.
     routed: bool = False
+    #: Whether the run's tool fails in a way of the framework's own that raises nothing:
+    #: the model is told, and answers. The step and the call must then read as failed.
+    tool_fails: bool = False
 
 
 @dataclass(frozen=True)

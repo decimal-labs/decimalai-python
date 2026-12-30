@@ -317,6 +317,26 @@ def _hand_built_graph(ctxs: Sequence[Ctx]) -> Any:
     return out
 
 
+def _handled_tool_error(ctxs: Sequence[Ctx]) -> Any:
+    """A tool that raises ``ToolException`` and has ``handle_tool_error=True``: LangChain
+    hands the error to the model as the tool's answer, and no callback hears of an error."""
+    from langchain.agents import create_agent
+    from langchain_core.tools import StructuredTool, ToolException
+
+    from decimalai.langchain import CallbackHandler
+
+    out = []
+    for ctx in ctxs:
+        def lookup(query: str, ctx: Ctx = ctx) -> str:
+            raise ToolException(tool_result(ctx, query))
+
+        tool = StructuredTool.from_function(
+            lookup, name=ctx.tool_name, description="Look a value up.", handle_tool_error=True)
+        agent = create_agent(_stub_model(ctx), tools=[tool], system_prompt=SYSTEM_PROMPT)
+        out.append(agent.invoke(_ask(ctx), {"callbacks": [CallbackHandler(agent_name=ctx.agent_name)]}))
+    return out
+
+
 DRIVER = Driver(
     name="langchain",
     covers=frozenset({"langchain", "langgraph"}),
@@ -342,6 +362,12 @@ DRIVER = Driver(
             ),
             run=_hand_built_graph,
             routed=True,
+        ),
+        Shape(
+            name="handled_tool_error",
+            doc="a tool that raises ToolException, with handle_tool_error=True",
+            run=_handled_tool_error,
+            tool_fails=True,
         ),
     ),
     capabilities=Capabilities(

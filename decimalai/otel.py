@@ -1819,6 +1819,7 @@ class DecimalSpanExporter:
         # the model's request. Unjoined, a tool call stays RUNNING: requested, unseen.
         requested_calls: Dict[str, ToolCallRecord] = {}
         tool_outcomes: List[tuple] = []
+        ended_the_run: List[tuple] = []  # tools that failed and, as far as is known yet, gave nothing back
         tool_turns: List[_ToolTurn] = []
         frameworks_tools: Set[Any] = set()  # the steps of tools a framework ran and recorded
         by_id = {_get_span_id(span): span for span in otel_spans}
@@ -1971,6 +1972,8 @@ class DecimalSpanExporter:
                         tool_outcomes.append(
                             (str(call_id), attrs["gen_ai.tool.call.result"], span_status)
                         )
+                    elif call_id and span_status == Status.ERROR:
+                        ended_the_run.append((str(call_id), failure))
                 elif its_own and _runs_an_agent(attrs):
                     asked["agent"] = _question(attrs) or asked.get("agent")
                     answered["agent"] = _answer(attrs) or answered.get("agent")
@@ -2018,6 +2021,10 @@ class DecimalSpanExporter:
             if call.record.status == Status.RUNNING and call.record.result is None:
                 call.record.result = call.text[:_TOOL_RESULT_MAX_CHARS]
                 call.record.status = Status.ERROR if call.failed else Status.SUCCESS
+        for call_id, failure in ended_the_run:
+            record = requested_calls.get(call_id)
+            if record is not None and record.status == Status.RUNNING:
+                record.status, record.result = Status.ERROR, failure
         tool_steps = [step for step in trace_spans if step.span_type == SpanType.TOOL]
         for i, (call, step) in enumerate(_their_steps(answered_calls, tool_steps, frameworks_tools)):
             given = json.dumps(call.record.args, ensure_ascii=False, default=str)[:200]

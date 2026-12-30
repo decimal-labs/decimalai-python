@@ -1791,6 +1791,17 @@ def grade_shape(obs: Observation, shape_name: str) -> Result:
                     f"the run for {ctx.agent_name!r} has no token counts on model call(s) "
                     f"{uncounted} of {len(t.get('llm_calls') or [])}, so it costs nothing"
                 )
+            if shape.tool_fails:
+                tried = [s for s in _tool_spans(t) if s.get("name") == ctx.tool_name]
+                tried += [e for e in _tool_call_entries(t) if e.get("tool_name") == ctx.tool_name]
+                read_as = [each.get("status") for each in tried]
+                if not tried or set(read_as) != {"error"} or t.get("status") != "success":
+                    problems.append(
+                        f"the tool of {ctx.agent_name!r} failed, the model was told and answered: "
+                        f"the tool's step and call read {read_as} and the run {t.get('status')!r}. "
+                        f"A tool that breaks on every run then looks fine, or a run that "
+                        f"answered looks broken"
+                    )
         if not shape.routed:
             continue
         for t in mine:

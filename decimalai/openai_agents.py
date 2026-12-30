@@ -2700,8 +2700,11 @@ class DecimalTracingProcessor:
         func_input = getattr(span_data, "input", None)
         func_output = getattr(span_data, "output", None)
 
-        span_error = getattr(span, "error", None)
-        status = Status.ERROR if span_error else Status.SUCCESS
+        # The Agents SDK marks the span of a tool that raised. Of one that ran out of time it only
+        # tells the model, in this sentence of its own.
+        failed = getattr(span, "error", None) or (
+            isinstance(func_output, str) and func_output.startswith(f"Tool '{func_name}' timed out after "))
+        status = Status.ERROR if failed else Status.SUCCESS
 
         latency_ms = None
         if started_at and ended_at:

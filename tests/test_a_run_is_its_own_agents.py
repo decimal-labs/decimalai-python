@@ -29,16 +29,18 @@ ASKED, ANSWERED = "Where is order 4312?", "It left on Monday."
 DIG, FOUND, VERDICT = "Dig for order 4312.", "The digger found it.", "The checker says it is fine."
 
 AT_ONCE, TOOL_FAILS = "it answers at once", "a tool fails, and the model is told"
+#: LangChain's handle_tool_error, the ``status: error`` ADK's docs have a tool return, LlamaIndex's ToolOutput.
+TOOL_SAYS_SO = "a tool returns that it failed"
 ASKS, ASKED_FAILS = "a tool asks another agent", "that agent fails, and the tool gets over it"
 CHECKED_BEFORE, CHECKED_AFTER = "another agent checks the question", "another agent checks the answer"
 CHECK_FAILS = "that check fails, and nobody minds"
 #: What can happen on the way in each framework. The agent answers every time.
 ON_THE_WAY = {
     "Pydantic AI": [AT_ONCE, TOOL_FAILS, ASKS, ASKED_FAILS, CHECKED_BEFORE, CHECKED_AFTER, CHECK_FAILS],
-    "LangChain": [AT_ONCE, TOOL_FAILS, ASKS, ASKED_FAILS, CHECKED_BEFORE, CHECKED_AFTER, CHECK_FAILS],
-    "Google ADK": [AT_ONCE, TOOL_FAILS, ASKS, ASKED_FAILS],
+    "LangChain": [AT_ONCE, TOOL_FAILS, TOOL_SAYS_SO, ASKS, ASKED_FAILS, CHECKED_BEFORE, CHECKED_AFTER, CHECK_FAILS],
+    "Google ADK": [AT_ONCE, TOOL_FAILS, TOOL_SAYS_SO, ASKS, ASKED_FAILS],
     "Claude Agent SDK": [AT_ONCE, TOOL_FAILS, ASKS, ASKED_FAILS],
-    "LlamaIndex": [AT_ONCE, TOOL_FAILS, ASKS, ASKED_FAILS],
+    "LlamaIndex": [AT_ONCE, TOOL_FAILS, TOOL_SAYS_SO, ASKS, ASKED_FAILS],
     "CrewAI": [AT_ONCE, TOOL_FAILS, ASKS, CHECKED_AFTER],
 }
 MODEL_DOWN, TOOL_ENDS_IT = "its model is down", "a tool fails, and nothing catches it"
@@ -52,7 +54,8 @@ IT_FAILS = {
     "CrewAI": [MODEL_DOWN],
 }
 #: The tool the agent's model asks for first, if any.
-CALLS = {TOOL_FAILS: "look_up_order", TOOL_ENDS_IT: "look_up_order", ASKS: "digger", ASKED_FAILS: "digger"}
+CALLS = {TOOL_FAILS: "look_up_order", TOOL_SAYS_SO: "look_up_order", TOOL_ENDS_IT: "look_up_order",
+         ASKS: "digger", ASKED_FAILS: "digger"}
 #: What it asks to look up. "digger" takes nothing.
 ORDER: Dict[str, Any] = {"order_id": "4312", "fields": ["state", "eta"]}
 
@@ -166,7 +169,7 @@ def _langchain(monkeypatch: Any) -> Callable[..., Any]:
     from langchain_core.language_models import BaseChatModel
     from langchain_core.messages import AIMessage, ToolMessage
     from langchain_core.outputs import ChatGeneration, ChatResult
-    from langchain_core.tools import tool
+    from langchain_core.tools import ToolException, tool
 
     import decimalai.langchain as lc
 
@@ -204,7 +207,9 @@ def _langchain(monkeypatch: Any) -> Callable[..., Any]:
         @tool("look_up_order")
         def look_up_order(order_id: str, fields: List[str]) -> str:
             """Look up an order."""
-            raise RuntimeError("no such order")
+            raise (ToolException if way == TOOL_SAYS_SO else RuntimeError)("no such order")
+
+        look_up_order.handle_tool_error = True
 
         @tool("digger")
         def ask_the_digger() -> str:
@@ -265,11 +270,13 @@ def _adk(monkeypatch: Any) -> Callable[..., Any]:
                 else types.Part(text=self.says)
             yield LlmResponse(content=types.Content(role="model", parts=[part]))
 
-    def look_up_order(order_id: str, fields: List[str]) -> str:
-        """Look up an order."""
-        raise RuntimeError("no such order")
-
     def run(way: str, plugin: Any = None) -> None:
+        def look_up_order(order_id: str, fields: List[str]) -> Any:
+            """Look up an order."""
+            if way == TOOL_SAYS_SO:
+                return {"status": "error", "error_message": "no such order"}
+            raise RuntimeError("no such order")
+
         digger = LlmAgent(name="digger", description="Digs.", instruction="You dig.",
                           model=Model(model="digger-model", says=FOUND, down=way == ASKED_FAILS))
         support = LlmAgent(
@@ -358,6 +365,7 @@ def _llamaindex(monkeypatch: Any) -> Callable[..., Any]:
     from llama_index.core.llms import ChatMessage, CompletionResponse, LLMMetadata
     from llama_index.core.llms.callbacks import llm_completion_callback
     from llama_index.core.llms.mock import MockFunctionCallingLLM
+    from llama_index.core.tools import FunctionTool, ToolOutput
 
     from decimalai.llamaindex import instrument
 
@@ -401,7 +409,12 @@ def _llamaindex(monkeypatch: Any) -> Callable[..., Any]:
 
         def look_up_order(order_id: str, fields: List[str]) -> str:
             """Look up an order."""
+            if way == TOOL_SAYS_SO:
+                return "no such order"
             raise RuntimeError("no such order")
+
+        def is_no_answer(said: Any) -> Any:
+            return ToolOutput(tool_name="look_up_order", content=said, raw_input={}, is_error=True)
 
         async def ask_the_digger() -> str:
             """Ask the digger."""
@@ -411,7 +424,8 @@ def _llamaindex(monkeypatch: Any) -> Callable[..., Any]:
                 return "nothing found"
 
         ask_the_digger.__name__ = "digger"
-        tools = [look_up_order if CALLS[way] == "look_up_order" else ask_the_digger] if way in CALLS else []
+        tools = [FunctionTool.from_defaults(look_up_order, callback=is_no_answer) if CALLS[way] == "look_up_order"
+                 else ask_the_digger] if way in CALLS else []
         support = agent("support", ANSWERED, tools, calls=CALLS.get(way), down=way == MODEL_DOWN)
 
         async def turn() -> str:
@@ -510,6 +524,16 @@ def test_a_run_that_answers_is_its_agents(platform, monkeypatch, framework, way)
     assert run.status.value == "success", "a failure the agent got over failed its run"
 
 
+@pytest.mark.parametrize("framework, way", [(framework, way) for framework, ways in ON_THE_WAY.items()
+                                            for way in ways if way in (TOOL_FAILS, TOOL_SAYS_SO)])
+def test_a_tool_that_failed_reads_as_failed(platform, monkeypatch, framework, way):
+    """All 105 failed calls of one agent looked fine: LangChain hands the error back as the tool's answer."""
+    FRAMEWORKS[framework](monkeypatch)(way)
+    (run,) = platform.runs_of()
+    assert {step.status.value for step in run.spans if step.span_type.value == "tool"} == {"error"}
+    assert {call.status.value for turn in run.llm_calls for call in turn.tool_calls} == {"error"}
+
+
 @pytest.mark.parametrize("framework", ON_THE_WAY)
 def test_what_a_model_asks_of_a_tool_is_a_call_and_not_its_words(platform, monkeypatch, framework):
     """Repair renames a call's inputs by their names, and a training row says what the model said."""
@@ -553,6 +577,7 @@ def test_a_run_that_does_not_answer_failed(platform, monkeypatch, framework, way
     assert why in sent.error_message
     payload = sent.model_dump(mode="json")
     assert why in json.dumps(payload) and why not in json.dumps(trace_without_text(payload))  # send_text=False
+    assert not [call for turn in sent.llm_calls for call in turn.tool_calls if call.status.value != "error"]
 
 
 # ── no framework: one call of a provider's own client ───────────────────────────────────────────────

@@ -236,7 +236,7 @@ def _node_name(ctx: Ctx) -> str:
     return re.sub(r"\W", "_", ctx.agent_name)
 
 
-def _agent(ctx: Ctx, *, configs: Optional[Dict[str, Any]] = None) -> Any:
+def _agent(ctx: Ctx, *, configs: Optional[Dict[str, Any]] = None, tool_fails: bool = False) -> Any:
     """This agent's ``agent_config()`` instruction and tools on the developer's own
     ``LlmAgent``. ``configs`` shares one config per agent name, as a module-level
     one would be."""
@@ -251,6 +251,8 @@ def _agent(ctx: Ctx, *, configs: Optional[Dict[str, Any]] = None) -> Any:
 
     def lookup(query: str) -> dict:
         """Look a value up for the conformance run."""
+        if tool_fails:
+            return {"status": "error", "error_message": tool_result(ctx, query)}
         return {"result": tool_result(ctx, query)}
 
     lookup.__name__ = ctx.tool_name
@@ -501,6 +503,15 @@ def _streaming_shape(ctxs: Sequence[Ctx]) -> Any:
     return out
 
 
+def _tool_says_it_failed(ctxs: Sequence[Ctx]) -> Any:
+    """A tool that returns ``{"status": "error", "error_message": ...}``, as ADK's docs have it."""
+    out = []
+    for ctx in ctxs:
+        _HANDLER.register(ctx)
+        out.append(asyncio.run(_drive(ctx, _runner(ctx, _agent(ctx, tool_fails=True)))))
+    return out
+
+
 DRIVER = Driver(
     name="adk",
     covers=frozenset({"google-adk"}),
@@ -534,6 +545,12 @@ DRIVER = Driver(
             doc="runner.run_async(..., run_config=RunConfig(streaming_mode=StreamingMode.SSE))",
             run=_streaming_shape,
             routed=True,
+        ),
+        Shape(
+            name="tool_says_it_failed",
+            doc='a tool that returns {"status": "error", "error_message": ...}',
+            run=_tool_says_it_failed,
+            tool_fails=True,
         ),
     ),
     capabilities=Capabilities(

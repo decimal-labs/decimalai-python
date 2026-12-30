@@ -1624,6 +1624,19 @@ def _tool_output_text(output: Any) -> str:
     return str(content)
 
 
+def _handed_back_an_error(output: Any, tool_call_id: Optional[str]) -> bool:
+    """Whether a tool that returned told the model it failed: ``status="error"`` on the message that answers
+    this call. LangChain writes it for a ``ToolException`` with ``handle_tool_error``, and a tool can itself,
+    in a LangGraph ``Command`` too. A ``Command`` can carry a whole conversation: only this call's answer counts."""
+    if getattr(output, "type", None) == "tool":
+        return getattr(output, "status", None) == "error"
+    update = getattr(output, "update", None)
+    said = output if isinstance(output, list) else update.get("messages") if isinstance(update, dict) else None
+    return tool_call_id is not None and any(
+        getattr(message, "tool_call_id", None) == tool_call_id and getattr(message, "status", None) == "error"
+        for message in (said if isinstance(said, list) else [said]))
+
+
 @_bind_current_run_fields
 class CallbackHandler(_CallbackBase):
     """LangChain/LangGraph callback handler that captures traces for DecimalAI.
@@ -2691,15 +2704,17 @@ class CallbackHandler(_CallbackBase):
             return
         if state.skill_reads:
             self._observe_skill_read_end(state, tool_id, output)
+        failed = tool_id is not None and _handed_back_an_error(output, state.tool_call_ids.get(tool_id))
+        status = Status.ERROR if failed else Status.SUCCESS
         if tool_id and tool_id in state.spans:
             span = state.spans[tool_id]
-            span.status = Status.SUCCESS
+            span.status = status
             span.ended_at = datetime.now(timezone.utc)
             span.output_preview = _tool_output_text(output)[:200]
 
         if tool_id and tool_id in state.tool_calls:
             tc = state.tool_calls[tool_id]
-            tc.status = Status.SUCCESS
+            tc.status = status
             tc.result = _tool_output_text(output)[:1000]
 
         self._close_if_leaf_root(state, tool_id)

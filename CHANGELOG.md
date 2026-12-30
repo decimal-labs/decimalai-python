@@ -96,6 +96,10 @@ and patch releases are fixes.
   the OpenAI Agents SDK, Google ADK, LlamaIndex, Pydantic AI, CrewAI, the Claude Agent SDK), which is on the run already,
   it adds nothing and says so once. On Pydantic AI the tool was on the run twice; on CrewAI and the Claude Agent SDK the
   model was told that the tool had broken. Called where no run is open, it raises as before.
+- A tool that fails and hands its error to the model, instead of raising it, shows as failed on the run. It read as a
+  success, so a tool that broke on every call looked fine. That covers `handle_tool_error` and `ToolMessage(status="error")`
+  in LangChain, `{"status": "error", "error_message": …}` and `{"error": …}` in Google ADK, `function_tool(timeout=…)` in
+  the OpenAI Agents SDK, and any failed tool of a LlamaIndex agent. The run itself is still a success when it answered.
 - Pydantic AI on Claude: a run's full timeline showed each model call twice, one inside the other. It shows it once.
   The number of calls, the tokens and the cost were right already.
 
