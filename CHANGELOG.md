@@ -75,7 +75,8 @@ and patch releases are fixes.
   and whether it failed, read from the loop's next request, so there is nothing to add to your code. OpenAI and
   Gemini have no field for a failure: a result that starts with `Error:`, an exception's name or `{"error": …}` counts as one.
 - A long conversation keeps its question, its answer, its tokens and its cost. OpenTelemetry drops what doesn't fit in
-  128 fields of a model call, and a loop of ten tool calls on Claude was enough to lose the end of it.
+  128 fields of a model call, and a loop of ten tool calls on Claude was enough to lose the end of it. If your
+  program sets up OpenTelemetry itself, that limit is yours: set `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT=10000` to raise it.
 - A run too large for DecimalAI to take, such as a loop of a hundred tool calls with long results, is stored without
   the input of its oldest model calls, and a line says so. The whole run was refused, and lost.
 - `decimalai.log_tool_call()` works inside the run of an agent you write as a loop on OpenAI's, Anthropic's or
