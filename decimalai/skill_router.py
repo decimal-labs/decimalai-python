@@ -34,7 +34,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from . import _evaluation
+from . import _evaluation, _run_line
 
 logger = logging.getLogger("decimalai.skill_router")
 
@@ -2361,6 +2361,7 @@ class SkillRouter:
             # stored last. See the comment at that call site.
             _body_hash_tls.value = content_hash
             _body_hash_tls.identity = _served_version_identity(result)
+            _run_line.note_version(skill_name, content_hash, result.get("version"))
             with self._rail_lock:
                 self._loaded_hashes[skill_name] = content_hash
         return body

@@ -477,6 +477,7 @@ def _open_prompt(agent_name: str, fallback: Optional[str],
     running without its prompt and skills. With a key, it stands in for DecimalAI
     when DecimalAI can't be reached (`read_prompt`).
     """
+    from . import _config, _run_line
     from . import _keyless as keyless
     from ._client import AgentNotFoundError
     from ._config import _disabled_by_init, _keyless
@@ -494,6 +495,7 @@ def _open_prompt(agent_name: str, fallback: Optional[str],
         keyless.announce(prompt.agent_name)
         return prompt
     _ensure_initialized()
+    _run_line.learn_workspace(_config._client)
     created = False
     try:
         prompt = read_prompt(agent_name, fallback=fallback, **copy_kwargs)

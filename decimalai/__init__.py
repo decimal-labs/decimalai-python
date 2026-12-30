@@ -425,6 +425,7 @@ def _verify_backend_at_init(
     import urllib.request
 
     from . import _config as _cfg
+    from . import _run_line
     from ._config import DecimalConfigError, sdk_user_agent
 
     url = f"{base_url.rstrip('/')}/api/v1/auth/verify"
@@ -456,6 +457,7 @@ def _verify_backend_at_init(
                 _cfg._config.backend_require_manifest_on_ingest = bool(
                     body.get("require_manifest_on_ingest", False)
                 )
+            _run_line.note_workspace(api_key, body.get("workspace_id"))
             logger.debug(
                 "decimalai.init: verify ok (scope=%s, strict_mode=%s)",
                 body.get("scope"),

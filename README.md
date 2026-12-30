@@ -48,6 +48,8 @@ print(Runner.run_sync(agent, question).final_output)
 
 Set `OPENAI_API_KEY` and run it. Without the skill, a model guesses a command that doesn't exist. LangChain, Pydantic AI, Google ADK, the Claude Agent SDK, and the OpenAI, Anthropic and Gemini SDKs have the same `agent_config()`: see [Quick Start](https://github.com/decimal-labs/decimalai-python#quick-start), or the [Quickstart](https://docs.decimal.ai/quickstart) for Claude Code, Cursor and each framework step by step.
 
+When a run in your terminal opens a skill, a last line says so: `my-agent used playwright-cli v6`. With an API key, it links to the run. `DECIMALAI_RUN_LINE=0` turns it off.
+
 ### What an account adds
 
 | You have | You can |

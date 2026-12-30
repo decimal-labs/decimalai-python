@@ -6,6 +6,13 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Added
+
+- A run in your terminal that opened a skill now ends with a line that says so. With an API key it links to the run:
+  "my-agent used playwright-cli v6. See the run: …". Without one it links to the sign-up page, and comes when the next
+  run starts or the program ends. The first run a program sends gets its link even if it used no skill. The line goes
+  to stderr, and only on a terminal: not in CI, a notebook or pytest. `DECIMALAI_RUN_LINE=0` turns it off.
+
 ### Changed
 
 - When a streamed OpenAI call ends without token counts, its run shows no tokens and no cost. The library now says so,

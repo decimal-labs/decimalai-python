@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
-from . import _authored
+from . import _authored, _run_line
 
 logger = logging.getLogger("decimalai")
 
@@ -315,6 +315,7 @@ class KeylessSkillRouter:
             _last_offered_names_ctx,
         )
 
+        _run_line.run_started(scope)
         local = project_skills(self._project())
         offers = list(local.values())
         menu = render_menu(offers)
@@ -397,6 +398,7 @@ class KeylessSkillRouter:
         if scope is not None:
             with self._rail_lock:
                 self._loads.setdefault(scope, set()).add(name)
+        _run_line.skill_opened(scope, agent_name, name, offer.version, self.base_url)
         return f"## Skill: {name}\n\n{body}"
 
     def named_skill_texts(self, names: Sequence[str], *, agent_name: Optional[str] = None,
