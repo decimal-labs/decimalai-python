@@ -274,6 +274,42 @@ def _outgoing_trace(payload: Any, trace: Any = None) -> Any:
     return trace_without_text(payload)
 
 
+#: The platform refuses a request over 25 MB, and with it the whole run.
+_LARGEST_TRACE_BYTES = 20 * 1024 * 1024
+
+
+def _that_fits(payload: Any) -> Any:
+    """A trace payload without its oldest model calls' inputs, when it is too large to be taken.
+
+    Every call carries the conversation so far, so a long tool loop's run grows with the square of its
+    length. The first call's input (what was asked) and the last one's (all that was said) stay.
+    """
+    calls = payload.get("llm_calls") if isinstance(payload, dict) else None
+    if not isinstance(calls, list) or len(calls) < 3:
+        return payload
+
+    def size(value: Any) -> int:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8", "replace"))
+
+    over = size(payload) - _LARGEST_TRACE_BYTES
+    if over <= 0:
+        return payload
+    kept, left_out = list(calls), 0
+    for i in range(1, len(calls) - 1):
+        if over <= 0:
+            break
+        if isinstance(calls[i], dict) and calls[i].get("rendered_input"):
+            over -= size(calls[i]["rendered_input"])
+            kept[i] = {**calls[i], "rendered_input": None}
+            left_out += 1
+    if left_out:
+        logger.warning(
+            "decimalai: the run of %r is too large to send whole, so it is stored without the input of "
+            "%d of its %d model calls. The first and the last are whole.",
+            payload.get("agent_name"), left_out, len(calls))
+    return {**payload, "llm_calls": kept}
+
+
 def _outgoing_manifest(payload: Any) -> Any:
     """A manifest payload as it is sent: prompts keep their hash, not their text, under
     ``init(send_text=False)``."""
@@ -849,6 +885,7 @@ class DecimalAIClient:
             return skipped
         payload = _outgoing_trace(_with_skill_identity(
             _scrub_surrogates(trace.model_dump(mode="json")), _skill_index()), trace)
+        payload = _that_fits(payload)
         try:
             from .evidence import observe_trace
             observe_trace(self, trace)

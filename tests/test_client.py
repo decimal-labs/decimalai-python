@@ -234,3 +234,37 @@ class TestRepair:
             client.get_repair_batch("b1")
         mock_req.assert_called_once_with("GET", "/api/v1/repair/b1", timeout=ANY)
         client.close()
+
+
+class TestARunTooLargeToTake:
+    """The platform refuses a request over 25 MB. A tool loop of a hundred long results was one, and was lost."""
+
+    def _sent(self, monkeypatch, calls):
+        import decimalai._client as _client
+
+        monkeypatch.setattr(_client, "_LARGEST_TRACE_BYTES", 20_000)
+        client = DecimalAIClient(api_key="dai_sk_test", base_url="http://localhost:8000")
+        run = RunTrace(agent_name="support")
+        for n in range(1, calls + 1):
+            said = [{"role": "user", "content": f"{i}: " + "é" * 500} for i in range(n)]
+            run.llm_calls.append(LlmCallRecord(
+                span_id=uuid4(), model_name="m", rendered_input=said, output={"content": f"answer {n}"}))
+        with patch.object(client, "_request_with_retry") as post:
+            post.return_value.json.return_value = {}
+            client.ingest_trace(run)
+        return run, post.call_args.kwargs["json"]
+
+    def test_leaves_out_the_oldest_inputs(self, monkeypatch, caplog):
+        run, sent = self._sent(monkeypatch, 10)
+        assert len(json.dumps(sent, ensure_ascii=False).encode()) <= 20_000
+        inputs = [len(call["rendered_input"] or []) for call in sent["llm_calls"]]
+        assert (inputs[0], inputs[-1]) == (1, 10)
+        assert inputs[1] == 0 and inputs == [1] + [0] * (inputs.count(0)) + inputs[1 + inputs.count(0):]
+        assert [call["output"]["content"] for call in sent["llm_calls"]] == [f"answer {n}" for n in range(1, 11)]
+        assert f"without the input of {inputs.count(0)} of its 10 model calls" in caplog.text
+        assert all(call.rendered_input for call in run.llm_calls), "the program's own record is left alone"
+
+    def test_a_run_that_fits_is_sent_whole(self, monkeypatch, caplog):
+        _, sent = self._sent(monkeypatch, 4)
+        assert [len(call["rendered_input"]) for call in sent["llm_calls"]] == [1, 2, 3, 4]
+        assert "too large" not in caplog.text
