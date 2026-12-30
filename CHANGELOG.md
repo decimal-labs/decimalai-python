@@ -16,6 +16,8 @@ and patch releases are fixes.
   `on_trace=` to `instrument()` for the OpenAI Agents SDK, LlamaIndex, the Claude Agent SDK or `decimalai.otel`. It gets
   a copy of each finished run, as it already did elsewhere: `decimalai.eval(run.id, score=1.0, name="solved")`.
   A run made there inside `decimalai.start_trace()` is now filed as part of that one, as in the other integrations.
+- `decimalai.evaluate(..., max_turns=30)` gives each case of an OpenAI Agents SDK agent that many turns. It was always
+  the SDK's 10, so a case that needed more ended as an error.
 
 ### Changed
 

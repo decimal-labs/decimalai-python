@@ -338,7 +338,7 @@ class _Target:
     error_of: Callable[[Any], Optional[str]] = lambda trace: None
 
 
-def _target(agent: Any, run: Optional[Callable[..., Any]] = None) -> _Target:
+def _target(agent: Any, run: Optional[Callable[..., Any]] = None, max_turns: Optional[int] = None) -> _Target:
     """How to run ``agent``'s cases, or a TypeError saying what fits."""
     module = type(agent).__module__ or ""
     if module == "agents" or module.startswith("agents."):
@@ -348,7 +348,7 @@ def _target(agent: Any, run: Optional[Callable[..., Any]] = None) -> _Target:
                 "without run=")
         from ..openai_agents import _evaluation_target, _submit_trace
 
-        config, run_case = _evaluation_target(agent)
+        config, run_case = _evaluation_target(agent, max_turns)
         return _Target(
             config=config, run_case=run_case, submit=_submit_trace,
             no_trace=("the run sent no trace, so it could not be checked: OpenAI Agents tracing is off "
@@ -357,6 +357,10 @@ def _target(agent: Any, run: Optional[Callable[..., Any]] = None) -> _Target:
 
     if isinstance(agent, ClaudeAgentConfig):
         from .._claude_agent_config import _evaluation_target as claude_target
+
+        if max_turns is not None:
+            raise TypeError("max_turns= is Runner.run(max_turns=...) for an OpenAI Agents SDK Agent; with run=, "
+                            "your function sets ClaudeAgentOptions(max_turns=...) itself")
 
         return claude_target(agent, run)
     raise TypeError(
@@ -387,11 +391,14 @@ async def evaluate_async(
     label: Optional[str] = None,
     concurrency: int = 4,
     run: Optional[Callable[..., Any]] = None,
+    max_turns: Optional[int] = None,
 ) -> EvalReport:
     """:func:`evaluate` for code already on an event loop (a notebook, an async app)."""
     from .._evaluation import EvaluationNotApplied, Override, Trial, block, trace_url
 
-    target = _target(agent, run)
+    if max_turns is not None and (not isinstance(max_turns, int) or max_turns < 1):
+        raise ValueError("max_turns takes a whole number of turns, 1 or more")
+    target = _target(agent, run, max_turns)
     if run is not None and context is not None:
         raise TypeError("context= is Runner.run(context=...) for an OpenAI Agents SDK Agent; with run=, "
                         "your function passes any variables to support.run() itself")
@@ -542,6 +549,7 @@ def evaluate(
     label: Optional[str] = None,
     concurrency: int = 4,
     run: Optional[Callable[..., Any]] = None,
+    max_turns: Optional[int] = None,
 ) -> EvalReport:
     """Run each case through ``agent``, check each run, and report.
 
@@ -581,6 +589,9 @@ def evaluate(
         run: For a Claude Agent SDK agent: your function that answers one case's ``input``
             (``async def`` or not). Each case calls it once; the one ``support.run()`` it opens
             is the run that is checked, and what it returns is the answer.
+        max_turns: How many times a case may go back to the model before it counts as an error:
+            ``Runner.run(max_turns=...)``, for an agent that needs more than the SDK's own limit
+            of 10. OpenAI Agents SDK only.
 
     Returns:
         An :class:`~decimalai.evals.EvalReport`; ``print()`` it, or ``.compare(other)``.
@@ -601,5 +612,5 @@ def evaluate(
                            "app): use `await decimalai.evaluate_async(...)` there")
     return _default_loop().run_until_complete(evaluate_async(
         agent, cases, evals, prompt_version=prompt_version, exclude_skills=exclude_skills,
-        context=context, label=label, concurrency=concurrency, run=run,
+        context=context, label=label, concurrency=concurrency, run=run, max_turns=max_turns,
     ))

@@ -340,6 +340,8 @@ def test_evaluate_says_what_a_claude_agent_needs(platform):
         decimalai.evaluate(support, CASES, evals=CHECKS, run="answer")
     with pytest.raises(TypeError, match="context= is Runner.run"):
         decimalai.evaluate(support, CASES, evals=CHECKS, run=answer, context=lambda case: {})
+    with pytest.raises(TypeError, match=r"your function sets ClaudeAgentOptions\(max_turns"):
+        decimalai.evaluate(support, CASES, evals=CHECKS, run=answer, max_turns=30)
     with pytest.raises(TypeError, match="or a decimalai.claude_agent_sdk.agent_config"):
         decimalai.evaluate(object(), CASES, evals=CHECKS)
     assert platform.sdk.calls == []

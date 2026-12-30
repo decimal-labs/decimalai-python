@@ -510,6 +510,31 @@ def test_evaluate_refuses_what_it_cannot_run(evaldecimal):
     assert asyncio.run(inside_a_loop()).cases[0].error is None
 
 
+class Reads(CaseModel):
+    """Asks for one more order until it has read twelve, as a long review does."""
+
+    async def get_response(self, system_instructions, input, *args, **kwargs):
+        read = sum((item.get("type") if isinstance(item, dict) else item.type) == "function_call_output"
+                   for item in input if not isinstance(item, str))
+        if read == 12:
+            return await super().get_response(system_instructions, "Hi there", *args, **kwargs)
+        return ModelResponse(output=[ResponseFunctionToolCall(
+            id=f"fc{read}", type="function_call", call_id=f"call{read}", name="lookup_order",
+            arguments=json.dumps({"order_id": f"ORD-{read}"}))], usage=Usage(), response_id=None)
+
+
+def test_a_case_gets_the_turns_it_is_given(evaldecimal):
+    """A long review stopped at the SDK's own 10 turns, and evaluate() had no way to give it more."""
+    agent, _support = _agent(Reads())
+    (short,) = decimalai.evaluate(agent, CASES[2:], evals=CHECKS).cases
+    assert short.error == "MaxTurnsExceeded: Max turns (10) exceeded"
+    (long,) = decimalai.evaluate(agent, CASES[2:], evals=CHECKS, max_turns=13).cases
+    assert (long.error, long.output) == (None, "Your order is on its way.")
+    for wrong in (0, "13"):
+        with pytest.raises(ValueError, match="max_turns takes a whole number"):
+            decimalai.evaluate(agent, CASES, evals=CHECKS, max_turns=wrong)
+
+
 def test_an_override_block_hands_back_its_runs_trace(evaldecimal):
     agent, support = _agent()
     with support.override(prompt_version=1) as trial:

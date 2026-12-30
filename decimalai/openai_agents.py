@@ -2011,8 +2011,10 @@ def agent_config(
     return config
 
 
-def _evaluation_target(agent: Any) -> Tuple[OpenAIAgentConfig, Any]:
+def _evaluation_target(agent: Any, max_turns: Optional[int] = None) -> Tuple[OpenAIAgentConfig, Any]:
     """For :func:`decimalai.evaluate`: the ``agent_config()`` behind ``agent``, and how to run one case.
+
+    ``max_turns`` is ``Runner.run``'s; None leaves it the SDK's own default.
 
     Found from the agent's ``load_skill`` tool or its instructions. Refuses an agent inside an
     open ``agents.trace()``: its runs would end as part of that trace, not as one trace a case.
@@ -2036,8 +2038,10 @@ def _evaluation_target(agent: Any) -> Tuple[OpenAIAgentConfig, Any]:
         raise RuntimeError("evaluate() can't run inside an open agents.trace(): each case is its own trace")
     _ensure_tracing()
 
+    limit = {} if max_turns is None else {"max_turns": max_turns}
+
     async def run_case(case_input: Any, context: Any) -> Any:
-        return await Runner.run(agent, case_input, context=context,
+        return await Runner.run(agent, case_input, context=context, **limit,
                                 run_config=RunConfig(workflow_name=f"evaluate {config.name}"))
 
     return config, run_case
