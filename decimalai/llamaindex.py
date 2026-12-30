@@ -1910,6 +1910,17 @@ def _safe_preview(obj: Any, max_len: int = _PREVIEW_MAX, *, _depth: int = 0) -> 
 # ── Public API ───────────────────────────────────────────────────
 
 
+#: What ``instrument()`` installed last.
+_installed: Optional[DecimalSpanHandler] = None
+
+
+def _in_a_run() -> Optional[bool]:
+    """True when DecimalAI records the LlamaIndex step executing right now."""
+    from llama_index_instrumentation.span import active_span_id
+
+    return (_installed is not None and active_span_id.get() in _installed._spans) or None
+
+
 def instrument(agent_name: Optional[str] = None) -> "DecimalSpanHandler":
     """Install DecimalAI as a span handler for LlamaIndex.
 
@@ -1977,10 +1988,12 @@ def instrument(agent_name: Optional[str] = None) -> "DecimalSpanHandler":
 
     from ._config import default_agent_name
 
+    global _installed
     handler = DecimalSpanHandler(agent_name=default_agent_name(agent_name))
     dispatcher = get_dispatcher()
     dispatcher.add_span_handler(handler)
     _install_llm_event_handler(dispatcher, handler)
+    _installed = handler
 
     logger.info(
         "DecimalAI LlamaIndex span handler installed (agent_name=%s)",

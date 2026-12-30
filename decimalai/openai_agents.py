@@ -258,6 +258,14 @@ def _current_run_key() -> Optional[str]:
     return key
 
 
+def _in_a_run() -> Optional[bool]:
+    """True when DecimalAI records the Agents SDK run active here, False when its tracing is off."""
+    key, processor = _current_run_key(), _tracing_processor
+    if isinstance(key, _UntracedRunKey):
+        return False
+    return (processor is not None and key in processor._traces) or None
+
+
 def _default_keeps_text_out() -> bool:
     """What a run that says nothing does, by ``OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA``."""
     value = os.environ.get("OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", "true")

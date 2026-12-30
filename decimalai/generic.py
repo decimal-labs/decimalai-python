@@ -19,6 +19,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import sys
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -906,13 +907,44 @@ def _tool_step(
     )
 
 
+#: The adapters that build a run from what their framework says, and the framework's name. Each
+#: has an ``_in_a_run()``: True inside a run it records, None outside, and False inside one that
+#: the program asked not to record.
+_FRAMEWORKS = {"langchain": "LangChain", "openai_agents": "the OpenAI Agents SDK",
+               "adk": "Google ADK", "llamaindex": "LlamaIndex"}
+
+
+def _in_a_frameworks_run() -> bool:
+    """Whether a framework's run is open here, which has the framework's tools on it already.
+
+    A tool of such an agent that called :func:`log_tool_call` stopped the program.
+    """
+    from .skill_router import _once_per_process
+
+    for module, framework in _FRAMEWORKS.items():
+        adapter = sys.modules.get(f"decimalai.{module}")
+        try:
+            recorded = adapter._in_a_run() if adapter is not None else None
+        except Exception:  # a framework that moved what this reads
+            logger.debug("could not tell whether a run of %s is open", framework, exc_info=True)
+            continue
+        if recorded is None:
+            continue
+        if recorded and _once_per_process("log_tool_call_in_a_framework"):
+            logger.warning(
+                "decimalai.log_tool_call() added nothing here: %s's tools are on the run already. "
+                "You can take the call out. Said once.", framework)
+        return True
+    return False
+
+
 def log_tool_call(**kwargs: Any) -> None:
     """Log a tool call on the current active trace.
 
     Convenience function — calls ``ctx.log_tool_call()`` on the active trace, or adds the
     tool to the ``agent_config()`` run open here, which has no trace of this kind. LangChain,
-    the OpenAI Agents SDK and Google ADK record their tools themselves: inside their runs
-    this raises ``DecimalConfigError``, as it does where nothing is open.
+    the OpenAI Agents SDK, Google ADK and LlamaIndex tools are recorded already: inside one
+    this adds nothing, and says so once. Where no run is open it raises ``DecimalConfigError``.
     """
     ctx = _get_current_trace()
     if ctx is None:
@@ -921,6 +953,8 @@ def log_tool_call(**kwargs: Any) -> None:
 
         # Switched off or without a key a run has no trace, and the program is the same.
         if otel.log_tool_step(_tool_step(**kwargs)) or _disabled_by_init() or _keyless():
+            return
+        if _in_a_frameworks_run():
             return
 
         raise DecimalConfigError(

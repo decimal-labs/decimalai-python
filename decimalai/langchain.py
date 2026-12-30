@@ -631,6 +631,16 @@ def _ambient_run_scope() -> Optional[str]:
     return _call_scope_ctx.get()
 
 
+def _in_a_run() -> Optional[bool]:
+    """True when a DecimalAI handler records the LangChain run executing right now."""
+    config_var = _lc_config_var()
+    config = config_var.get() if config_var is not None else None
+    manager = config.get("callbacks") if isinstance(config, dict) else None
+    run_id = getattr(manager, "parent_run_id", None)
+    return any(isinstance(handler, CallbackHandler) and handler._state_for(run_id) is not None
+               for handler in getattr(manager, "handlers", None) or ()) or None
+
+
 try:  # pragma: no cover - exercised by every scoped-rail test
     from .skill_router import (
         register_ambient_scope_resolver as _register_scope_resolver,

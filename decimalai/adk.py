@@ -732,6 +732,11 @@ def _live_run(run_key: Optional[str]) -> Optional["_RunState"]:
         return _live_runs.get(run_key)
 
 
+def _in_a_run() -> Optional[bool]:
+    """True inside a tool of an invocation DecimalAI records."""
+    return True if _live_run(_ASKED_BY.get()) is not None else None
+
+
 def _clean_names(names: Any) -> List[str]:
     return [n for n in (names or ()) if isinstance(n, str) and n]
 
