@@ -339,6 +339,31 @@ def test_a_long_loop_keeps_its_answer_and_its_tokens(platform, loop, monkeypatch
     assert len(_tools(run)) == 40
 
 
+@pytest.mark.parametrize("raised", [False, True])
+@pytest.mark.parametrize("api", [CHAT, CLAUDE])
+def test_a_program_whose_own_provider_cuts_a_long_loop_is_told_what_to_set(
+        platform, request, monkeypatch, caplog, api, raised):  # noqa: F811
+    """Its limit is not DecimalAI's to change, and OpenTelemetry's own line names no fix."""
+    from opentelemetry.sdk.trace import SpanLimits
+
+    import decimalai.skill_router as skill_router
+
+    monkeypatch.setattr(skill_router, "_told_once", set())
+    monkeypatch.setitem(globals(), "span_limits", SpanLimits)
+    if raised:
+        monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "10000")
+    for _ in range(2):
+        loop = Loop(api, request)
+        loop.script = [[("look_up", "A1")]] * 40 + [ANSWERED]
+        loop.run()
+    said = [line for line in caplog.messages if "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT=10000" in line]
+    if raised:
+        assert not said
+        assert all(call.input_tokens == 9 for run in platform.runs_of() for call in run.llm_calls)
+    else:
+        assert len(said) == 1 and "128 fields" in said[0]
+
+
 def test_every_provider_made_here_keeps_a_long_conversation(monkeypatch):
     import opentelemetry.trace as trace_api
     from opentelemetry.sdk.trace import SpanLimits

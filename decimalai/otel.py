@@ -857,6 +857,23 @@ def span_limits() -> Any:
     return SpanLimits(max_span_attributes=SpanLimits.UNSET)
 
 
+def _say_what_a_limit_cost(spans: Sequence[Any]) -> None:
+    """A run whose steps lost fields to OpenTelemetry's limit, said once per process with the fix.
+
+    Only a provider the program made has one (:func:`span_limits`), and that provider is not
+    DecimalAI's to change. OpenTelemetry's own line says "Attributes dict is full" and no more.
+    """
+    from .skill_router import _once_per_process
+
+    cut = next((span for span in spans if getattr(span, "dropped_attributes", 0)), None)
+    if cut is not None and _once_per_process("span_attribute_limit"):
+        logger.warning(
+            "decimalai: a step of this run has more than the %d fields OpenTelemetry keeps, so tokens, tools or "
+            "the answer can be missing. Start your program with OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT=10000 (if it "
+            "passes its own SpanLimits, set max_span_attributes=10000 there). Said once.",
+            len(cut.attributes or ()))
+
+
 def instrument(
     agent_name: Optional[str] = None,
     *,
@@ -1368,6 +1385,7 @@ class DecimalSpanExporter:
         try:
             result = self._assemble_trace(group, logged)
             if result is not None:
+                _say_what_a_limit_cost(group)
                 run_trace, seen_model, seen_tools, seen_prompts = result
                 root_attrs = getattr(root, "attributes", None) or {}
                 if not run_trace.session_id:
