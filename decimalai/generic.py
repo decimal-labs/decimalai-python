@@ -910,7 +910,9 @@ def log_tool_call(**kwargs: Any) -> None:
     """Log a tool call on the current active trace.
 
     Convenience function — calls ``ctx.log_tool_call()`` on the active trace, or adds the
-    tool to the ``agent_config()`` run open here, which has no trace of this kind.
+    tool to the ``agent_config()`` run open here, which has no trace of this kind. LangChain,
+    the OpenAI Agents SDK and Google ADK record their tools themselves: inside their runs
+    this raises ``DecimalConfigError``, as it does where nothing is open.
     """
     ctx = _get_current_trace()
     if ctx is None:

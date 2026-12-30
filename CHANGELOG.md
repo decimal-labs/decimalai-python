@@ -78,7 +78,8 @@ and patch releases are fixes.
   128 fields of a model call, and a loop of ten tool calls on Claude was enough to lose the end of it.
 - A run too large for DecimalAI to take, such as a loop of a hundred tool calls with long results, is stored without
   the input of its oldest model calls, and a line says so. The whole run was refused, and lost.
-- `decimalai.log_tool_call()` works inside a run of `agent_config()`. It stopped the program with "No active trace".
+- `decimalai.log_tool_call()` works inside the run of an agent you write as a loop on OpenAI's, Anthropic's or
+  Gemini's client. It stopped the program with "No active trace".
 - Pydantic AI on Claude: a run's full timeline showed each model call twice, one inside the other. It shows it once.
   The number of calls, the tokens and the cost were right already.
 
