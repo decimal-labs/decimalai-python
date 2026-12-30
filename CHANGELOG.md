@@ -52,6 +52,9 @@ and patch releases are fixes.
   blamed the disk, after the download.
 - A skill listed in `.decimal/skills.toml` whose files are missing is named at each run without an API key, with the
   command that restores it. The agent ran without the skill and said nothing.
+- With an API key, in a project whose files can't be written, as in many containers, a run gave its agent the project's
+  skills and then printed a Python traceback. It now prints one line: what the agent got, and what to do so that
+  the next start doesn't copy it again.
 - `decimalai skills pull` prints the address of the skill's page. For a skill named `owner/name` it printed one that
   doesn't exist.
 - CrewAI on an OpenAI model: since 0.32.0 each run showed a model call that never happened. It was CrewAI's free check

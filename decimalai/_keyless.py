@@ -1190,9 +1190,15 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
     assigned_all = {a: _record_of(project, usable, a) for a in agents}
     assigned_all[agent_name] = done
     kept = {key: identity.get(key) or usable.get(key) for key in ("org_id", "org_slug", "workspace_id")}
-    changed = _write_link(project, url=url, identity=kept, agents=[*agents, agent_name],
-                          assigned=assigned_all, uploaded={**_uploaded(usable), **uploaded},
-                          files_only=files)
+    try:
+        changed = _write_link(project, url=url, identity=kept, agents=[*agents, agent_name],
+                              assigned=assigned_all, uploaded={**_uploaded(usable), **uploaded},
+                              files_only=files)
+        said_created = created and changed
+    except OSError:  # read-only files, as in many containers
+        logger.debug("keyless: could not write %s", link_path(project), exc_info=True)
+        changed = False
+        said_created = _say_not_recorded(project, agent_name, labels, created=created)
     if changed:
         did = (["created it there"] if created else []) + ([f"copied {', '.join(labels)} onto it"] if labels else [])
         copied = f"{' and '.join(did)}. " if did else ""
@@ -1203,7 +1209,20 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
              f"Wrote {project.rel(link_path(project))}: commit it.")
     _say_edited(project, agent_name, wanted)
     _say_failed(agent_name, failed)
-    return created and changed
+    return said_created
+
+
+def _say_not_recorded(project: Any, agent_name: str, copied: Sequence[str], *, created: bool) -> bool:
+    """The agent got the project's skills, so this run has them, but the link file that records it
+    can't be written: what that means for the next start. Returns whether it said ``created``."""
+    if not copied or not _once("not recorded", str(project.directory), agent_name):
+        return False
+    lead = (f"created agent {agent_name!r} in your DecimalAI workspace and copied {', '.join(copied)} onto it"
+            if created else f"copied {', '.join(copied)} onto agent {agent_name!r} in your DecimalAI workspace")
+    _say(f"{lead}. {project.rel(project.state_dir)} can't be written here to note that, so each start does it "
+         "again, even after you change the agent's skills in the dashboard. Run your program once where the "
+         f"project's files can be written, and commit {project.rel(link_path(project))}.")
+    return created
 
 
 def _left_out(agent_name: str, names: Sequence[str]) -> str:

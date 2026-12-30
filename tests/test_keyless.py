@@ -25,6 +25,7 @@ goes through the HTTP client it uses against the platform.
 
 from __future__ import annotations
 
+import os
 import shutil
 import socket
 import urllib.parse
@@ -702,6 +703,52 @@ def test_a_platform_that_does_not_answer_connects_nothing_and_the_next_run_tries
     workspace.verify_error = None
     decimalai.agent_config("order-support")
     assert (world.project / ".decimal/link.toml").exists() and len(workspace.assigned) == 1
+
+
+@pytest.fixture
+def read_only(world):
+    """Call it to take the project's files' write permission away, as a container may."""
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        pytest.skip("permissions don't stop this user")
+
+    def every(mode: int) -> None:
+        for folder in (".decimal", ".agents"):
+            for root, _, _ in os.walk(world.project / folder):
+                os.chmod(root, mode)
+        os.chmod(world.project, mode)
+
+    yield lambda: every(0o555)
+    every(0o755)
+
+
+@pytest.mark.parametrize("agents", [(), ("order-support",)])
+def test_where_the_files_are_read_only_the_agent_gets_the_skills_and_one_line_says_so(
+        world, monkeypatch, capsys, caplog, read_only, agents):
+    """It printed a traceback and "could not connect this project", though the skills were on the agent."""
+    keyless_phase(world)
+    own(world)
+    capsys.readouterr()
+    workspace = Workspace(*agents)
+    with_key(monkeypatch, workspace)
+    read_only()
+    decimalai.agent_config("order-support", fallback=FALLBACK)
+    assert (len(workspace.assigned), len(workspace.synced)) == (1, 1), "this run has them"
+    err = capsys.readouterr().err
+    copied = "copied acme/refund-policy v2, refund-tone (uploaded) onto"
+    assert err.startswith(f"decimalai: {copied} agent 'order-support' in your DecimalAI workspace. " if agents else
+                          f"decimalai: created agent 'order-support' in your DecimalAI workspace and {copied} it. ")
+    assert ".decimal can't be written here" in err and err.endswith("and commit .decimal/link.toml.\n")
+    decimalai.agent_config("order-support", fallback=FALLBACK)
+    assert capsys.readouterr().err == "" and not caplog.records, "said once, and with no traceback"
+
+
+def test_where_the_files_are_read_only_a_new_agent_without_skills_is_only_said_to_be_new(
+        world, monkeypatch, capsys, caplog, read_only):
+    with_key(monkeypatch, Workspace())
+    read_only()
+    decimalai.agent_config("order-support", fallback=FALLBACK)
+    assert capsys.readouterr().err == "decimalai: created agent 'order-support' in your DecimalAI workspace.\n"
+    assert not caplog.records
 
 
 def test_a_link_to_another_workspace_is_left_as_it_is(world, monkeypatch, caplog):
