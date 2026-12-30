@@ -55,8 +55,8 @@ When a run in your terminal opens a skill, a last line says so: `my-agent used p
 | You have | You can |
 |---|---|
 | No account | Find skills, read their test results, add them to your project, run your agent |
-| Free account | Change the prompt and skills without redeploying, see which skills each run used, test with and without a skill |
-| Paid plan | Publish skills, more usage, more seats, longer history |
+| Free account | Change the prompt and skills without redeploying, see which skills each run used, test with and without a skill, publish your own skills |
+| Paid plan | More usage, more seats, skill analytics, longer history |
 
 Other commands that need no key:
 

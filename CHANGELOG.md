@@ -34,6 +34,7 @@ and patch releases are fixes.
   of how long the prompt is. Only calls a model answered, or failed to answer, are model calls now.
 - An OpenAI moderation check or text-to-speech request made inside a run counted as a model call too, since 0.32.0.
   Made before the answer, it became the model in the agent's version, and the run's question was stored as JSON.
+- The README said publishing a skill needs a paid plan. It is free on every plan.
 - `decimalai eval push` validates scores before creating a client, so malformed or missing scores are
   reported even without an API key.
 
