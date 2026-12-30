@@ -280,6 +280,22 @@ def test_a_tool_something_else_records_is_there_once(platform, loop, name, attri
     assert _tools(run)[0].output_preview == "look_up A1: fine"
 
 
+def test_a_tool_a_framework_saw_fail_failed(platform, chat):  # noqa: F811
+    """CrewAI tells the model "Error executing tool: …", which doesn't read as a failure by itself."""
+    from opentelemetry.trace import Status, StatusCode
+
+    def record(tool: str, order: str, call_id: str) -> None:
+        with chat.watched_by.get_tracer("a.framework").start_as_current_span(
+                tool, attributes={"openinference.span.kind": "TOOL"}) as step:
+            if tool == "carrier":
+                step.set_status(Status(StatusCode.ERROR, "the van broke down"))
+
+    chat.ran = record
+    chat.run()
+    (run,) = platform.runs_of()
+    assert [asked[2] for asked in _asked_for(run)] == ["success", "error", "error"]
+
+
 def test_a_tool_the_program_logs_is_there_once_with_the_time_it_says(platform, loop):  # noqa: F811
     def log(tool: str, order: str, call_id: str) -> None:
         if tool == "carrier":

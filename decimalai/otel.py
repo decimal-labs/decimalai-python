@@ -1965,6 +1965,9 @@ class DecimalSpanExporter:
                 # The Anthropic SDK's own tool runner records that a tool ran, and nothing it said.
                 step.input_preview = step.input_preview or given
                 step.output_preview = step.output_preview or call.text[:200] or None
+                if step.status == Status.ERROR:
+                    # The framework saw it fail. How its words read ("Error executing tool: …") is a guess.
+                    call.record.status = Status.ERROR
                 continue
             if call.record.tool_name in OWN_TOOLS:
                 continue  # the run says which skills it loaded
