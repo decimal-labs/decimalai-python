@@ -423,7 +423,7 @@ def _is_availability_failure(exc: BaseException) -> bool:
     "the platform answered, and the answer was no"."""
     import httpx
 
-    from ._client import _EDGE_RETRYABLE_STATUSES, DecimalRateLimitError
+    from ._client import DecimalRateLimitError
 
     # A 429 is a server without room for the request, which used to be waited out for up to 30 s.
     if isinstance(exc, (httpx.TransportError, httpx.TimeoutException, DecimalRateLimitError)):
@@ -431,7 +431,8 @@ def _is_availability_failure(exc: BaseException) -> bool:
     status = getattr(getattr(exc, "response", None), "status_code", None)
     if status is None:
         status = getattr(exc, "status_code", None)
-    return status in (500, 502, 503, 504) or status in _EDGE_RETRYABLE_STATUSES
+    # 520 to 530 are the edge's own, for a server it can't reach (521 is "the server is down").
+    return status in (500, 502, 503, 504) or (isinstance(status, int) and 520 <= status <= 530)
 
 
 # ── what decimalai.agent_config() returns ──────────────────────────────────────

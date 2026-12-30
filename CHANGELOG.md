@@ -39,8 +39,8 @@ and patch releases are fixes.
   held its answer back for 35 seconds, or 95 with LangChain and `@decimalai.trace`. Now an agent with a prompt to go on
   with (a saved copy or your `fallback=`) waits 5 seconds to start. After that a run waits only now and then, for up to
   5 seconds, to see whether DecimalAI is back. On a slow connection runs are still sent, in the background.
-- An agent whose saved prompt can't be read because DecimalAI is overloaded (HTTP 429) uses its saved copy or
-  `fallback=`, as it does for any other outage. It stopped.
+- An agent whose saved prompt can't be read because DecimalAI is overloaded (HTTP 429) or down behind Cloudflare
+  (HTTP 521 and the like) uses its saved copy or `fallback=`, as it does for any other outage. It stopped.
 - `decimalai skills add` for a skill you wrote now writes the lock file too. `sandbox_skills()`, `deepagents.skills()`
   and the other loaders stopped with `SkillsNotInstalledError` until you ran `decimalai skills install`.
 - `decimalai skills add` checks that it can write to `.agents` before it downloads anything. When a coding tool's

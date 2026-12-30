@@ -137,6 +137,20 @@ def test_the_saved_copy_comes_before_the_fallback(server, client):
     assert took < 2 * LIMIT
 
 
+@pytest.mark.parametrize("status", [429, 500, 503, 520, 521, 525, 530])
+def test_an_answer_that_says_it_is_down_is_an_outage(server, client, monkeypatch, status):
+    """521 is Cloudflare's "the server is down". It stopped an agent that had a fallback."""
+    monkeypatch.setattr(server, "answer", lambda *a: (status, {"detail": "down"}))
+    assert read_prompt("reader", fallback="The code's.").system_prompt == "The code's."
+
+
+@pytest.mark.parametrize("status", [401, 403, 422])
+def test_an_answer_that_says_no_is_not(server, client, monkeypatch, status):
+    monkeypatch.setattr(server, "answer", lambda *a: (status, {"detail": "no"}))
+    with pytest.raises(Exception):
+        read_prompt("reader", fallback="The code's.")
+
+
 def test_a_slow_answer_is_used(server, client):
     server.delay = LIMIT / 2
     assert read_prompt("reader", fallback="The code's.").system_prompt == "Saved."
