@@ -750,23 +750,18 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
     wrote has changed since its upload. ``router`` is the SkillRouter to copy with, or a
     callable returning it, called only when there is something to copy. Only in a git
     checkout, the one place the file can be committed (a container built from the
-    repository carries the committed file); elsewhere the run that creates the agent says
-    that its skills stayed behind. Not in a pull request's step (``manifest_only``): it has
-    the files of a change nobody has merged, and the agent it names is live. Never raises: a
-    copy that fails is said, and the agent runs either way.
+    repository carries the committed file); elsewhere each start says which of the project's
+    skills the agent does not have (`_say_not_given`). Not in a pull request's step
+    (``manifest_only``): it has the files of a change nobody has merged, and the agent it
+    names is live. Never raises: a copy that fails is said, and the agent runs either way.
     """
     from ._config import _is_manifest_only
     from .skillpkg.project import Project
 
     try:
         project = Project.find()
-        top = project.directory
-        if not any(os.path.lexists(d / ".git") for d in (top, *top.parents)):
-            if created and (_wanted(project) or _own(project)):
-                _say(f"agent {agent_name!r} was not given the skills {project.rel(project.manifest_path)} "
-                     "lists: they are copied onto a new agent only in a git repository, where the "
-                     "record of it can be committed. Run `git init` here and start again, or add one "
-                     f"with `decimalai skills add <name> --to-agent {shlex.quote(agent_name)}`.")
+        if not in_git(project):
+            _say_not_given(project, agent_name, created=created)
             return
         if not created and not project.manifest_path.is_file():
             return
@@ -785,6 +780,85 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> None:
     except Exception:
         logger.warning("decimalai: could not connect this project for agent %r (continuing); "
                        "the next run tries again.", agent_name, exc_info=True)
+
+
+def in_git(project: Any) -> bool:
+    """Whether the project is in a git checkout, the one place its link file can be committed."""
+    top = project.directory
+    return any(os.path.lexists(d / ".git") for d in (top, *top.parents))
+
+
+def some(names: Sequence[str]) -> str:
+    """Up to three names, and how many more there are."""
+    return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+
+
+def how_to_give(names: Sequence[str], agent_name: Optional[str] = None) -> str:
+    """Outside a git checkout: why an agent on DecimalAI does not have ``names``, and what to do."""
+    skill = shlex.quote(names[0]) if len(names) == 1 else "<name>"
+    agent = shlex.quote(agent_name) if agent_name else "<agent>"
+    return ("a skill is copied onto an agent on DecimalAI only in a git repository, where the record of "
+            "it can be committed. Run `git init` here, then run your program again. Or run "
+            f"`decimalai skills add {skill} --to-agent {agent}`.")
+
+
+def left_behind(project: Any) -> List[str]:
+    """The skills this project lists that no agent on DecimalAI gets from it, because it is
+    neither in a git checkout nor connected."""
+    if in_git(project) or read_link(project) is not None:
+        return []
+    return sorted({*_wanted(project), *_own(project)})
+
+
+def _say_not_given(project: Any, agent_name: str, *, created: bool) -> None:
+    """Outside a git checkout nothing is copied onto an agent: say so, on every start, while the
+    agent lacks a skill the project lists.
+
+    Until 0.32 only the run that created the agent said it. One created before the skill was
+    added, or on the website, ran without the skill and without a word. An agent this run did
+    not create may have got it another way (``--to-agent``, the dashboard), so DecimalAI is
+    asked, once, and nothing is said when it does not answer.
+    """
+    from ._config import _is_manifest_only
+
+    link = read_link(project)
+    linked = link.get("agents") if isinstance(link, dict) else None
+    if not created and (_is_manifest_only() or (isinstance(linked, list) and agent_name in linked)):
+        return
+    files = _files_only(link)
+    # Each skill as the project names it -> the names and ids the agent would have it under.
+    listed: Dict[str, Set[str]] = {
+        name: {name, want.skill_id} for name, want in _wanted(project).items() if name not in files}
+    for folder, descriptor in _own(project).items():
+        listed[folder] = {folder, str(descriptor.get("name") or folder)}
+    if listed and not created:
+        has = _skills_of(agent_name)
+        if has is None:
+            return
+        listed = {name: known for name, known in listed.items() if not known & has}
+    missing = sorted(listed)
+    if missing and _once("not given", str(project.directory), agent_name):
+        _say(f"agent {agent_name!r} was not given the skills {project.rel(project.manifest_path)} lists "
+             f"({some(missing)}): {how_to_give(missing, agent_name)}")
+
+
+def _skills_of(agent_name: str) -> Optional[Set[str]]:
+    """The names and ids of the skills the agent has on DecimalAI, a skill it has a fork of
+    included. None when DecimalAI did not say. One short try: the agent is waiting to run."""
+    from urllib.parse import quote
+
+    from ._client import _one_attempt_per_request
+    from ._config import _get_client
+
+    try:
+        with _one_attempt_per_request():
+            rows = _get_client()._request_with_retry(
+                "GET", f"/api/v1/agents/{quote(agent_name, safe='')}/skills", timeout=3.0).json()["skills"]
+        return {str(row[key]) for row in rows
+                for key in ("skill_id", "skill_name", "source_skill_slug") if row.get(key)}
+    except Exception:
+        logger.debug("keyless: could not read the skills of agent %r", agent_name, exc_info=True)
+        return None
 
 
 @dataclass(frozen=True)

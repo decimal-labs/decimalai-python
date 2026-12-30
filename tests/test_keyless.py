@@ -388,6 +388,8 @@ class Workspace:
         self.deleted: set = set()
         #: skill name -> why the sync doesn't take it (a deleted one, since 2026-12-24)
         self.refused: dict = {}
+        #: agent -> the rows of its skills (GET .../skills), or the error that read ends in
+        self.has: dict = {}
 
     # the DecimalAIClient methods agent_config() calls
     def get_agent_prompt(self, agent_name, version=None, **kwargs):
@@ -408,6 +410,11 @@ class Workspace:
             return httpx.Response(200, request=request, json={
                 "id": self.org_id, "name": "Acme", "slug": "acme", "plan": "free",
                 "billing_email": "billing@example.invalid"})
+        if method == "GET" and url.startswith("/api/v1/agents/") and url.endswith("/skills"):
+            rows = self.has.get(url.split("/")[4], [])
+            if isinstance(rows, Exception):
+                raise rows
+            return httpx.Response(200, json={"skills": rows, "total": len(rows)}, request=request)
         assert (method, url) == ("GET", "/api/v1/auth/verify")
         self.verified += 1
         if self.verify_error is not None:
@@ -568,10 +575,81 @@ def test_outside_a_git_checkout_the_run_that_creates_the_agent_says_its_skills_s
     decimalai.agent_config("order-support")
     said = capsys.readouterr().err
     assert workspace.assigned == []
-    assert "agent 'order-support' was not given the skills .decimal/skills.toml lists" in said
-    assert "`git init`" in said and "`decimalai skills add <name> --to-agent order-support`" in said
+    assert "agent 'order-support' was not given the skills .decimal/skills.toml lists (acme/refund-policy)" in said
+    assert "Run `git init` here, then run your program again." in said
+    assert "`decimalai skills add acme/refund-policy --to-agent order-support`" in said
     decimalai.agent_config("order-support")   # the agent exists now
-    assert "was not given" not in capsys.readouterr().err
+    assert "was not given" not in capsys.readouterr().err, "once per process"
+
+
+def started_again(capsys):
+    """A new process: what this one has said is said again."""
+    keyless._reset()
+    capsys.readouterr()
+    decimalai.agent_config("order-support")
+    return capsys.readouterr().err
+
+
+def outside_git_with_an_agent(world, monkeypatch):
+    """The order an ad click takes: sign up, run the agent in a plain folder, then add a skill."""
+    (world.project / ".git").rmdir()
+    workspace = Workspace()
+    with_key(monkeypatch, workspace)
+    decimalai.agent_config("order-support")
+    assert workspace.created
+    add_without_a_key(monkeypatch, "acme/refund-policy@2")
+    return workspace
+
+
+def test_outside_a_git_checkout_every_run_says_that_the_agent_lacks_the_projects_skills(
+        world, monkeypatch, capsys):
+    """Until 0.32 only the run that created the agent said it. This agent was created before the skill was
+    added, so the skill was "added", the model guessed, and nothing said why."""
+    workspace = outside_git_with_an_agent(world, monkeypatch)
+    own(world)
+    for _start in range(2):
+        said = started_again(capsys)
+        assert ("agent 'order-support' was not given the skills .decimal/skills.toml lists "
+                "(acme/refund-policy, refund-tone)") in said
+        assert "Run `git init` here, then run your program again." in said
+        assert "`decimalai skills add <name> --to-agent order-support`" in said
+    assert workspace.assigned == [] and not (world.project / ".decimal/link.toml").exists()
+
+    (world.project / ".git").mkdir()          # what it says to do
+    said = started_again(capsys)
+    assert "connected agent 'order-support'" in said and "was not given" not in said
+    assert len(workspace.assigned) == 1 and len(workspace.synced) == 1
+
+
+def test_outside_a_git_checkout_an_agent_that_has_the_skills_is_not_said_to_lack_them(
+        world, monkeypatch, capsys):
+    """`skills add --to-agent` and the dashboard give it a skill with no record in the folder."""
+    workspace = outside_git_with_an_agent(world, monkeypatch)
+    own(world)
+    skill_id = lock_entry(world, "acme/refund-policy")["skill_id"]
+    workspace.has["order-support"] = [{"skill_id": skill_id, "skill_name": "renamed", "source_skill_slug": None}]
+    said = started_again(capsys)
+    assert "lists (refund-tone):" in said, "only the one it lacks"
+    workspace.has["order-support"].append({"skill_id": "s-2", "skill_name": "refund-tone"})
+    assert started_again(capsys) == ""
+    # A copy of its own, forked from the registry's.
+    workspace.has["order-support"][0] = {"skill_id": "s-3", "skill_name": "our-policy",
+                                         "source_skill_slug": "acme/refund-policy"}
+    assert started_again(capsys) == ""
+
+
+def test_outside_a_git_checkout_nothing_is_said_when_decimalai_does_not_say_what_the_agent_has(
+        world, monkeypatch, capsys):
+    workspace = outside_git_with_an_agent(world, monkeypatch)
+    workspace.has["order-support"] = httpx.ConnectError("refused")
+    assert started_again(capsys) == ""
+
+
+def test_a_container_of_a_connected_project_has_nothing_to_say(world, monkeypatch, capsys):
+    """It has the committed .decimal/link.toml and no .git: the agent has its skills."""
+    connected(world, monkeypatch, capsys)
+    (world.project / ".git").rmdir()
+    assert started_again(capsys) == ""
 
 
 def test_outside_a_git_checkout_a_project_without_skills_has_nothing_to_say(world, monkeypatch, capsys):
@@ -579,6 +657,7 @@ def test_outside_a_git_checkout_a_project_without_skills_has_nothing_to_say(worl
     with_key(monkeypatch, Workspace())
     decimalai.agent_config("order-support")
     assert "was not given" not in capsys.readouterr().err
+    assert started_again(capsys) == ""
 
 
 def test_a_platform_that_does_not_answer_connects_nothing_and_the_next_run_tries_again(world, monkeypatch):

@@ -10,6 +10,10 @@ and patch releases are fixes.
 
 - When a streamed OpenAI call ends without token counts, its run shows no tokens and no cost. The library now says so,
   once per process, with the fix: `stream_options={"include_usage": True}`. It said nothing.
+- With an API key and no git repository, an agent isn't given the skills you add to its folder. Only the run that
+  created the agent said so. An agent made before the skill was added, or on the website, ran without it and nothing
+  told you. Now every run says which skills the agent lacks and what to do, and stops once it has them:
+  run `git init` and then your program again, or run `decimalai skills add <name> --to-agent <agent>`.
 - `decimalai agents apply-pack` says "Writes version 4 on the agent's Versions page." and "✓ Applied the Support
   pack to order-support (version 4)", as the dashboard does now. It said "Config v4". Only the wording changed.
 
