@@ -37,6 +37,7 @@ import logging
 import os
 import shlex
 import sys
+import tempfile
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -911,13 +912,7 @@ def _say_not_given(project: Any, agent_name: str, *, created: bool) -> bool:
     linked = link.get("agents") if isinstance(link, dict) else None
     if not created and (_is_manifest_only() or (isinstance(linked, list) and agent_name in linked)):
         return False
-    files = _files_only(link)
-    # Each skill as the project names it -> the names and ids the agent would have it under.
-    listed: Dict[str, Set[str]] = {
-        name: {name, want.skill_id} for name, want in _wanted(project).items() if name not in files}
-    listed.update({name: {name} for name in _uncopied(project)[0] if name not in files})
-    for folder, descriptor in _own(project).items():
-        listed[folder] = {folder, str(descriptor.get("name") or folder)}
+    listed = _known_as(project, _files_only(link))
     if listed and not created:
         has = _skills_of(agent_name)
         if has is None:
@@ -930,6 +925,16 @@ def _say_not_given(project: Any, agent_name: str, *, created: bool) -> bool:
              else f"agent {agent_name!r} doesn't have")
     _say(f"{lacks} {some(missing)}: {how_to_give(missing, agent_name)}")
     return created
+
+
+def _known_as(project: Any, files: Set[str]) -> Dict[str, Set[str]]:
+    """Each skill the project lists for its agents -> the names and ids an agent would have it under."""
+    listed: Dict[str, Set[str]] = {
+        name: {name, want.skill_id} for name, want in _wanted(project).items() if name not in files}
+    listed.update({name: {name} for name in _uncopied(project)[0] if name not in files})
+    for folder, descriptor in _own(project).items():
+        listed[folder] = {folder, str(descriptor.get("name") or folder)}
+    return listed
 
 
 def _skills_of(agent_name: str) -> Optional[Set[str]]:
@@ -1203,6 +1208,8 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
     wanted = {name: want for name, want in every.items() if name not in files}
     left_out = sorted(name for name in every if name in files)
     own = _own(project)
+    if (wanted or own) and not created and not _can_record(project) and _has_been_given(project, agent_name, files):
+        return False
     done: Dict[str, str] = {}
     labels: List[str] = []
     failed: List[str] = []
@@ -1251,16 +1258,54 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
     return said_created
 
 
+def _can_record(project: Any) -> bool:
+    """Whether the link file can be written. Tried rather than looked up, and nothing is left behind."""
+    try:
+        folder = project.state_dir if project.state_dir.is_dir() else project.directory
+        fd, name = tempfile.mkstemp(prefix=".decimalai-", dir=folder)
+        os.close(fd)
+        os.unlink(name)
+        return True
+    except OSError:
+        return False
+
+
+def _has_been_given(project: Any, agent_name: str, files: Set[str]) -> bool:
+    """Where no link file can say so, ask DecimalAI whether an earlier start copied the skills.
+
+    An agent with one of them got them then. What it lacks now was taken off it since, or never
+    went on, and copying again would put it back and move a version set in the app: it is named
+    instead. No answer copies nothing either, and the next start asks again.
+    """
+    has = _skills_of(agent_name)
+    if has is None:
+        logger.warning("decimalai: DecimalAI didn't say which skills agent %r has, so this start copied none of "
+                       "the project's onto it. The next one asks again.", agent_name)
+        return True
+    listed = _known_as(project, files)
+    missing = sorted(name for name, known in listed.items() if not known & has)
+    if len(missing) == len(listed):
+        return False
+    if missing and _once("missing", agent_name, *missing):
+        skill = shlex.quote(missing[0]) if len(missing) == 1 else "<name>"
+        _say(f"agent {agent_name!r} doesn't have {some(missing)}, which {project.rel(project.manifest_path)} lists. "
+             f"Its skills live on DecimalAI: to add one, use the dashboard or run `decimalai skills add {skill} "
+             f"--to-agent {shlex.quote(agent_name)}`.")
+    _say_too_long(project, set(listed) - set(missing))
+    return True
+
+
 def _say_not_recorded(project: Any, agent_name: str, copied: Sequence[str], *, created: bool) -> bool:
     """The agent got the project's skills, so this run has them, but the link file that records it
-    can't be written: what that means for the next start. Returns whether it said ``created``."""
+    can't be written: what that means later. Returns whether it said ``created``."""
     if not copied or not _once("not recorded", str(project.directory), agent_name):
         return False
     lead = (f"created agent {agent_name!r} in your DecimalAI workspace and copied {', '.join(copied)} onto it"
             if created else f"copied {', '.join(copied)} onto agent {agent_name!r} in your DecimalAI workspace")
-    _say(f"{lead}. {project.rel(project.state_dir)} can't be written here, so the next start does this again, even "
-         "if you change the agent's skills in the dashboard. To do it only once, run your program where the "
-         f"project's files can be written, and commit {project.rel(link_path(project))}.")
+    _say(f"{lead}. From now on its skills live on DecimalAI: change them in the dashboard or with `decimalai skills "
+         f"add`. {project.rel(project.state_dir)} can't be written here, so nothing in the project records this: if "
+         "you take all of these skills off the agent, the next start copies them again. To record it, run your "
+         f"program where the project's files can be written, and commit {project.rel(link_path(project))}.")
     return created
 
 

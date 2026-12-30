@@ -737,9 +737,46 @@ def test_where_the_files_are_read_only_the_agent_gets_the_skills_and_one_line_sa
     copied = "copied acme/refund-policy v2, refund-tone (uploaded) onto"
     assert err.startswith(f"decimalai: {copied} agent 'order-support' in your DecimalAI workspace. " if agents else
                           f"decimalai: created agent 'order-support' in your DecimalAI workspace and {copied} it. ")
-    assert ".decimal can't be written here" in err and err.endswith("and commit .decimal/link.toml.\n")
+    assert "change them in the dashboard or with `decimalai skills add`. .decimal can't be written here" in err
+    assert err.endswith("and commit .decimal/link.toml.\n")
     decimalai.agent_config("order-support", fallback=FALLBACK)
     assert capsys.readouterr().err == "" and not caplog.records, "said once, and with no traceback"
+
+
+def on_the_agent(world, workspace, *names):
+    """The skills the agent has now, whoever put them there."""
+    policy = lock_entry(world, "acme/refund-policy")["skill_id"]
+    rows = {"acme/refund-policy": {"skill_id": policy, "skill_name": "acme/refund-policy"},
+            "refund-tone": {"skill_id": "s-2", "skill_name": "refund-tone"},
+            "theirs": {"skill_id": "s-9", "skill_name": "theirs"}}
+    workspace.has["order-support"] = [rows[name] for name in names]
+
+
+def test_where_the_files_are_read_only_a_later_start_leaves_the_agents_skills_alone(
+        world, monkeypatch, capsys, caplog, read_only):
+    """Every start copied them again: a skill taken off the agent in the app was back after the next one."""
+    keyless_phase(world)
+    own(world)
+    workspace = Workspace("order-support")
+    with_key(monkeypatch, workspace)
+    read_only()
+    on_the_agent(world, workspace, "theirs")
+    started_again(capsys)
+    assert (len(workspace.assigned), len(workspace.synced)) == (1, 1), "it has none of them: a first start"
+
+    on_the_agent(world, workspace, "theirs", "acme/refund-policy", "refund-tone")
+    assert started_again(capsys) == ""
+
+    on_the_agent(world, workspace, "theirs", "acme/refund-policy")
+    assert started_again(capsys) == (
+        "decimalai: agent 'order-support' doesn't have refund-tone, which .decimal/skills.toml lists. Its skills "
+        "live on DecimalAI: to add one, use the dashboard or run `decimalai skills add refund-tone --to-agent "
+        "order-support`.\n")
+
+    assert not caplog.records
+    workspace.has["order-support"] = httpx.ConnectError("refused")
+    assert started_again(capsys) == "" and "The next one asks again" in caplog.text
+    assert (len(workspace.assigned), len(workspace.synced)) == (1, 1), "copied once in five starts"
 
 
 def test_where_the_files_are_read_only_a_new_agent_without_skills_is_only_said_to_be_new(

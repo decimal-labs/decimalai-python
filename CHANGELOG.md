@@ -62,8 +62,9 @@ and patch releases are fixes.
 - A skill listed in `.decimal/skills.toml` whose files are missing is named at each run without an API key, with the
   command that restores it. The agent ran without the skill and said nothing.
 - With an API key, in a project whose files can't be written, as in many containers, a run gave its agent the project's
-  skills and then printed a Python traceback. It now prints one line: what the agent got, and what to do so that
-  the next start doesn't copy it again.
+  skills and then printed a Python traceback. It now prints one line: what the agent got, and how to have it recorded.
+  Every start copied the skills again, so one you had taken off the agent in the app came back. A start now asks
+  DecimalAI what the agent has, copies nothing when the agent has any of them, and names the ones it lacks.
 - `decimalai skills remove` for a skill that `skills add` put on an agent says which agent has it and where to
   take it off: the address of the agent's page, and what to choose there. It said only that the skill is not in
   `.decimal/skills.toml`.
