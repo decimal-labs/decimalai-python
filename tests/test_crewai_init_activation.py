@@ -242,6 +242,24 @@ def test_a_refused_provider_instrumentor_is_not_reported_as_enabled(monkeypatch,
     assert not any("enabled for openai SDK calls" in m for m in messages), messages
     assert "openai" not in providers._instrumented
     assert any("openai >= 999.0" in m for m in messages)
+    # `pip install "crewai[anthropic]"` lands here, with an anthropic its instrumentor calls too
+    # old: every run was saved with no model call and $0, and the warning named no way out.
+    (warning,) = [m for m in messages if m.startswith("decimalai") and "openai >= 999.0" in m]
+    assert "without their model calls, tokens and cost" in warning
+    assert "Fix it with: pip install -U openai" in warning
+
+
+@pytest.mark.parametrize("needs, cure", [
+    ("openai >= 999.0", "pip install -U openai"),
+    ("openai >= 0.1, < 0.2", None),  # the installed one is too new: upgrading it is no cure
+    ("no-such-package >= 1.0", None),
+    ("not a requirement", None),
+])
+def test_the_cure_is_named_only_when_an_upgrade_is_one(needs, cure):
+    pytest.importorskip("openai")
+    from decimalai.providers import _upgrade_command
+
+    assert _upgrade_command(_refusing_instrumentor(needs)()) == cure
 
 
 def test_auto_trace_crewai_activates_the_crewai_instrumentor(monkeypatch):

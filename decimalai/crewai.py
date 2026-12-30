@@ -1298,6 +1298,12 @@ def _wire_tracer_provider(provider: Any) -> None:
         _install_native_observer()
     except Exception:  # noqa: BLE001 - observing must never cost tracing
         logger.debug("CrewAI native-load observer not installed", exc_info=True)
+    try:
+        from . import _crewai_runs
+
+        _crewai_runs.install()
+    except Exception:  # noqa: BLE001 - an odd CrewAI is still traced the way it was
+        logger.debug("CrewAI async and streamed runs not held together", exc_info=True)
     with _install_lock:
         if any(p is provider for p in _tracer_providers):
             return

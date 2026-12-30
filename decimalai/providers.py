@@ -281,9 +281,11 @@ def instrument_for_runs(name: str) -> None:
         return
     refusal = _refusal(instrumentor)
     if refusal:
+        cure = _upgrade_command(instrumentor)
         logger.warning(
             "decimalai: %s refused to instrument the installed %s SDK, so runs are traced "
-            "without their %s calls. It said: %s", spec.pip, name, name, refusal)
+            "without their %s calls.%s It said: %s", spec.pip, name, name,
+            f" Fix it with: {cure}." if cure else "", refusal)
         return
     _instrumented.add(name)
     _note_binding(name, provider, instrumentor, already_on=False)
@@ -355,6 +357,23 @@ def _refusal(instrumentor: Any) -> Optional[str]:
     except Exception:
         conflict = None
     return str(conflict) if conflict else "it declined without naming a conflict"
+
+
+def _upgrade_command(instrumentor: Any) -> Optional[str]:
+    """The command that ends a :func:`_refusal`, when the installed library is too old. Else None."""
+    try:
+        from importlib.metadata import version
+
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
+        (needed,) = instrumentor.instrumentation_dependencies()
+        needed = Requirement(needed)
+        installed = Version(version(needed.name))
+        floors = [Version(s.version) for s in needed.specifier if s.operator in (">=", ">", "~=")]
+        return f"pip install -U {needed.name}" if any(installed < floor for floor in floors) else None
+    except Exception:  # noqa: BLE001 - the refusal is said either way
+        return None
 
 
 def _ensure_pipeline(agent_name: Optional[str], tracer_provider: Any = None, *,

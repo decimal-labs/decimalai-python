@@ -65,6 +65,11 @@ and patch releases are fixes.
   as failed; it no longer does.
 - LangChain and Google ADK: the part of a prompt that OpenAI or Gemini read from its cache is recorded, as it was for
   Claude. It costs a fraction of the price, so a long prompt sent again looked several times dearer than it was.
+- CrewAI: one job is one run, however you start it. `akickoff()`, on a crew or an agent, was saved as a run for each
+  model call, with no crew or agent in them. `Crew(stream=True)` was saved twice, once with nothing in it. An agent's
+  `kickoff()` inside an event loop had both faults. All of them now leave the run that `kickoff()` does.
+- CrewAI on Claude: `pip install "crewai[anthropic]"` installs an `anthropic` package too old to be recorded, so runs
+  were saved without their model calls, tokens and cost. The warning now names the fix: `pip install -U anthropic`.
 
 ## [0.32.0] — 2026-12-26
 

@@ -716,11 +716,13 @@ def _activate_crewai_instrumentation(
             continue
         refusal = _providers._refusal(provider_instrumentor)
         if refusal:
+            cure = _providers._upgrade_command(provider_instrumentor)
             logger.warning(
-                "decimalai.init(crewai=True): %s refused to instrument the "
-                "installed %s SDK — CrewAI traces will lack %s model/token "
-                "detail. It said: %s",
-                spec.pip, pname, pname, refusal,
+                "decimalai: CrewAI runs on %s will be saved without their model calls, tokens and "
+                "cost: %s can't record the installed %s package.%s It said: %s",
+                pname, spec.pip, pname,
+                # crewai[anthropic] is what installs an anthropic too old to record, 0.73.
+                f" Fix it with: {cure}. CrewAI runs on the newer one too." if cure else "", refusal,
             )
             continue
         # Mark it globally instrumented so a later init(openai=True) doesn't
