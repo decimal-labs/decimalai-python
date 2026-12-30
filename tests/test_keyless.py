@@ -1080,3 +1080,45 @@ def test_several_skills_left_out_are_named_together():
         "Left out acme/house-style, acme/order-tracking, which are in the project for coding tools "
         "only (added with --files); to give one to this agent: `decimalai skills add <name> "
         "--to-agent billing`. ")
+
+
+# ── a skill too long for any run to load ─────────────────────────────────────
+
+LONG = "# Refund tone\n\n" + "Apologize once and state the refund. " * 680   # 25,174 characters
+TOO_LONG = ("decimalai: refund-tone is too long to load: its instructions are 25,174 characters, and a run loads 24,000 "
+            "at most. The model sees it listed and can't get its text. Make it shorter, or split it in two.\n")
+
+
+def too_long(name="refund-tone"):
+    return f"---\nname: {name}\ndescription: How Acme words a refund reply.\n---\n\n{LONG}"
+
+
+def test_a_skill_no_run_can_load_is_said_to_be_when_the_program_starts(world, capsys):
+    """The model was offered it, asked for it and was refused on every run, and only the model was told why."""
+    path = own(world, text=too_long())
+    support = decimalai.agent_config("order-support", fallback=FALLBACK)
+    decimalai.agent_config("billing", fallback=FALLBACK)
+    assert "exceeds the 24000-character per-body limit" in support.run(MESSAGE).load_skill("refund-tone")
+    assert capsys.readouterr().err.count(TOO_LONG) == 1, "once, whatever number of agents and runs"
+
+    # The limit itself: one character over is refused, and is what is said.
+    for length in (24_000, 24_001):
+        path.write_text(too_long().replace(LONG, "x" * length), encoding="utf-8")
+        said = started_again(capsys)
+        loaded = decimalai.agent_config("order-support").run(MESSAGE).load_skill("refund-tone")
+        assert loaded.startswith("## Skill:") == ("too long" not in said) == (length == 24_000)
+
+    own(world, "refund-terms", too_long("refund-terms"))
+    path.write_text(too_long(), encoding="utf-8")
+    assert ("refund-tone (25,174), refund-terms (25,174) are too long to load: a run loads instructions of 24,000 "
+            "characters at most.") in started_again(capsys)
+
+
+def test_a_connected_projects_start_says_so_too(world, monkeypatch, capsys):
+    own(world, text=too_long())
+    write_own(world, "not-listed", too_long("not-listed"))
+    with_key(monkeypatch, Workspace())
+    said = started_again(capsys)
+    assert "connected" in said and said.count(TOO_LONG) == 1, "the start that copies it onto the agent"
+    assert started_again(capsys).count(TOO_LONG) == 1, "and each later one"
+    assert "too long" not in said.replace(TOO_LONG, "")

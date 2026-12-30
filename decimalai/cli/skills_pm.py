@@ -604,6 +604,40 @@ def _add(ref: str, *, yes: bool, force: bool, no_install: bool, files: bool,
                     connected=bool(link), agents=agents, to_agent=None, files=False)
 
 
+def _warn_too_long(name: str, text: Optional[str], *, yours: bool) -> None:
+    """Say that no run would load a skill this long. It is added all the same."""
+    from .. import _keyless
+
+    length = _keyless.too_long(text)
+    if length:
+        fix = ("Make it shorter, or split it in two." if yours else
+               "To use it, shorten a copy of your own (Fork a copy, on its page).")
+        click.echo(f"  ⚠ {_keyless.too_long_to_load(name, length)} {fix}", err=True)
+
+
+def _registry_text(resolved: Any, api_key: str, base_url: str) -> Optional[str]:
+    """The instructions of the version an agent would get, read without downloading the skill.
+
+    None when DecimalAI doesn't say in time: this is for a warning, and adding goes on.
+    """
+    import httpx
+
+    api = f"{base_url.rstrip('/')}/api/v1"
+    skill_id = urllib.parse.quote(resolved.skill_id, safe="")
+    try:
+        found = httpx.get(f"{api}/registry/skills/{skill_id}/versions/{resolved.version}", timeout=_TRY_IT_HTTP_TIMEOUT)
+        if found.status_code == 200:
+            return found.json().get("body_markdown")
+        # Not public: your organization's own, which is served at its newest version only.
+        found = httpx.get(f"{api}/skills/{skill_id}", timeout=_TRY_IT_HTTP_TIMEOUT,
+                          headers={"Authorization": f"Bearer {api_key}"})
+        skill = found.json() if found.status_code == 200 else {}
+        newest = (skill.get("latest_version") or {}).get("version_number")
+        return skill.get("body_markdown") if newest == resolved.version else None
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+
+
 def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_install: bool,
                     directory: Optional[str], api_key: Optional[str], base_url: str,
                     connected: bool, agents: List[str], to_agent: Optional[str],
@@ -624,6 +658,7 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
                        f"{project.rel(project.skill_dir(name))}, is already in the project, "
                        "where coding agents read it")
         else:
+            _warn_too_long(name, _authored_text(project, name), yours=True)
             try:
                 added = _authored.add(project, name)
             except (ValueError, SkillpkgError) as exc:
@@ -655,6 +690,12 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
     result = skillpkg.add(ref, yes=yes, force=force, no_install=no_install,
                           directory=directory, api_key=api_key or None, base_url=base_url,
                           **_gate())
+    if result.ok and not connected:
+        # In a connected project these are files for coding tools, which read them whole.
+        listed = _keyless.project_skills(project)
+        for change in result.changes:
+            if getattr(change, "skill", None) in listed:
+                _warn_too_long(change.skill, _keyless._body(listed[change.skill]), yours=False)
     _print_result(result)
     behind: List[str] = []
     if result.ok and to_agent is None and not files:
@@ -679,6 +720,17 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
         _next_steps(project, added, base_url, python=not connected,
                     link=link_after != link_before, git_first=bool(behind))
     _exit(result)
+
+
+def _authored_text(project: Any, name: str) -> Optional[str]:
+    """The instructions of a skill you wrote, None when its file can't be read as one."""
+    from .. import _authored
+    from ..skills import parse_skill_md
+
+    try:
+        return str((parse_skill_md(str(_authored.skill_md(project, name))) or {}).get("body") or "").strip()
+    except Exception:
+        return None  # adding it says what is wrong with the file
 
 
 def _lock_for_loaders(project: Any) -> None:
@@ -756,6 +808,7 @@ def _upload_to_agent(project: Any, router: Any, name: str, agent: str) -> None:
                    "SDK can read (it needs frontmatter with a name and description, and "
                    "instructions)", err=True)
         raise SystemExit(int(ExitCode.USAGE))
+    _warn_too_long(name, items[0]["body_markdown"], yours=True)
     ident = get_install_identity(str(project.directory))
     try:
         result = _keyless.sync_authored(router, items, install_id=ident.get("install_id"),
@@ -823,6 +876,8 @@ def _assign_to_agent(project: Any, router: Any, ref: str, agent: str, *, yes: bo
             click.echo(f"  ✗ {resolved.registry_name} was not added: its safety review is "
                        f"{caution} (pass --yes to add it anyway)", err=True)
             raise SystemExit(int(ExitCode.UNAVAILABLE))
+    _warn_too_long(resolved.registry_name, _registry_text(resolved, api_key, base_url),
+                   yours=resolved.relationship == "owned")
     pinned = spec not in (None, "latest")
     try:
         router.assign_skill(agent, resolved.skill_id,
@@ -1060,14 +1115,16 @@ def skills_remove(name, force, directory):
     with its manifest and lock entries; nothing changes on the registry (Use links and
     forks stay). A skill you wrote is taken off the [authored] list; its folder stays.
 
-    In a project connected to DecimalAI, an agent that was given the skill keeps it:
-    remove it from the agent in the dashboard.
+    In a project connected to DecimalAI, an agent that was given the skill keeps it: take
+    it off on the agent's page, which this names.
 
     \b
     Example:
         $ decimalai skills remove acme-refund-policy
     """
     from .. import _authored, _keyless, skillpkg
+    from .._evaluation import dashboard_url
+    from ..skillpkg.errors import SkillNotManagedError
     from ..skillpkg.project import Project
 
     project = Project.at(directory) if directory else Project.find()
@@ -1084,15 +1141,18 @@ def skills_remove(name, force, directory):
 
     given = {a: given_to(a) for a in agents}
 
+    def how(agent: str) -> str:
+        page = f"{dashboard_url(link.get('base_url') or _keyless.base_url())}/agents/{urllib.parse.quote(agent, safe='')}"
+        return (f'open {page}#skills, choose "Remove from this agent" in the skill\'s ⋯ menu, then '
+                '"Review & apply"')
+
     def still(*names: Optional[str]) -> None:
         # Only an agent this project gave the skill to keeps it: `skills add --files` in a
         # connected project writes the files and gives no agent anything.
         keep = sorted(a for a, record in given.items()
                       if record is None or any(n in record for n in names if n))
-        if keep:
-            click.echo(f"  • agent{'s' if len(keep) > 1 else ''} {', '.join(keep)} "
-                       f"{'keep' if len(keep) > 1 else 'keeps'} it on DecimalAI: remove it from "
-                       "an agent in the dashboard.")
+        for agent in keep:
+            click.echo(f"  • agent {agent} keeps it on DecimalAI. To take it off: {how(agent)}")
 
     if name in _authored.listed(project) and name not in _authored.managed(project):
         try:
@@ -1106,6 +1166,15 @@ def skills_remove(name, force, directory):
         return
     result = skillpkg.remove(name, force=force, directory=directory)
     _print_result(result)
+    if any(isinstance(problem, SkillNotManagedError) for problem in result.problems):
+        # `skills add` in a connected project puts a skill on the agent, not in these files.
+        has = sorted(a for a, record in given.items()
+                     if any(name in (known, known.rpartition("/")[2]) for known in record or ()))
+        for agent in has:
+            click.echo(f"  • agent {agent} has it on DecimalAI. To take it off: {how(agent)}")
+        if agents and not has:
+            click.echo("  • this project's agents get their skills from DecimalAI. "
+                       + "\n    ".join(f"To take one off agent {a}: {how(a)}" for a in sorted(agents)))
     if result.ok and result.changes:
         still(name, *(getattr(c, "skill", None) for c in result.changes),
               *(getattr(c, "install_name", None) for c in result.changes))

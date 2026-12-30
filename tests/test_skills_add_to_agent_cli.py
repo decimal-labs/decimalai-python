@@ -259,13 +259,118 @@ def test_a_skill_whose_review_is_not_clean_needs_yes(project, registry, platform
     assert len(platform["assigned"]) == 1
 
 
+def off_the_agent(agent, app="https://ws.test"):
+    return (f'open {app}/agents/{agent}#skills, choose "Remove from this agent" in the skill\'s ⋯ menu, then '
+            '"Review & apply"')
+
+
 def test_remove_in_a_connected_project_says_the_agents_keep_the_skill(project):
     run("add", "refund-tone")
     connect(project)
     result = run("remove", "refund-tone")
     assert result.exit_code == 0, result.output
-    assert "agent order-support keeps it on DecimalAI: remove it from an agent in the dashboard" \
-        in result.output
+    assert f"agent order-support keeps it on DecimalAI. To take it off: {off_the_agent('order-support')}" in result.output
+
+
+@pytest.mark.parametrize("skill, asked", [("refund-tone", "refund-tone"), ("acme/order-tracking", "acme/order-tracking"),
+                                          ("acme/order-tracking", "order-tracking")])
+def test_remove_says_where_to_take_off_a_skill_that_add_put_on_the_agent(project, registry, platform, skill, asked):
+    """`add` had put it on the agent, and `remove` ended with "is not in .decimal/skills.toml" and nothing more."""
+    connect(project, url="https://api.decimal.ai", agents=("order-support", "billing desk"))
+    assert run("add", skill, "--to-agent", "billing desk", key=OWNER_KEY, url=registry.url).exit_code == 0
+    result = run("remove", asked)
+    assert result.exit_code == 7 and "is not in `.decimal/skills.toml`" in result.output, "as it was, for a script"
+    assert result.output.endswith(f"  • agent billing desk has it on DecimalAI. To take it off: "
+                                  f"{off_the_agent('billing%20desk', 'https://app.decimal.ai')}\n")
+
+
+def test_remove_says_where_an_agents_other_skills_are(project):
+    """Added in the app, or with --to-agent from elsewhere: this project has no record of it."""
+    connect(project, agents=("order-support", "billing"))
+    result = run("remove", "house-style")
+    assert result.exit_code == 7
+    assert ("  • this project's agents get their skills from DecimalAI. To take one off agent billing: "
+            f"{off_the_agent('billing')}\n") in result.output
+    assert f"To take one off agent order-support: {off_the_agent('order-support')}\n" in result.output
+
+
+def test_remove_in_a_project_that_is_not_connected_names_no_agent(project):
+    result = run("remove", "house-style")
+    assert result.exit_code == 7 and "agent" not in result.output.replace(".agents", "")
+
+
+# ── a skill too long for any run to load ──────────────────────────────────────
+
+LONG = "# Refund rules\n\n" + "Refund within 30 days of delivery. " * 720   # 25,216 characters
+
+
+def long_skill(registry, name="acme/refund-rules", **more):
+    """A long second version of a skill whose first was short."""
+    skill = registry.add_skill(name, description="When to refund.", **more)
+    registry.add_version(skill, LONG)
+    return skill
+
+
+def write(project, body):
+    (project.skills_root / "refund-tone" / "SKILL.md").write_text(TONE.split("# Refund tone")[0] + body, encoding="utf-8")
+
+
+def warned(result, name):
+    """What the command said of the skill's length, before the line that says it was added."""
+    assert result.exit_code == 0, "it is added all the same, and a script goes on"
+    first, *rest = [line for line in result.output.splitlines() if line.strip()]
+    if "too long" not in result.output:
+        return None
+    assert first.startswith(f"  ⚠ {name} is too long to load: its instructions are 25,2") and rest
+    assert "characters, and a run loads 24,000 at most. The model sees it listed and can't get its text." in first
+    assert "too long" not in "".join(rest)
+    return first.split("can't get its text. ")[1]
+
+
+@pytest.mark.parametrize("where", ["on the project's list", "on the agent"])
+def test_a_skill_you_wrote_that_no_run_can_load_is_said_to_be(project, platform, where):
+    """It was added without a word. The model was offered it, asked for it, and was refused every time."""
+    if where == "on the agent":
+        connect(project)
+    assert warned(run("add", "refund-tone", key="dai_sk_test"), "refund-tone") is None
+    write(project, LONG)
+    fix = warned(run("add", "refund-tone", key="dai_sk_test"), "refund-tone")
+    assert fix == "Make it shorter, or split it in two."
+
+
+@pytest.mark.parametrize("public", [True, False], ids=["public", "your organization's"])
+@pytest.mark.parametrize("where", ["on the project's list", "on the agent"])
+def test_a_registry_skill_that_no_run_can_load_is_said_to_be(project, registry, platform, where, public):
+    long_skill(registry, public=public, org=OWNER_ORG)
+    if where == "on the agent":
+        connect(project, url=registry.url)
+    fix = warned(run("add", "acme/refund-rules", key=OWNER_KEY, url=registry.url), "acme/refund-rules")
+    assert fix == ("Make it shorter, or split it in two." if where == "on the agent" else
+                   "To use it, shorten a copy of your own (Fork a copy, on its page).")
+
+
+def test_the_length_is_of_the_version_that_is_added(project, registry, platform):
+    long_skill(registry)
+    connect(project, url=registry.url)
+    assert warned(run("add", "acme/refund-rules@1", key=OWNER_KEY, url=registry.url), "acme/refund-rules") is None
+    fix = warned(run("add", "acme/refund-rules", key=OWNER_KEY, url=registry.url), "acme/refund-rules")
+    assert fix == "To use it, shorten a copy of your own (Fork a copy, on its page).", "someone else's skill"
+    assert all("/bundle" not in r.path for r in registry.requests), "nothing was downloaded to find out"
+
+
+def test_a_length_that_decimalai_does_not_say_stops_nothing(project, registry, platform):
+    long_skill(registry)
+    connect(project, url=registry.url)
+    registry.fault("other", 503, 503)
+    result = run("add", "acme/refund-rules", key=OWNER_KEY, url=registry.url)
+    assert warned(result, "acme/refund-rules") is None and len(platform["assigned"]) == 1
+
+
+def test_a_long_skill_for_coding_tools_is_fine(project, registry, platform):
+    """They read the file whole."""
+    long_skill(registry)
+    connect(project, url=registry.url)
+    assert warned(run("add", "acme/refund-rules", "--files", key=OWNER_KEY, url=registry.url), "acme/refund-rules") is None
 
 
 # ── --files: the skill's files, in a connected project too ────────────────────

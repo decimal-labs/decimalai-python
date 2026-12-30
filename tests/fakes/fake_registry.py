@@ -126,6 +126,8 @@ _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 _REGISTRY_BUNDLE_RE = re.compile(r"^/api/v1/registry/skills/(?P<ref>.+)/bundle$")
 _BENCHMARK_RE = re.compile(r"^/api/v1/registry/skills/(?P<ref>[^/]+)/benchmark$")
 _BODY_RE = re.compile(r"^/api/v1/skills/(?P<name>.+)/body$")
+_VERSION_RE = re.compile(r"^/api/v1/registry/skills/(?P<id>[^/]+)/versions/(?P<number>\d+)$")
+_SKILL_RE = re.compile(r"^/api/v1/skills/(?P<id>[0-9a-f]{8}-[0-9a-f-]{27})$")
 
 FaultAction = Union[int, str, httpx.Response, Callable[[httpx.Request], httpx.Response]]
 
@@ -528,6 +530,12 @@ class FakeRegistry:
         if match and method == "GET":
             found = self.benchmarks.get(match.group("ref"))
             return _json(200, found) if found is not None else _framework(404)
+        match = _VERSION_RE.match(path)
+        if match and method == "GET":
+            return self._version_text(match.group("id"), int(match.group("number")))
+        match = _SKILL_RE.match(path)
+        if match and method == "GET":
+            return self._skill_detail(match.group("id"), self._org(request))
         if path == SEARCH and method == "GET":
             return self._search(query)
         if path == SEARCH_POST and method == "POST":
@@ -891,6 +899,23 @@ class FakeRegistry:
         return _json(200, {"name": skill.name, "body": body, "skill_id": skill.skill_id,
                            "description": skill.description,
                            "content_hash": hashlib.sha256(body.encode("utf-8")).hexdigest()})
+
+    def _version_text(self, skill_id: str, number: int) -> httpx.Response:
+        """One version of a public skill, for anyone."""
+        for skill in self.skills:
+            for version in skill.versions:
+                if skill.public and skill.skill_id == skill_id and version.number == number:
+                    return _json(200, {"skill_id": skill_id, "version_id": version.version_id, "name": skill.name,
+                                       "version_number": number, "body_markdown": version.body})
+        return _refusal(404, "not_found", "Registry skill not found")
+
+    def _skill_detail(self, skill_id: str, org: Optional[str]) -> httpx.Response:
+        """A skill as its organization reads it: the newest version's text."""
+        skill = next((s for s in self.skills if s.skill_id == skill_id and self._visible(s, org)), None)
+        if skill is None:
+            return _refusal(404, "not_found", "Skill not found")
+        return _json(200, {"id": skill_id, "name": skill.name, "body_markdown": skill.newest.body,
+                           "latest_version": {"version_number": skill.newest.number}})
 
 
 # ── responses, shaped like the platform's ────────────────────────────────────────────

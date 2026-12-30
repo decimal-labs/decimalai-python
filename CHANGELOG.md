@@ -28,6 +28,9 @@ and patch releases are fixes.
   told you. Now every run says which skills the agent lacks and what to do, and stops once it has them:
   run `git init` and then your program again, or run `decimalai skills add <name> --to-agent <agent>`.
   `decimalai skills add` and `decimalai skills status` say it too.
+- `decimalai skills add` says when a skill is too long for any run to load: over 24,000 characters of instructions. It
+  was added without a word, then the model saw it listed, asked for it and was refused every time. It is still added,
+  and the exit code is the same. A program whose project has such a skill says so once, when it starts.
 - An agent's first run says in one line that it was created and which skills it got, and a run without an API key says
   in its one line which folders in `.agents/skills` the agent doesn't use. Each took two lines.
 - `decimalai skills add` ends with "Run your program again, and ask it:" and a question to try, when your code already
@@ -61,6 +64,9 @@ and patch releases are fixes.
 - With an API key, in a project whose files can't be written, as in many containers, a run gave its agent the project's
   skills and then printed a Python traceback. It now prints one line: what the agent got, and what to do so that
   the next start doesn't copy it again.
+- `decimalai skills remove` for a skill that `skills add` put on an agent says which agent has it and where to
+  take it off: the address of the agent's page, and what to choose there. It said only that the skill is not in
+  `.decimal/skills.toml`.
 - `decimalai skills pull` prints the address of the skill's page. For a skill named `owner/name` it printed one that
   doesn't exist.
 - CrewAI on an OpenAI model: since 0.32.0 each run showed a model call that never happened. It was CrewAI's free check

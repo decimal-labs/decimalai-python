@@ -265,6 +265,40 @@ def _body(offer: Offer) -> Optional[str]:
     return body.strip() if isinstance(body, str) and body.strip() else None
 
 
+def too_long(text: Optional[str]) -> Optional[int]:
+    """The length of a skill's instructions when no run can load them, else None."""
+    length = len(text or "")
+    return length if length > _BODY_CHAR_LIMIT else None
+
+
+def too_long_to_load(name: str, length: int) -> str:
+    """What to say of such a skill, up to what to do about it."""
+    return (f"{name} is too long to load: its instructions are {length:,} characters, and a run loads "
+            f"{_BODY_CHAR_LIMIT:,} at most. The model sees it listed and can't get its text.")
+
+
+def _say_too_long(project: Any, names: Optional[Iterable[str]] = None) -> None:
+    """Name the project's skills (or ``names`` of them) that no run can load, once per process.
+    ``load_skill`` tells the model so, and nobody else heard of it."""
+    try:
+        found: Dict[str, int] = {}
+        for name, offer in project_skills(project).items():
+            # The file's size first, so a start doesn't read every skill twice.
+            if (names is None or name in set(names)) and offer.path is not None \
+                    and offer.path.stat().st_size > _BODY_CHAR_LIMIT:
+                length = too_long(_body(offer))
+                if length and _once("too long", str(project.directory), name):
+                    found[name] = length
+        if len(found) == 1:
+            _say(f"{too_long_to_load(*found.popitem())} Make it shorter, or split it in two.")
+        elif found:
+            each = [f"{name} ({length:,})" for name, length in found.items()]
+            _say(f"{some(each)} are too long to load: a run loads instructions of {_BODY_CHAR_LIMIT:,} characters "
+                 "at most. The model sees them listed and can't get their text. Make them shorter, or split them.")
+    except Exception:
+        logger.debug("keyless: could not measure the project's skills", exc_info=True)
+
+
 def render_menu(offers: Sequence[Offer]) -> str:
     """The skill list, as the platform renders it, with its instruction."""
     if not offers:
@@ -486,6 +520,9 @@ def announce(agent_name: str) -> None:
                   + " (`decimalai skills add <name>` adds one)")
     _say(f"no DECIMAL_API_KEY, so agent {agent_name!r} runs keyless: no traces{skills}. "
          "Add DECIMAL_API_KEY to connect it.")
+    from .skillpkg.project import Project
+
+    _say_too_long(Project.find())
 
 
 def _say_absent(agent_name: Optional[str], registry: Sequence[str], own: Sequence[str]) -> None:
@@ -803,6 +840,7 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> bool:
         linked = link.get("agents") if isinstance(link, dict) else None
         if isinstance(linked, list) and agent_name in linked:
             _check(project, agent_name, link)
+            _say_too_long(project, _record_of(project, link, agent_name))
         elif _is_manifest_only():
             listed = sorted({*_wanted(project), *_own(project)})
             if listed and _once("step", agent_name):
@@ -1209,6 +1247,7 @@ def _connect(project: Any, agent_name: str, link: Optional[Dict[str, Any]], rout
              f"Wrote {project.rel(link_path(project))}: commit it.")
     _say_edited(project, agent_name, wanted)
     _say_failed(agent_name, failed)
+    _say_too_long(project, done)
     return said_created
 
 
