@@ -41,6 +41,8 @@ and patch releases are fixes.
 - `decimalai skills add` checks that it can write to `.agents` before it downloads anything. When a coding tool's
   sandbox blocks the folder, as Codex's does, it says so, and to approve running the command outside the sandbox. It
   blamed the disk, after the download.
+- `decimalai skills pull` prints the address of the skill's page. For a skill named `owner/name` it printed one that
+  doesn't exist.
 - CrewAI on an OpenAI model: since 0.32.0 each run showed a model call that never happened. It was CrewAI's free check
   of how long the prompt is. Only calls a model answered, or failed to answer, are model calls now.
 - An OpenAI moderation check or text-to-speech request made inside a run counted as a model call too, since 0.32.0.

@@ -416,15 +416,24 @@ def _ask(question: str, from_tests: Optional[str]) -> None:
 
 def _about(name: str, skill_id: Optional[str], base_url: str) -> None:
     """The skill's page."""
-    from .main import _dashboard_url
-
     click.echo("")
     click.echo("  What this skill changes, and how it tested:")
-    # The page's route is one path segment: a namespaced name ("owner/skill") 404s there, and
-    # its "%2F" form renders "Skill not found". The page also resolves the skill's id, which
-    # the lock keeps (cold walk, 2026-11-10: a5c-ai/file-watcher-setup).
-    page_ref = skill_id if ("/" in name and skill_id) else name
-    click.echo(f"    {_dashboard_url(base_url)}/skills/{urllib.parse.quote(page_ref, safe='/')}")
+    click.echo(f"    {_page(name, skill_id, base_url)}")
+
+
+def _page(name: str, skill_id: Optional[str], base_url: str, slug: Optional[str] = None) -> str:
+    """The address of the skill's page.
+
+    Its route is one path segment: a namespaced name ("owner/skill") 404s there, and its "%2F"
+    form renders "Skill not found". The registry gives each skill a ``url_slug`` for it, the name
+    with dashes ("owner-skill") and, when another skill has that one, a suffix: so it is used
+    when the registry said it, and never worked out here. The page also resolves the skill's id,
+    which the lock keeps (cold walk, 2026-11-10: a5c-ai/file-watcher-setup).
+    """
+    from .main import _dashboard_url
+
+    ref = slug or (skill_id if "/" in name else None) or name
+    return f"{_dashboard_url(base_url)}/skills/{urllib.parse.quote(ref, safe='/')}"
 
 
 def _say_left_behind(names: List[str]) -> None:
@@ -559,6 +568,7 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
     this leaves alone; ``to_agent`` (--to-agent with --files) also gets the skill. With
     ``files`` in a connected project, link.toml records the skill as one for coding tools."""
     from .. import _authored, _keyless, skillpkg
+    from ..skillpkg.ops import _os_error
 
     name = ref.strip()
     if not force and _authored.is_own_folder(project, name):
@@ -568,13 +578,16 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
             click.echo(f"  • {name} is a skill you wrote: its folder, "
                        f"{project.rel(project.skill_dir(name))}, is already in the project, "
                        "where coding agents read it")
-    from ..skillpkg.ops import _os_error
         else:
             try:
                 added = _authored.add(project, name)
             except (ValueError, SkillpkgError) as exc:
                 click.echo(f"  ✗ {exc}", err=True)
                 raise SystemExit(int(ExitCode.USAGE))
+            except OSError as exc:
+                error = _os_error(exc)
+                click.echo(f"  ✗ {error}", err=True)
+                raise SystemExit(int(error.exit_code))
             where = project.rel(project.manifest_path)
             if added:
                 click.echo(f"  ✓ listed {name} (a skill you wrote) under [authored] in {where}: "
@@ -584,10 +597,8 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
                 click.echo(f"  • {name} is already listed in {where}")
             if to_agent is None and not files and name in _left_behind(project, api_key):
                 _say_left_behind([name])
-            except OSError as exc:
-                error = _os_error(exc)
-                click.echo(f"  ✗ {error}", err=True)
-                raise SystemExit(int(error.exit_code))
+            if not no_install:
+                _lock_for_loaders(project)
         if to_agent is not None:
             _add_to_agent(project, ref, to_agent, yes=yes, api_key=api_key, base_url=base_url,
                           connected=False)
@@ -597,8 +608,6 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
     link_file = _keyless.link_path(project)
     link_before = link_file.read_bytes() if link_file.is_file() else None
     result = skillpkg.add(ref, yes=yes, force=force, no_install=no_install,
-            if not no_install:
-                _lock_for_loaders(project)
                           directory=directory, api_key=api_key or None, base_url=base_url,
                           **_gate())
     _print_result(result)
@@ -627,15 +636,6 @@ def _add_to_project(project: Any, ref: str, *, yes: bool, force: bool, no_instal
     _exit(result)
 
 
-def _agents_unchanged(project: Any, ref: str, agents: List[str]) -> None:
-    """Say that --files left a connected project's agents as they were, and how to add to one."""
-    from .. import _keyless
-
-    one = len(agents) == 1
-    who = (f"agent {agents[0]!r} on DecimalAI is" if one
-           else f"agents {', '.join(sorted(agents))} on DecimalAI are")
-    to = (f"it too: decimalai skills add {shlex.quote(ref)} --to-agent {shlex.quote(agents[0])}"
-          if one else f"one too: decimalai skills add {shlex.quote(ref)} --to-agent <name>")
 def _lock_for_loaders(project: Any) -> None:
     """Give a project whose skills are all its own the (empty) lock that `skills install` writes:
     `sandbox_skills()`, `deepagents.skills()` and the other loaders stop in a project without one."""
@@ -655,6 +655,15 @@ def _lock_for_loaders(project: Any) -> None:
         _exit(result)
 
 
+def _agents_unchanged(project: Any, ref: str, agents: List[str]) -> None:
+    """Say that --files left a connected project's agents as they were, and how to add to one."""
+    from .. import _keyless
+
+    one = len(agents) == 1
+    who = (f"agent {agents[0]!r} on DecimalAI is" if one
+           else f"agents {', '.join(sorted(agents))} on DecimalAI are")
+    to = (f"it too: decimalai skills add {shlex.quote(ref)} --to-agent {shlex.quote(agents[0])}"
+          if one else f"one too: decimalai skills add {shlex.quote(ref)} --to-agent <name>")
     click.echo(f"  • {who} unchanged (this project is connected: "
                f"{project.rel(_keyless.link_path(project))}). To add the skill to {to}")
 
@@ -1411,16 +1420,13 @@ def skills_pull(ref, out_dir, base_url, no_evals, to_stdout, force):
     for note in _fold_tool_notes(bundle.policy_notes):
         click.echo(f"    note: {note}")
 
-    if skill_id:
-        _print_quality(f"{registry}/{skill_id}")
-
-    from .main import _dashboard_url
+    slug = _print_quality(f"{registry}/{skill_id}") if skill_id else None
 
     click.echo("")
     click.echo("    A loose copy: no lock records it and nothing updates it. To manage it in a")
     click.echo("    project (locked, updatable, installed in CI):")
     click.echo(f"      $ decimalai skills add {shlex.quote(name)}")
-    click.echo(f"      {_dashboard_url(base_url)}/skills/{urllib.parse.quote(name, safe='/')}")
+    click.echo(f"      {_page(name, skill_id, base_url, slug)}")
 
 
 def _refuse_managed_root(target: Path, install_name: str, ref: str) -> None:
@@ -1531,8 +1537,9 @@ def _write_folder(target: Path, planned: Dict[str, Tuple[bytes, int]]) -> None:
             os.chmod(dest, stat.S_IMODE(mode))
 
 
-def _print_quality(url: str) -> None:
+def _print_quality(url: str) -> Optional[str]:
     """The registry's quality and efficiency lines for the skill; nothing when unavailable.
+    Returns the skill's ``url_slug``, which the same answer carries.
 
     For example: ``SkillScore 87 · +60 pts vs no skill · 96% live pass``.
     SkillScore is the quality composite (benchmark pass, live eval pass, rated trace
@@ -1545,9 +1552,9 @@ def _print_quality(url: str) -> None:
         resp = _pull_get(url)
         detail = resp.json() if resp.status_code == 200 else None
     except (httpx.HTTPError, ValueError):
-        return
+        return None
     if not isinstance(detail, dict):
-        return
+        return None
     eff = detail.get("effectiveness") or {}
     bench = detail.get("benchmark_summary") or {}
     score = eff.get("skill_score")
@@ -1571,3 +1578,5 @@ def _print_quality(url: str) -> None:
             efficiency.append(f"{'+' if value >= 0 else ''}{value:.0f}% {label}")
     if efficiency:
         click.echo(f"\n  Efficiency vs no skill: {' · '.join(efficiency)}")
+    slug = detail.get("url_slug")
+    return slug if isinstance(slug, str) and slug else None

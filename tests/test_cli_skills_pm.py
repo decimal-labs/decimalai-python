@@ -1466,6 +1466,16 @@ class TestPull:
         assert {r.route for r in env.registry.requests} <= {"registry_bundle", "other"}
         assert not any(r.headers.get("authorization") for r in env.registry.requests)
 
+    @pytest.mark.parametrize("slug", ["acme-refund-policy", "acme-refund-policy-3f9a1c", None])
+    def test_the_page_it_names_exists(self, env, tmp_path, slug):
+        """/skills/acme/refund-policy is a 404: the page is at the registry's own url_slug, which
+        may end in a suffix. When the registry didn't say it, the skill's id opens the page too."""
+        skill = env.skill()
+        env.registry.fault("other", httpx.Response(200, json={"name": REFUND, "url_slug": slug}))
+        result = _pull(env, REFUND, "--no-evals", "--out", str(tmp_path / "out"))
+        assert result.exit_code == 0, result.output
+        assert result.output.rstrip().endswith(f"/skills/{slug or skill.skill_id}")
+
     def test_default_out_is_the_working_directory(self, env, tmp_path, monkeypatch):
         env.skill()
         monkeypatch.chdir(tmp_path)
