@@ -1303,12 +1303,12 @@ def _named_score(typed: str) -> dict:
 @common_options
 def eval_push(trace_id, score, source, api_key, base_url):
     """Push evaluation scores to a trace."""
+    scores = [_named_score(s) for s in score]
+    if not scores:
+        raise click.ClickException("at least one --score name=value is required")
+
     client = _make_client(api_key, base_url)
     try:
-        scores = [_named_score(s) for s in score]
-        if not scores:
-            click.echo("Error: at least one --score name=value is required", err=True)
-            raise SystemExit(1)
         client.push_eval_scores(trace_id, source=source, scores=scores)
         click.echo(f"Pushed {len(scores)} scores to trace {trace_id[:8]}")
     finally:
