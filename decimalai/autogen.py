@@ -103,7 +103,7 @@ def instrument(
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
     from ._config import default_agent_name
-    from .otel import DecimalSpanExporter, _register_flush_atexit
+    from .otel import DecimalSpanExporter, _register_flush_atexit, span_limits
 
     _warn_autogen_not_supported()
     exporter = DecimalSpanExporter(agent_name=default_agent_name(agent_name))
@@ -111,7 +111,7 @@ def instrument(
         # shutdown_on_exit=False: the SDK's own exit flush runs after CPython
         # has stopped the thread pool the trace is sent on, so a plain script
         # exported nothing. _register_flush_atexit runs early enough.
-        provider = TracerProvider(shutdown_on_exit=False)
+        provider = TracerProvider(shutdown_on_exit=False, span_limits=span_limits())
         _trace_api.set_tracer_provider(provider)
         _register_flush_atexit(provider)
     # BatchSpanProcessor (not SimpleSpanProcessor): an agent run is multi-span,

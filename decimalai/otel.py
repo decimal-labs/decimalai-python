@@ -26,12 +26,14 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import itertools
 import json
 import logging
+import os
 import re
 import threading
 from collections import OrderedDict, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import (
     Any,
     Callable,
@@ -457,6 +459,32 @@ def _pop_native_rail(tid: int) -> Optional[Any]:
         return _native_rails.pop(tid, None)
 
 
+# ── Tools a program logs itself ───────────────────────────────
+# `decimalai.log_tool_call()` inside an `agent_config()` run, held for that run's trace on the
+# same key as the rails above. An open run's are never evicted (see `_open_runs`).
+_logged_tools: "OrderedDict[int, List[Tuple[Optional[str], TraceSpan]]]" = OrderedDict()
+_logged_tools_lock = threading.Lock()
+
+
+def log_tool_step(step: TraceSpan) -> bool:
+    """Keep a tool's step for the DecimalAI run open here, under the span open here. False when none is."""
+    key = current_run_key()
+    if key is None or not _is_run_trace(key):
+        return False
+    from opentelemetry import trace as trace_api
+
+    inside = format(trace_api.get_current_span().get_span_context().span_id, "016x")
+    with _spans_started_lock, _logged_tools_lock:
+        _logged_tools.setdefault(key, []).append((inside, step))
+        _evict_oldest(_logged_tools, _SKILL_RAIL_MAX)
+    return True
+
+
+def _pop_logged_tools(tid: int) -> List[Tuple[Optional[str], TraceSpan]]:
+    with _logged_tools_lock:
+        return _logged_tools.pop(tid, [])
+
+
 # ── Run links ─────────────────────────────────────────────────
 # Who asked for a run, captured when the run STARTED and held until its trace is
 # assembled — the same join, on the same key, for the same reasons as the skill
@@ -747,9 +775,9 @@ def agent_run(
       :class:`DecimalSpanExporter` buffers by trace and finalizes when a
       parentless root arrives, and now there is one. Note what this does NOT
       do: it adds the parent that genuinely wraps the calls and nothing else.
-      Steps the framework never emitted (a tool span derived from an LLM span's
-      attributes, say) stay absent, because inventing them would put a step in
-      the waterfall that never ran.
+      A tool the model asked for is a step only once a later request carries
+      its result (``_answered_calls``): asking alone would put a step in the
+      waterfall that may never have run.
     * **Identity.** ``agent_name`` is published to :data:`_active_agent_name`
       for the duration, so :class:`_AgentNameStamper` stamps it on every span
       the run produces and the exporter files the trace under the right agent.
@@ -813,6 +841,20 @@ def agent_run(
     finally:
         if token is not None:
             _active_agent_name.reset(token)
+
+
+def span_limits() -> Any:
+    """The limits of a tracer provider DecimalAI makes: as many attributes on a span as it has.
+
+    A model call's span holds its whole conversation, up to a dozen attributes a message, and
+    OpenTelemetry keeps 128. Since 1.46 what doesn't fit is what comes last: in a loop of ten
+    tool calls, the reply, its tokens and so its cost. A limit the environment sets stands.
+    """
+    from opentelemetry.sdk.trace import SpanLimits
+
+    if os.environ.get("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT") or os.environ.get("OTEL_ATTRIBUTE_COUNT_LIMIT"):
+        return SpanLimits()
+    return SpanLimits(max_span_attributes=SpanLimits.UNSET)
 
 
 def instrument(
@@ -882,7 +924,7 @@ def instrument(
     # shutdown_on_exit=False + our own earlier hook: the SDK's default exit
     # flush runs too late to reach the background sender. See
     # _register_flush_atexit.
-    provider = TracerProvider(resource=resource, shutdown_on_exit=False)
+    provider = TracerProvider(resource=resource, shutdown_on_exit=False, span_limits=span_limits())
 
     # Resolve skills (auto-discover or explicit)
     resolved_skills = skills
@@ -1321,9 +1363,10 @@ class DecimalSpanExporter:
         # Taken before anything can fail, so a run whose trace is never sent does not
         # leave its native loads in the shared store until the cap evicts them.
         native = _pop_native_rail(tid)
+        logged = _pop_logged_tools(tid)
         root = next((span for span in group if _get_parent_span_id(span) is None), None)
         try:
-            result = self._assemble_trace(group)
+            result = self._assemble_trace(group, logged)
             if result is not None:
                 run_trace, seen_model, seen_tools, seen_prompts = result
                 root_attrs = getattr(root, "attributes", None) or {}
@@ -1560,8 +1603,12 @@ class DecimalSpanExporter:
                     grew = True
         return [span for span in otel_spans if _get_span_id(span) not in dropped]
 
-    def _assemble_trace(self, otel_spans: List[Any]) -> Optional[tuple]:
+    def _assemble_trace(
+        self, otel_spans: List[Any], logged: Sequence[Tuple[Optional[str], TraceSpan]] = (),
+    ) -> Optional[tuple]:
         """Convert a group of OTEL spans (same trace_id) to a RunTrace.
+
+        ``logged`` are the tools the program logged itself, each with the id of the span it was under.
 
         Returns:
             Tuple of (RunTrace, seen_model, seen_tools, seen_prompts) or None.
@@ -1694,6 +1741,8 @@ class DecimalSpanExporter:
         # the model's request. Unjoined, a tool call stays RUNNING: requested, unseen.
         requested_calls: Dict[str, ToolCallRecord] = {}
         tool_outcomes: List[tuple] = []
+        tool_turns: List[_ToolTurn] = []
+        frameworks_tools: Set[Any] = set()  # the steps of tools a framework ran and recorded
         by_id = {_get_span_id(span): span for span in otel_spans}
         others = _steps_of_others(by_id, llm_span_ids)
 
@@ -1790,11 +1839,11 @@ class DecimalSpanExporter:
                 for tc in llm_call.tool_calls if not inside_a_tool else ():
                     if tc.tool_name not in for_the_answer:
                         seen_tools["called"].setdefault(tc.tool_name, {"name": tc.tool_name})
-                for tc, (part_name, call_id) in zip(
-                    llm_call.tool_calls, _semconv_tool_call_ids(attrs)
-                ):
-                    if call_id and tc.tool_name == part_name:
-                        requested_calls[call_id] = tc
+                asked_for = [(call_id, tc) for tc, (part_name, call_id)
+                             in zip(llm_call.tool_calls, _tool_call_ids(attrs))
+                             if call_id and tc.tool_name == part_name]
+                requested_calls.update(asked_for)
+                tool_turns.append(_ToolTurn(span_id_str, started_at, ended_at, asked_for, _tool_results(attrs)))
 
                 # What this call says about the run and its agent, read below.
                 calls.append(_ModelCall(
@@ -1838,6 +1887,8 @@ class DecimalSpanExporter:
                     name = str(attrs.get("gen_ai.tool.name") or attrs.get("tool.name") or name)
                     if not inside_a_tool:
                         seen_tools["called"].setdefault(name, {"name": name})
+                    if _runs_a_tool(attrs):
+                        frameworks_tools.add(span_uuid)
                     call_id = attrs.get("gen_ai.tool.call.id")
                     if call_id and "gen_ai.tool.call.result" in attrs:
                         tool_outcomes.append(
@@ -1861,6 +1912,11 @@ class DecimalSpanExporter:
                 )
                 trace_spans.append(trace_span)
 
+        for inside, step in logged:
+            step.parent_span_id = span_uuids.get(inside) if inside else None
+            seen_tools["called"].setdefault(step.name, {"name": step.name})
+            trace_spans.append(step)
+
         # CrewAI runs "Search the web" for what its model was offered, and asked for, as "search_the_web".
         # The version and the calls say the second, so the step does too.
         said = {*seen_tools["offered"], *(tc.tool_name for call in llm_calls for tc in call.tool_calls)}
@@ -1876,6 +1932,41 @@ class DecimalSpanExporter:
                 text = outcome if isinstance(outcome, str) else str(outcome)
                 record.result = text[:_TOOL_RESULT_MAX_CHARS]
                 record.status = outcome_status
+
+        # What the program's own loop ran: finished on the call that asked, and a step of the run.
+        answered_calls = _answered_calls(tool_turns)
+        for call in answered_calls:
+            if call.record.status == Status.RUNNING and call.record.result is None:
+                call.record.result = call.text[:_TOOL_RESULT_MAX_CHARS]
+                call.record.status = Status.ERROR if call.failed else Status.SUCCESS
+        tool_steps = [step for step in trace_spans if step.span_type == SpanType.TOOL]
+        for i, (call, step) in enumerate(_their_steps(answered_calls, tool_steps, frameworks_tools)):
+            given = json.dumps(call.record.args, ensure_ascii=False, default=str)[:200]
+            if step is not None:
+                # The Anthropic SDK's own tool runner records that a tool ran, and nothing it said.
+                step.input_preview = step.input_preview or given
+                step.output_preview = step.output_preview or call.text[:200] or None
+                continue
+            if call.record.tool_name in OWN_TOOLS:
+                continue  # the run says which skills it loaded
+            parent_id = _get_parent_span_id(by_id.get(call.asked.span_id))
+            while parent_id in wrapper_llm_span_ids:
+                parent_id = _get_parent_span_id(by_id.get(parent_id))
+            # When it ran isn't known, only that it did between the two model calls. So it is put
+            # right after the one that asked, and takes no time: the app says "not timed".
+            at = (call.asked.ended_at or call.told.started_at) + timedelta(microseconds=i)
+            trace_spans.append(TraceSpan(
+                id=uuid4(),
+                parent_span_id=span_uuids.get(parent_id) if parent_id else None,
+                span_type=SpanType.TOOL,
+                name=call.record.tool_name,
+                attributes={"gen_ai.tool.call.id": call.call_id},
+                status=Status.ERROR if call.failed else Status.SUCCESS,
+                started_at=at,
+                ended_at=at,
+                input_preview=given,
+                output_preview=call.text[:200],
+            ))
 
         if not trace_spans and not llm_calls:
             return None
@@ -2402,6 +2493,9 @@ _OI_TOOLCALL_NAME_RE = re.compile(
 _OI_TOOLCALL_ARGS_RE = re.compile(
     r"^llm\.output_messages\.(\d+)\.message\.tool_calls\.(\d+)\.tool_call\.function\.arguments$"
 )
+_OI_TOOLCALL_ID_RE = re.compile(
+    r"^llm\.output_messages\.(\d+)\.message\.tool_calls\.(\d+)\.tool_call\.id$"
+)
 
 
 def _semconv_tool_calls(attrs: Dict[str, Any]) -> List[ToolCallRecord]:
@@ -2487,8 +2581,20 @@ def _extract_tool_calls(attrs: Dict[str, Any]) -> List[ToolCallRecord]:
     """Pull tool calls the model made in this step from OpenInference
     ``llm.output_messages.*.message.tool_calls.*`` attributes, or from the
     GenAI-semconv ``gen_ai.output.messages`` array."""
+    return [record for record, _ in _openinference_tool_calls(attrs)] or _semconv_tool_calls(attrs)
+
+
+def _tool_call_ids(attrs: Dict[str, Any]) -> List[tuple]:
+    """``(name, call id)`` of each call :func:`_extract_tool_calls` reads, in the same order."""
+    return ([(record.tool_name, call_id) for record, call_id in _openinference_tool_calls(attrs)]
+            or _semconv_tool_call_ids(attrs))
+
+
+def _openinference_tool_calls(attrs: Dict[str, Any]) -> List[Tuple[ToolCallRecord, Optional[str]]]:
     found: Dict[tuple, Dict[str, Any]] = {}
     for key, val in attrs.items():
+        if not key.startswith("llm.output_messages."):
+            continue
         m = _OI_TOOLCALL_NAME_RE.match(key)
         if m:
             found.setdefault(m.groups(), {})["name"] = str(val)
@@ -2496,7 +2602,11 @@ def _extract_tool_calls(attrs: Dict[str, Any]) -> List[ToolCallRecord]:
         m = _OI_TOOLCALL_ARGS_RE.match(key)
         if m:
             found.setdefault(m.groups(), {})["args"] = val
-    records: List[ToolCallRecord] = []
+            continue
+        m = _OI_TOOLCALL_ID_RE.match(key)
+        if m and val:
+            found.setdefault(m.groups(), {})["id"] = str(val)
+    records: List[Tuple[ToolCallRecord, Optional[str]]] = []
     for _, info in sorted(found.items()):
         name = info.get("name")
         if not name:
@@ -2510,8 +2620,140 @@ def _extract_tool_calls(attrs: Dict[str, Any]) -> List[ToolCallRecord]:
         if not isinstance(args, dict):
             args = {}
         # Requested, not observed — see the note on the sibling extractor above.
-        records.append(ToolCallRecord(tool_name=name, status=Status.RUNNING, args=args))
-    return records or _semconv_tool_calls(attrs)
+        records.append((ToolCallRecord(tool_name=name, status=Status.RUNNING, args=args), info.get("id")))
+    return records
+
+
+# ── What an agent's own tools gave back ───────────────────────
+# A loop written on a provider's client runs its tools itself, so nothing records them: the run
+# had the model's calls and none of the tools between them. The model's next request says what
+# each one gave back, under the id the model asked with.
+
+#: How a failure reads when only the text can say so. OpenAI's API has no field for it, and
+#: Anthropic's ``is_error`` is optional.
+_FAILED_TEXT_RE = re.compile(
+    r"""\s*(?:Traceback\ \(most\ recent\ call\ last\)
+          |(?:[A-Za-z_][\w.]*)?(?:Error|ERROR|Exception)\s*[:(]
+          |\{\s*["']error["']\s*:(?!\s*(?:null|None|false|False|0\b|""|''|\{\s*\}|\[\s*\])))""", re.VERBOSE)
+
+
+def _tool_results(attrs: Dict[str, Any]) -> Dict[str, List[Tuple[str, bool]]]:
+    """``{call id: [(what the tool gave back, whether it failed)]}`` of the results a request carries.
+
+    OpenInference gives a Chat ``tool`` message, a Responses ``function_call_output`` and an
+    Anthropic ``tool_result`` one form: a message with a ``tool_call_id``. Only the request as
+    sent has Anthropic's ``is_error``, and older instrumentors kept the last of a message's results.
+    """
+    found: List[Tuple[str, Any, Any]] = []
+    for key, call_id in attrs.items():
+        if not (key.startswith("llm.input_messages.") and key.endswith(".message.tool_call_id") and call_id):
+            continue
+        message = key[:-len("tool_call_id")]
+        content = attrs.get(f"{message}content")
+        if content is None:
+            parts = (attrs.get(f"{message}contents.{i}.message_content.text") for i in itertools.count())
+            content = "".join(str(part) for part in itertools.takewhile(lambda part: part is not None, parts))
+        found.append((str(call_id), content, None))
+    request = attrs.get("input.value")
+    if isinstance(request, str) and '"tool_use_id"' in request and (
+            '"is_error"' in request or request.count('"tool_use_id"') > len(found)):
+        found = _anthropic_results(request) or found
+    results: Dict[str, List[Tuple[str, bool]]] = {}
+    for call_id, content, is_error in found:
+        text = _text_of_blocks(content)
+        failed = is_error if isinstance(is_error, bool) else bool(_FAILED_TEXT_RE.match(text))
+        results.setdefault(call_id, []).append((text, failed))
+    return results
+
+
+def _text_of_blocks(content: Any) -> str:
+    """The words of a result given as a list of content blocks, or as that list's JSON. Any other as it is."""
+    text = content if isinstance(content, str) else "" if content is None else json.dumps(content, default=str)
+    blocks = _from_json(text) if text.startswith("[{") else None
+    if not isinstance(blocks, list) or not all(isinstance(block, dict) and "type" in block for block in blocks):
+        return text
+    words = [block["text"] for block in blocks if isinstance(block.get("text"), str)]
+    return "\n".join(words) or text
+
+
+def _anthropic_results(request: str) -> List[Tuple[str, Any, Any]]:
+    """``(tool_use_id, content, is_error)`` of each ``tool_result`` in a Messages request, as sent."""
+    sent = _from_json(request)
+    messages = sent.get("messages") if isinstance(sent, dict) else None
+    contents = [message.get("content") for message in messages if isinstance(message, dict)
+                ] if isinstance(messages, list) else []
+    return [(str(block["tool_use_id"]), block.get("content"), block.get("is_error"))
+            for content in contents if isinstance(content, list)
+            for block in content if isinstance(block, dict) and block.get("tool_use_id")]
+
+
+class _ToolTurn(NamedTuple):
+    """One call to a model: the tools it asked for, and what it was told tools gave back."""
+
+    span_id: Optional[str]
+    started_at: Optional[datetime]
+    ended_at: Optional[datetime]
+    asked: List[Tuple[str, ToolCallRecord]]
+    told: Dict[str, List[Tuple[str, bool]]]
+
+
+class _AnsweredCall(NamedTuple):
+    """A tool a model asked for, and the later call to a model that was told what it gave back."""
+
+    call_id: str
+    record: ToolCallRecord
+    asked: _ToolTurn
+    told: _ToolTurn
+    text: str
+    failed: bool
+
+
+def _answered_calls(turns: List[_ToolTurn]) -> List[_AnsweredCall]:
+    """Each tool call of these model calls whose result a later one carries, once.
+
+    A request also carries the conversation so far: a result whose call isn't open here belongs to
+    an earlier turn, which has it already. Some servers number their calls afresh on every reply, so
+    of several results under one id it is the last that answers.
+    """
+    answered: List[_AnsweredCall] = []
+    waiting: Dict[str, List[Tuple[_ToolTurn, ToolCallRecord]]] = {}
+    for turn in sorted((turn for turn in turns if turn.started_at), key=lambda turn: turn.started_at or 0):
+        for call_id, results in turn.told.items():
+            for (asked, record), (text, failed) in zip(
+                    reversed(waiting.pop(call_id, [])), reversed(results)):
+                answered.append(_AnsweredCall(call_id, record, asked, turn, text, failed))
+        for call_id, record in turn.asked:
+            waiting.setdefault(call_id, []).append((turn, record))
+    return answered
+
+
+def _their_steps(
+    calls: List[_AnsweredCall], steps: List[TraceSpan], frameworks: Set[Any],
+) -> List[Tuple[_AnsweredCall, Optional[TraceSpan]]]:
+    """Each answered call with the one of the run's tool ``steps`` that is about it, None when none is.
+
+    A framework records its own tools, and a program may log one. A step is a call's when it has the
+    call's id, or the tool's name and a time between the two model calls. ``frameworks`` are the ids
+    of the steps a framework recorded: one of those there under another name is still the call's.
+    """
+    found: List[Optional[TraceSpan]] = [None] * len(calls)
+    free = list(steps)
+
+    def between(call: _AnsweredCall, step: TraceSpan) -> bool:
+        return bool(step.started_at and step.ended_at
+                    and call.asked.started_at <= step.ended_at and step.started_at <= call.told.started_at)
+
+    for is_its_step in (
+        lambda call, step: call.call_id == str(step.attributes.get("gen_ai.tool.call.id")),
+        lambda call, step: _letters(call.record.tool_name) == _letters(step.name) and between(call, step),
+        lambda call, step: step.id in frameworks and between(call, step),
+    ):
+        for i, call in enumerate(calls):
+            step = None if found[i] else next((step for step in free if is_its_step(call, step)), None)
+            if step is not None:
+                found[i] = step
+                free.remove(step)
+    return list(zip(calls, found))
 
 
 def _tools_offered(attrs: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -2627,6 +2869,12 @@ _MSG_KEY_RES = {
         re.compile(r"^llm\.output_messages\.(\d+)\.message\.(role|content)$"),
         re.compile(r"^gen_ai\.completion\.(\d+)\.(role|content)$"),
     ),
+}
+
+#: How every key of a direction's messages starts, those below included.
+_MSG_KEY_STARTS = {
+    "input": ("llm.input_messages.", "gen_ai.prompt."),
+    "output": ("llm.output_messages.", "gen_ai.completion."),
 }
 
 # A multi-part (multi-modal) OpenInference message puts its text under
@@ -2838,6 +3086,9 @@ def _messages_from_attrs(
     parts: Dict[int, Dict[int, str]] = {}
     call_fields: Dict[int, Dict[int, Dict[str, str]]] = {}
     for key, val in attrs.items():
+        # A long conversation's span has thousands of these, and this reads it several times.
+        if not key.startswith(_MSG_KEY_STARTS[direction]):
+            continue
         part = _MSG_PART_RES[direction].match(key)
         if part:
             parts.setdefault(int(part.group(1)), {})[int(part.group(2))] = str(val)

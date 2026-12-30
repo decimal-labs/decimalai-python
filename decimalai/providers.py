@@ -447,7 +447,7 @@ def _ensure_pipeline(agent_name: Optional[str], tracer_provider: Any = None, *,
     if hasattr(current, "add_span_processor"):
         provider = current
     else:
-        provider = TracerProvider()
+        provider = TracerProvider(span_limits=_otel.span_limits())
         trace_api.set_tracer_provider(provider)
     exporter._provider = provider
     provider.add_span_processor(_AgentNameStamper())

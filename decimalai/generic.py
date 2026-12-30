@@ -279,28 +279,8 @@ class TraceContext:
         status: str = "success",
     ) -> None:
         """Log a tool/function call within this trace."""
-        now = datetime.now(timezone.utc)
-        started = now
-        if latency_ms:
-            from datetime import timedelta
-
-            started = now - timedelta(milliseconds=latency_ms)
-
-        try:
-            st = Status(status)
-        except ValueError:
-            st = Status.SUCCESS
-
-        span = TraceSpan(
-            span_type=SpanType.TOOL,
-            name=name,
-            status=st,
-            started_at=started,
-            ended_at=now,
-            input_preview=str(input)[:200] if input else None,
-            output_preview=str(output)[:200] if output else None,
-        )
-        self._spans.append(span)
+        self._spans.append(_tool_step(name=name, input=input, output=output,
+                                      latency_ms=latency_ms, status=status))
 
         # Accumulate tool for manifest auto-detection (name only)
         if name not in self._seen_tools:
@@ -899,14 +879,47 @@ def log_llm_call(**kwargs: Any) -> None:
     ctx.log_llm_call(**kwargs)
 
 
+def _tool_step(
+    *, name: str, input: Any = None, output: Any = None,
+    latency_ms: Optional[int] = None, status: str = "success",
+) -> TraceSpan:
+    now = datetime.now(timezone.utc)
+    started = now
+    if latency_ms:
+        from datetime import timedelta
+
+        started = now - timedelta(milliseconds=latency_ms)
+
+    try:
+        st = Status(status)
+    except ValueError:
+        st = Status.SUCCESS
+
+    return TraceSpan(
+        span_type=SpanType.TOOL,
+        name=name,
+        status=st,
+        started_at=started,
+        ended_at=now,
+        input_preview=str(input)[:200] if input else None,
+        output_preview=str(output)[:200] if output else None,
+    )
+
+
 def log_tool_call(**kwargs: Any) -> None:
     """Log a tool call on the current active trace.
 
-    Convenience function — calls ``ctx.log_tool_call()`` on the active trace.
+    Convenience function — calls ``ctx.log_tool_call()`` on the active trace, or adds the
+    tool to the ``agent_config()`` run open here, which has no trace of this kind.
     """
     ctx = _get_current_trace()
     if ctx is None:
-        from ._config import DecimalConfigError
+        from . import otel
+        from ._config import DecimalConfigError, _disabled_by_init, _keyless
+
+        # Switched off or without a key a run has no trace, and the program is the same.
+        if otel.log_tool_step(_tool_step(**kwargs)) or _disabled_by_init() or _keyless():
+            return
 
         raise DecimalConfigError(
             "No active trace. Use @decimalai.trace() or decimalai.start_trace() first."
