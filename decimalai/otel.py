@@ -1846,7 +1846,7 @@ class DecimalSpanExporter:
                 if failure and not llm_call.output:
                     llm_call.output = {"error": failure}
                 llm_calls.append(llm_call)
-                if _streamed_without_usage(attrs, llm_call):
+                if name != _RESPONSES_API_SPAN and _streamed_without_usage(attrs, llm_call):
                     _say_streams_need_usage()
 
                 # Harvest tools for manifest auto-detection. Frameworks that
@@ -2447,6 +2447,10 @@ def _streamed_without_usage(attrs: Dict[str, Any], call: LlmCallRecord) -> bool:
     options = asked.get("stream_options")
     return not (isinstance(options, dict) and options.get("include_usage"))
 
+
+#: OpenInference's name for a Responses API call. It counts its tokens without being asked, so a stream
+#: with none was left before its end, and OpenAI refuses a request that has the option.
+_RESPONSES_API_SPAN = "Response"
 
 _told_about_stream_usage = False
 

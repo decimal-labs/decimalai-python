@@ -672,6 +672,14 @@ def openai_client(request: Any) -> Any:
             return http.Response(200, json={"id": "m", "model": asked["model"], "results": []})
         if sent.url.path.endswith("/speech"):
             return http.Response(200, content=b"RIFF")
+        if asked.get("stream") and sent.url.path.endswith("/responses"):
+            begun = {"id": "r", "object": "response", "created_at": 0, "model": asked["model"], "output": [],
+                     "parallel_tool_calls": True, "tool_choice": "auto", "tools": [], "status": "in_progress"}
+            events = [{"type": "response.created", "sequence_number": 0, "response": begun},
+                      {"type": "response.output_text.delta", "sequence_number": 1, "item_id": "m", "output_index": 0,
+                       "content_index": 0, "delta": ANSWERED, "logprobs": []}]
+            said = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+            return http.Response(200, headers={"content-type": "text/event-stream"}, content=said.encode())
         if asked.get("stream"):
             told = (asked.get("stream_options") or {}).get("include_usage")
             chat["object"] = "chat.completion.chunk"
@@ -726,6 +734,16 @@ def test_a_stream_without_token_counts_says_once_how_to_get_them(platform, opena
     assert [run.llm_calls[0].input_tokens for run in platform.runs_of()] == [None, None]
     (line,) = [record.getMessage() for record in caplog.records if "token counts" in record.getMessage()]
     assert 'stream_options={"include_usage": True}' in line
+
+
+def test_a_responses_stream_cut_short_is_not_told_to_ask_for_them(platform, openai_client, told_nothing_yet, caplog):
+    """OpenAI answers `stream_options.include_usage` there with a 400, so the advice broke the program."""
+    with caplog.at_level(logging.WARNING, logger="decimalai.otel"):
+        for _ in openai_client.responses.create(model="gpt-4o-mini", input=ASKED, stream=True):
+            pass
+    (run,) = platform.runs_of()
+    assert [call.input_tokens for call in run.llm_calls] == [None]
+    assert "token counts" not in caplog.text
 
 
 @pytest.mark.parametrize("call", ["a stream that asks for them", "a call that does not stream"])
