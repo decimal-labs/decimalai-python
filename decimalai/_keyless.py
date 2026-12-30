@@ -1219,8 +1219,8 @@ def _say_not_recorded(project: Any, agent_name: str, copied: Sequence[str], *, c
         return False
     lead = (f"created agent {agent_name!r} in your DecimalAI workspace and copied {', '.join(copied)} onto it"
             if created else f"copied {', '.join(copied)} onto agent {agent_name!r} in your DecimalAI workspace")
-    _say(f"{lead}. {project.rel(project.state_dir)} can't be written here to note that, so each start does it "
-         "again, even after you change the agent's skills in the dashboard. Run your program once where the "
+    _say(f"{lead}. {project.rel(project.state_dir)} can't be written here, so the next start does this again, even "
+         "if you change the agent's skills in the dashboard. To do it only once, run your program where the "
          f"project's files can be written, and commit {project.rel(link_path(project))}.")
     return created
 
