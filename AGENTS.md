@@ -21,10 +21,11 @@ an agent change against recorded traces.
 ## Install
 
 ```bash
-pip install decimalai          # core: tracing, CLI, manifests, skills
-uv pip install decimalai       # same, via uv
-pip install "decimalai[all]"   # all framework/provider adapters
+pip install decimalai
 ```
+
+That is the core: tracing, CLI, manifests, skills. With uv: `uv pip install decimalai`. With all
+framework and provider adapters: `pip install "decimalai[all]"`.
 
 Adapter extras (core stays thin; install the one matching the user's stack):
 `[langchain]`, `[langgraph]`, `[openai]`, `[openai-agents]`, `[anthropic]`, `[google-genai]`, `[llamaindex]`,
@@ -32,19 +33,23 @@ Adapter extras (core stays thin; install the one matching the user's stack):
 
 ## Try a skill (no key)
 
+Search the public registry, with each skill's test results, then add one. `add` prints how to try it:
+
 ```bash
-decimalai skills search browser automation   # the public registry, with each skill's test results
-decimalai skills add playwright-cli          # installs it, then prints how to try it
+decimalai skills search browser automation
+decimalai skills add playwright-cli
 ```
 
 ## Demo / smoke test
 
 ```bash
-export DECIMAL_API_KEY="dai_sk_..."   # free key from https://app.decimal.ai/settings
-decimalai demo regression             # seeds a reference agent, runs the real regression pipeline
-decimalai demo skills                 # seeds the skills demo
-decimalai demo reset                  # removes all demo data
+export DECIMAL_API_KEY="dai_sk_..."
+decimalai demo regression
 ```
+
+The key is free, from https://app.decimal.ai/settings. `demo regression` seeds a reference agent and
+runs the real regression pipeline, `demo skills` seeds the skills demo, and `demo reset` removes all
+demo data.
 
 The demo needs an API key (it seeds data into a workspace). Its numbers come from a seeded
 reference agent — illustrative, not customer traffic. Keyless commands: `decimalai skills search`,
@@ -93,8 +98,10 @@ Environment variables: `DECIMAL_API_KEY`, `DECIMAL_BASE_URL` (default `https://a
 pip install -e ".[dev]"
 python -m pytest tests/ -q --ignore=tests/test_langchain_compat.py --ignore=tests/conformance
 ruff check decimalai/ --select I,E,W,F --ignore E501,E402,F821,F841
-git grep -nE 'decimal[-_]ai'   # must find nothing
+git grep -nE 'decimal[-_]ai'
 ```
+
+The last one must find nothing.
 
 Default pytest run excludes `integration` and `live_llm` markers (they need a live backend /
 provider keys). CI additionally runs the LangChain compatibility matrix.
@@ -104,11 +111,12 @@ provider keys). CI additionally runs the LangChain compatibility matrix.
 One contract, graded against every framework adapter on real HTTP payloads — the suite that
 answers "does this adapter actually emit a valid trace?", which 626 mock-driven adapter tests
 never could. Tier A is hermetic (stub models, a local probe server, no key, no backend), so it
-gates every push. This repo has no Makefile; the one command is:
+gates every push. This repo has no Makefile; the one command, after installing the eleven frameworks the drivers drive, takes about 90 s and ends
+with the matrix:
 
 ```bash
-pip install -e ".[dev,conformance-tests]"    # the eleven frameworks the drivers drive
-python -m pytest tests/conformance -q -rs -m conformance   # ~90s; ends with the matrix
+pip install -e ".[dev,conformance-tests]"
+python -m pytest tests/conformance -q -rs -m conformance
 ```
 
 `pip install -e ".[dev]"` alone is enough to run `tests/conformance/test_coverage.py`, the guard

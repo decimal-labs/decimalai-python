@@ -91,9 +91,10 @@ and [docs.decimal.ai/sdk/python](https://docs.decimal.ai/sdk/python).
 ## Requirements
 
 ```bash
-pip install decimalai          # Core SDK
-pip install 'decimalai[evals]' # With LLM evaluators
+pip install decimalai
 ```
+
+With the LLM evaluators: `pip install 'decimalai[evals]'`.
 
 Get your API key at [app.decimal.ai/settings](https://app.decimal.ai/settings).
 

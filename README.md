@@ -68,9 +68,9 @@ Other commands that need no key:
 
 ```bash
 pip install decimalai
-# or
-uv pip install decimalai
 ```
+
+With uv: `uv pip install decimalai`.
 
 Requires **Python 3.10+** (`pip` won't install current releases on older Pythons). The `[adk]`, `[pydantic-ai]` and `[all]` extras need **Python 3.11+**: the google-adk and pydantic-ai-slim releases they install require it. On Python 3.10 pip does not refuse them; it installs an older decimalai instead (see [below](https://github.com/decimal-labs/decimalai-python#when-pip-installs-an-older-decimalai)).
 
@@ -80,14 +80,15 @@ Each framework extra supports the framework's latest release only, and floors it
 
 The core install is deliberately thin (tracing, CLI, manifests, skills). Framework and provider adapters ship as extras — install the one matching your stack:
 
-```bash
-pip install "decimalai[langchain]"       # LangChain (add [langgraph] for LangGraph)
-pip install "decimalai[openai-agents]"   # OpenAI Agents SDK
-pip install "decimalai[openai]"          # OpenAI SDK: your own Chat Completions / Responses loop
-pip install "decimalai[google-genai]"    # Gemini API (google-genai): your own Gemini calls
-pip install "decimalai[anthropic]"       # Anthropic Messages API
-pip install "decimalai[all]"             # every framework adapter (not [evals]; see below)
-```
+| Your agent uses | Install |
+|---|---|
+| LangChain | `pip install "decimalai[langchain]"` |
+| LangGraph | `pip install "decimalai[langchain,langgraph]"` |
+| OpenAI Agents SDK | `pip install "decimalai[openai-agents]"` |
+| OpenAI SDK: your own Chat Completions / Responses loop | `pip install "decimalai[openai]"` |
+| Gemini API (google-genai): your own Gemini calls | `pip install "decimalai[google-genai]"` |
+| Anthropic Messages API | `pip install "decimalai[anthropic]"` |
+| Several of these: every framework adapter (not `[evals]`, see below) | `pip install "decimalai[all]"` |
 
 Available extras: `[langchain]`, `[langgraph]`, `[openai]`, `[openai-agents]`, `[anthropic]`, `[google-genai]`, `[llamaindex]`, `[claude-agent-sdk]`, `[pydantic-ai]`, `[adk]`, `[evals]`, `[all]`.
 
@@ -100,11 +101,16 @@ Extras that cannot be installed together are not an error to pip. It goes back t
 - `[evals]` together with `[openai]`, `[openai-agents]`, `[pydantic-ai]` or `[all]`, on any Python.
 - `[adk]`, `[pydantic-ai]` or `[all]` on Python 3.10.
 
-Check the version you got, and put a floor on decimalai itself so pip names the conflict instead of falling back:
+Check the version you got. `Version: 0.13.9` means pip fell back:
 
 ```bash
-pip show decimalai                       # Version: 0.13.9 means pip fell back
-pip install "decimalai[adk]>=0.14"       # fails with an error rather than install 0.13.9
+pip show decimalai
+```
+
+Put a floor on decimalai itself, and pip names the conflict and stops instead of installing 0.13.9:
+
+```bash
+pip install "decimalai[adk]>=0.14"
 ```
 
 ## Quick Start
@@ -396,15 +402,15 @@ def run_agent(query):
 
 ### Environment Variable Setup (No Code Changes)
 
+Set two variables and run your app. Tracing starts when `decimalai` is imported:
+
 ```bash
 export DECIMAL_API_KEY=dai_sk_...
-export DECIMAL_AUTO_TRACE=langchain   # or "openai-agents", "crewai", "llamaindex", ...
-# export DECIMALAI_SKILLS=0           # crewai: tracing only, no skill routing
-# Just run your app — tracing activates on import
+export DECIMAL_AUTO_TRACE=langchain
 python app.py
 ```
 
-`DECIMAL_AUTO_TRACE=<framework>` runs the matching `decimalai.init()` framework flag at import. On `crewai` that includes the skill loader: each task's description goes to the platform's router, and a skills menu (plus a skill body) is added to the prompt. `langchain` and `openai-agents` trace only; an agent gets its skills from its framework's `agent_config()`. Google ADK has no flag: put `DecimalAIPlugin()` in your `App` ([above](#google-adk)). `DECIMALAI_SKILLS=0` (or `false`/`no`/`off`) keeps it to tracing; it is the default of `init(skills=...)`, so it applies to the flags in code too, and an explicit `skills=` argument wins over it.
+`DECIMAL_AUTO_TRACE=<framework>` (`langchain`, `openai-agents`, `crewai`, `llamaindex`, ...) runs the matching `decimalai.init()` framework flag at import. On `crewai` that includes the skill loader: each task's description goes to the platform's router, and a skills menu (plus a skill body) is added to the prompt. `langchain` and `openai-agents` trace only; an agent gets its skills from its framework's `agent_config()`. Google ADK has no flag: put `DecimalAIPlugin()` in your `App` ([above](#google-adk)). `DECIMALAI_SKILLS=0` (or `false`/`no`/`off`) keeps it to tracing; it is the default of `init(skills=...)`, so it applies to the flags in code too, and an explicit `skills=` argument wins over it.
 
 ## Skills
 
@@ -450,17 +456,21 @@ router.fork("playwright-cli")
 For a runtime that loads SKILL.md folders itself, install registry skills into the project, like packages:
 
 ```bash
-decimalai skills add playwright-cli # record it in .decimal/skills.toml, write .agents/skills/<name>/, lock its bytes
-decimalai skills install --frozen   # CI and Docker: exactly what .decimal/skills.lock records, or a refusal
-decimalai skills update             # move `latest` entries to the newest version
-decimalai skills status             # installed folders against the lock, and ./skills against the platform
-decimalai skills verify             # what a native skill loader would reject
-decimalai skills remove playwright-cli
-decimalai skills scan ./skills      # local deterministic Tier-1 safety scan (free, offline)
-decimalai skills review my-skill    # server-side LLM Tier-2 intent + Tier-3 content safety review
-decimalai skills benchmark ./my-skill   # hosted verified A/B benchmark suite (metered)
-decimalai skills push results.json  # upload local `skillevaluation run` output (unverified)
+decimalai skills add playwright-cli
 ```
+
+| Command | What it does |
+|---|---|
+| `decimalai skills add playwright-cli` | Records it in `.decimal/skills.toml`, writes `.agents/skills/<name>/` and locks its bytes |
+| `decimalai skills install --frozen` | For CI and Docker: installs exactly what `.decimal/skills.lock` records, or refuses |
+| `decimalai skills update` | Moves `latest` entries to the newest version |
+| `decimalai skills status` | Compares the installed folders with the lock, and `./skills` with the platform |
+| `decimalai skills verify` | Names what a native skill loader would reject |
+| `decimalai skills remove playwright-cli` | Takes the skill out of the project |
+| `decimalai skills scan ./skills` | Local, deterministic safety scan (free, offline) |
+| `decimalai skills review my-skill` | Safety review by a model, on DecimalAI: the skill's intent and content |
+| `decimalai skills benchmark ./my-skill` | Runs the skill's tests with and without it, on DecimalAI (metered) |
+| `decimalai skills push results.json` | Uploads the output of a local `skillevaluation run` (unverified) |
 
 Commit `.decimal/skills.toml` and `.decimal/skills.lock`. A folder you edited by hand is never replaced without `--force`, which backs it up first. Without an API key, `add`, `install` and `update` work anonymously for public skills. Each of these commands exits with a code listed in `decimalai skills --help`, and the same engine is `from decimalai import skillpkg` in Python; `router.status()` and `router.update_skills()` run `skills status` and `skills update` for the project.
 
@@ -598,14 +608,14 @@ The regression demo (`decimalai demo regression`) runs the real pipeline on a **
 
 <img src="https://raw.githubusercontent.com/decimal-labs/decimalai-python/main/docs/assets/sdk-demo.gif" alt="decimalai demo regression — seeding a reference agent, then the manifest-impact report: graded changes, risk breakdown, verdict" width="780">
 
-The regression demo seeds a reference agent (v1 → v2 + a trace corpus) into your workspace and runs the exact pipeline a real PR check runs. It needs a free API key — that's the only setup:
+The regression demo seeds a reference agent (v1 → v2 + a trace corpus) into your workspace and runs the exact pipeline a real PR check runs. It needs a free API key, from [app.decimal.ai/settings](https://app.decimal.ai/settings) — that's the only setup:
 
 ```bash
-export DECIMAL_API_KEY="dai_sk_..."   # free key from app.decimal.ai/settings
-decimalai demo regression             # → impact report: what your next change would break
-decimalai demo skills                 # seed the ranked-skills demo workspace
-decimalai compat-check support-agent  # check training-data compatibility across latest manifests
+export DECIMAL_API_KEY="dai_sk_..."
+decimalai demo regression
 ```
+
+It prints an impact report: what your next change would break. Two related commands: `decimalai demo skills` seeds the ranked-skills demo workspace, and `decimalai compat-check support-agent` checks training-data compatibility across an agent's latest manifests.
 
 The impact report it produces looks like this — captured with the SDK's `decimalai regression-check` against the seeded reference agent, trimmed:
 
@@ -663,14 +673,21 @@ ds = decimalai.load_hf_dataset("ds_abc123")
 
 ### CLI
 
+Pull the latest version:
+
 ```bash
-# Pull latest version
 decimalai datasets pull ds_abc123 -o ./training_data.jsonl
+```
 
-# Pull specific version as Parquet
+Pull one version, as Parquet:
+
+```bash
 decimalai datasets pull ds_abc123 -o ./data.parquet --version v2
+```
 
-# Push to HuggingFace Hub
+Push to the Hugging Face Hub:
+
+```bash
 decimalai datasets push-to-hub ds_abc123 my-org/support-agent-sft
 ```
 
@@ -777,10 +794,10 @@ Don't trust it — test it. The first-tier scan is deterministic and findings ar
 pip install -e ".[dev]"
 python -m pytest tests/ -q --ignore=tests/test_langchain_compat.py
 ruff check decimalai/ --select I,E,W,F --ignore E501,E402,F821,F841
-git grep -nE 'decimal[-_]ai'   # must find nothing — the package is 'decimalai', no separator
+git grep -nE 'decimal[-_]ai'
 ```
 
-Run these before opening a PR. CI runs the same commands, plus the LangChain compatibility matrix in `tests/test_langchain_compat.py`. See [`AGENTS.md`](https://github.com/decimal-labs/decimalai-python/blob/main/AGENTS.md) if you're pointing an AI coding agent at this repo.
+Run these before opening a PR. The last one must find nothing: the package is `decimalai`, with no separator. CI runs the same commands, plus the LangChain compatibility matrix in `tests/test_langchain_compat.py`. See [`AGENTS.md`](https://github.com/decimal-labs/decimalai-python/blob/main/AGENTS.md) if you're pointing an AI coding agent at this repo.
 
 ## Documentation
 

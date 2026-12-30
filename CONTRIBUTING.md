@@ -9,11 +9,11 @@ skills, so the bar is compatibility: code here runs inside other people's applic
 pip install -e ".[dev]"
 python -m pytest tests/ -q --ignore=tests/test_langchain_compat.py
 ruff check decimalai/ --select I,E,W,F --ignore E501,E402,F821,F841
-git grep -nE 'decimal[-_]ai'   # must find nothing — the package is 'decimalai', no separator
+git grep -nE 'decimal[-_]ai'
 ```
 
-CI runs the same commands, plus the LangChain compatibility matrix in
-`tests/test_langchain_compat.py`.
+The last one must find nothing: the package is `decimalai`, with no separator. CI runs the same
+commands, plus the LangChain compatibility matrix in `tests/test_langchain_compat.py`.
 
 ## What a PR is expected to contain
 
