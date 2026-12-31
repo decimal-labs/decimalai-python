@@ -326,32 +326,37 @@ def _outgoing_manifest(payload: Any) -> Any:
     return manifest_without_text(payload)
 
 
-def _scrub_surrogates(value: Any) -> Any:
-    """Make a serialized payload safe to UTF-8 encode for upload.
+def _scrub_text(value: Any) -> Any:
+    """Make a serialized payload's text safe to send and to store.
 
-    A lone UTF-16 surrogate (e.g. ``"\\ud800"``) is a valid Python ``str`` but
-    cannot be encoded to UTF-8, so httpx's ``json=`` encoder
-    (``ensure_ascii=False``) raises ``UnicodeEncodeError`` and crashes
-    ``ingest_trace`` / ``ingest_traces_batch`` / ``register_manifest`` in the
-    caller's process *before any request is sent*. A compliant client cannot put
-    a lone surrogate on the wire, so we scrub the serialized copy — replacing
-    un-encodable code points with the UTF-8 ``replace`` substitute — and proceed,
-    rather than failing the whole upload. Operates on the serialized dict/list (never the caller's
-    model), recurses into nested containers, and is a no-op for clean strings.
-    Pairs with the server-side global backstop.
+    Two characters a Python ``str`` can hold would each cost the whole upload:
+
+    - A lone UTF-16 surrogate (e.g. ``"\\ud800"``) cannot be encoded to UTF-8, so
+      httpx's ``json=`` encoder (``ensure_ascii=False``) raises
+      ``UnicodeEncodeError`` in the caller's process *before any request is sent*.
+      It becomes the UTF-8 ``replace`` substitute.
+    - A NUL (``"\\x00"``) is one Postgres can't store in text, so the platform refuses
+      the run, or leaves it out of a batch. It is dropped, as the platform does
+      with one in an imported skill.
+
+    Operates on the serialized dict/list (never the caller's model), recurses into
+    nested containers, and is a no-op for clean strings. Pairs with the
+    server-side global backstop.
     """
     if isinstance(value, str):
+        if "\x00" in value:
+            value = value.replace("\x00", "")
         try:
             value.encode("utf-8")
             return value
         except UnicodeEncodeError:
             return value.encode("utf-8", "replace").decode("utf-8")
     if isinstance(value, dict):
-        return {_scrub_surrogates(k): _scrub_surrogates(v) for k, v in value.items()}
+        return {_scrub_text(k): _scrub_text(v) for k, v in value.items()}
     if isinstance(value, list):
-        return [_scrub_surrogates(v) for v in value]
+        return [_scrub_text(v) for v in value]
     if isinstance(value, tuple):
-        return tuple(_scrub_surrogates(v) for v in value)
+        return tuple(_scrub_text(v) for v in value)
     return value
 
 
@@ -888,7 +893,7 @@ class DecimalAIClient:
             skipped: IngestionSkipped = {"status": "skipped", "reason": "manifest_only_mode"}
             return skipped
         payload = _outgoing_trace(_with_skill_identity(
-            _scrub_surrogates(trace.model_dump(mode="json")), _skill_index()), trace)
+            _scrub_text(trace.model_dump(mode="json")), _skill_index()), trace)
         payload = _that_fits(payload)
         try:
             from .evidence import observe_trace
@@ -920,7 +925,7 @@ class DecimalAIClient:
             return skipped
         index = _skill_index()
         payload = [
-            _outgoing_trace(_with_skill_identity(_scrub_surrogates(t.model_dump(mode="json")), index), t)
+            _outgoing_trace(_with_skill_identity(_scrub_text(t.model_dump(mode="json")), index), t)
             for t in traces
         ]
         try:
@@ -953,7 +958,7 @@ class DecimalAIClient:
         # Raw payloads come from custom pipelines / non-Python sources, exactly
         # where lone UTF-16 surrogates are most likely — scrub them or httpx's
         # JSON encoder raises UnicodeEncodeError before the request is built.
-        payload = _outgoing_trace(_scrub_surrogates(payload))
+        payload = _outgoing_trace(_scrub_text(payload))
         _warn_if_strict_manifest_missing(bool(payload.get("manifest_id")))
         resp = self._request_with_retry(
             "POST", "/api/v1/traces", json=payload, idempotent=True
@@ -975,7 +980,7 @@ class DecimalAIClient:
                 "skipped_count": len(payloads),
             }
             return skipped
-        payloads = [_outgoing_trace(_scrub_surrogates(p)) for p in payloads]
+        payloads = [_outgoing_trace(_scrub_text(p)) for p in payloads]
         _warn_if_strict_manifest_missing(
             all(p.get("manifest_id") for p in payloads) if payloads else True
         )
@@ -1389,7 +1394,7 @@ class DecimalAIClient:
         not to answer. The sender (`_one_attempt_per_request`), a CI step and
         ``decimalai.register_manifest()`` (`_patiently`) have nothing else to go by, and wait.
         """
-        payload = _outgoing_manifest(_scrub_surrogates(manifest.model_dump(mode="json")))
+        payload = _outgoing_manifest(_scrub_text(manifest.model_dump(mode="json")))
 
         # `_request_with_retry`, not a bare `_http.post` — the same fix as the
         # agent-prompt read above, for the same reason.
@@ -1584,7 +1589,7 @@ class DecimalAIClient:
         if metadata:
             payload["metadata"] = metadata
         resp = self._request_with_retry(
-            "POST", f"/api/v1/traces/{_q(trace_id)}/eval-scores", json=payload,
+            "POST", f"/api/v1/traces/{_q(trace_id)}/eval-scores", json=_scrub_text(payload),
         )
         logger.debug("Pushed %d eval scores to trace %s", len(scores), str(trace_id)[:8])
         return resp.json()
