@@ -132,6 +132,22 @@ def test_google_adk(client, answer, failed, args):
     assert _tools(client) == ([status], [status])
 
 
+def test_google_adks_tool_that_waits_for_a_persons_approval(client):
+    """It hasn't run, so it hasn't failed, though ADK's answer for the model is an "error"."""
+    pytest.importorskip("google.adk")
+    from google.adk.tools import FunctionTool
+
+    from tests.test_adk_plugin import _reply, _scripted_runner, _stream
+
+    def refund(order: str) -> Any:
+        """Refund an order."""
+        raise AssertionError("nobody approved it")
+
+    _stream(_scripted_runner([[_reply(call=("refund", ARGS, "call_1"))], [_reply("done")]],
+                             tools=[FunctionTool(refund, require_confirmation=True)]))
+    assert _tools(client) == (["success"], ["success"])
+
+
 def test_google_adks_mcp_tool():
     pytest.importorskip("google.adk")
     pytest.importorskip("mcp")

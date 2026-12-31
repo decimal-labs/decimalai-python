@@ -109,6 +109,7 @@ and patch releases are fixes.
   success, so a tool that broke on every call looked fine. That covers `handle_tool_error` and `ToolMessage(status="error")`
   in LangChain, `{"status": "error", "error_message": …}` and `{"error": …}` in Google ADK, `function_tool(timeout=…)` in
   the OpenAI Agents SDK, and any failed tool of a LlamaIndex agent. The run itself is still a success when it answered.
+  An ADK tool that is waiting for a person's approval hasn't failed.
 - Pydantic AI on Claude: a run's full timeline showed each model call twice, one inside the other. It shows it once.
   The number of calls, the tokens and the cost were right already.
 

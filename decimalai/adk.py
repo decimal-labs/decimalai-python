@@ -438,6 +438,13 @@ def _handed_back_an_error(tool: Any, result: Any) -> bool:
         return isinstance(result, dict) and bool(result.get("error"))
 
 
+def _waits_for_approval(tool_context: Any, call_id: Optional[str]) -> bool:
+    """Whether this call asked a person to approve it (``require_confirmation``) and hasn't run. ADK answers the
+    model ``{"error": "This tool call requires confirmation, ..."}`` meanwhile."""
+    asked = getattr(getattr(tool_context, "actions", None), "requested_tool_confirmations", None)
+    return isinstance(asked, dict) and call_id in asked
+
+
 # ── native mode: ADK's own SkillToolset ─────────────────────
 #
 # Recognised by class name and module, through the MRO, like `_is_skill_tool`:
@@ -1491,7 +1498,8 @@ def _plugin_class() -> Any:
                 if state.llm_calls:
                     state.llm_calls[-1].tool_calls.append(target)
             target.result = recorded
-            failed = error is not None or _handed_back_an_error(tool, result)
+            failed = error is not None or (
+                _handed_back_an_error(tool, result) and not _waits_for_approval(tool_context, call_id))
             if failed:
                 target.status = Status.ERROR
             if error is not None:
