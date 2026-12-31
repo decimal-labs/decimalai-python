@@ -14,7 +14,8 @@ and patch releases are fixes.
   to stderr, and only on a terminal: not in CI, a notebook or pytest. `DECIMALAI_RUN_LINE=0` turns it off.
 - You can score any run in your own code, because every integration can now give you the run's id. Pass a function as
   `on_trace=` to `instrument()` for the OpenAI Agents SDK, LlamaIndex, the Claude Agent SDK or `decimalai.otel`. It gets
-  a copy of each finished run, as it already did elsewhere: `decimalai.eval(run.id, score=1.0, name="solved")`.
+  a copy of each finished run, as it already did elsewhere, before the run is sent. So keep its `id` there, and score the
+  run after `decimalai.flush()`: `decimalai.eval(run_id, score=1.0, name="solved")`.
   A run made there inside `decimalai.start_trace()` is now filed as part of that one, as in the other integrations.
 - `decimalai.evaluate(..., max_turns=30)` gives each case of an OpenAI Agents SDK agent that many turns. It was always
   the SDK's 10, so a case that needed more ended as an error.
@@ -103,8 +104,8 @@ and patch releases are fixes.
 - `decimalai.log_tool_call()` no longer stops an agent's program with "No active trace". In an agent you write as a loop
   on OpenAI's, Anthropic's or Gemini's client it adds the tool to the run. In a tool that a framework calls (LangChain,
   the OpenAI Agents SDK, Google ADK, LlamaIndex, Pydantic AI, CrewAI, the Claude Agent SDK), which is on the run already,
-  it adds nothing and says so once. On Pydantic AI the tool was on the run twice; on CrewAI and the Claude Agent SDK the
-  model was told that the tool had broken. Called where no run is open, it raises as before.
+  it adds nothing and says so once. On CrewAI and the Claude Agent SDK the program went on, and the model was told that
+  the tool had broken. Called where no run is open, it raises as before.
 - A tool that fails and hands its error to the model, instead of raising it, shows as failed on the run. It read as a
   success, so a tool that broke on every call looked fine. That covers `handle_tool_error` and `ToolMessage(status="error")`
   in LangChain, `{"status": "error", "error_message": …}` and `{"error": …}` in Google ADK, `function_tool(timeout=…)` in
