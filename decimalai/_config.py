@@ -127,10 +127,10 @@ def _agent_name_from_env() -> Optional[str]:
 # Why this exists: before this change the ONLY request that identified itself
 # was the one-off ``init()`` auth-verify probe. Trace ingest — the path that
 # matters — went out over an httpx.Client whose default User-Agent is
-# ``python-httpx/<x.y.z>``, so 285,660 production traces recorded the
+# ``python-httpx/<x.y.z>``, so every stored trace recorded the
 # TRANSPORT's version and nothing about the SDK. The consequence was
-# concrete: the synthetic-user fleet ran 0.8.0 against production for six
-# weeks while everyone believed it was current, and the only way to notice
+# concrete: our own automated test agents ran 0.8.0 against production for
+# six weeks while everyone believed it was current, and the only way to notice
 # was to grep Cloud Run logs for that single startup probe.
 #
 # Header choice — ``User-Agent``, and ONLY ``User-Agent``:

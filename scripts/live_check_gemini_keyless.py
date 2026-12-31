@@ -1,6 +1,6 @@
 """A real-model check of `decimalai.google_genai.agent_config()` that needs no DecimalAI key.
 
-Run where a working Gemini key is (Machine B, while the key on Machine A is out of credit):
+Run it with a working Gemini key:
 
     GEMINI_API_KEY=... python scripts/live_check_gemini_keyless.py [--model gemini-3.5-flash]
 

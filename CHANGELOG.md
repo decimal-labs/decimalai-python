@@ -2849,14 +2849,14 @@ existed only for them are gone.
   silently ran without skills.** 0.12.0 capped `/skills/route` and `/skills/menu`
   at a 2-second read. Measured against production: healthy, that endpoint serves
   p95 1.39s — so 2s left 1.4x of headroom, inside ordinary variance — and
-  degraded it serves 8-30s. The DecimalAI fleet, 93 synthetic users driving this
-  SDK, went from delivering a skill body in 69.4% of sessions to 3.1% in the hour
-  it restarted onto 0.12.0, with `no_skill_offered` going 7.9% to 77.6%.
+  degraded it serves 8-30s. Our own automated test agents, which drive this SDK,
+  went from delivering a skill body in 69.4% of sessions to 3.1% in the hour
+  they restarted onto 0.12.0, with `no_skill_offered` going 7.9% to 77.6%.
 
   The failure is silent by design and that is the sharp edge: a hot-path timeout
   does not raise. `smart_route` returns an empty menu, the agent answers without
   skills, and the request succeeds. No exception, no 5xx — answers just quietly
-  get worse. That state ran for 21 hours across 93 agents with every other health
+  get worse. That state ran for 21 hours across all of them with every other health
   signal green.
 
   The budget is now **5 seconds** (3.6x the healthy p95, still a small share of an

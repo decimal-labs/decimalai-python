@@ -392,14 +392,14 @@ _EVALUATION_ADMISSION_MAX_WAIT_S = 90.0
 # doing real harm).
 #
 # Failing fast is right. The value was not. Shipped at read=2.0 in 0.12.0, and
-# on 2026-09-01 the DecimalAI fleet — 93 synthetic users on the public SDK —
-# went from delivering a skill body in 69.4% of sessions to 3.1%, in the same
-# hour it restarted onto that release. `no_skill_offered` went from 7.9% of
+# on 2026-09-01 our own automated test agents went from delivering a skill body
+# in 69.4% of sessions to 3.1%, in the same hour they restarted onto that
+# release. `no_skill_offered` went from 7.9% of
 # sessions to 77.6%. Nothing about the platform changed at that moment; the
 # budget did.
 #
 # The platform cannot meet 2 s and never could. Measured on prod:
-#   * healthy (backend at cpu=2, same fleet load): /skills/route p95 1.39 s,
+#   * healthy (backend at cpu=2, same test load): /skills/route p95 1.39 s,
 #     max 1.71 s. A 2 s budget is 1.4x that — inside normal jitter.
 #   * degraded (cpu=1, where it runs today): p95 7.35 s, and a live probe on
 #     2026-09-02 returned 16.9 s / 29.8 s / 8.3 s.
@@ -418,10 +418,8 @@ _EVALUATION_ADMISSION_MAX_WAIT_S = 90.0
 # shrugged at (`routing_status()`), and why the breaker opening logs at ERROR.
 _DEFAULT_HOT_PATH_READ_S = 5.0
 #: Env override, so an operator can tune without a release and a test can pin a
-#: value. The fleet ran the customer default until 2026-10-28, because a budget
-#: only the fleet can meet tests nothing; it now sets 10 s for its sessions while
-#: the platform's embeddings go through Machine B (owner, testing and buildout),
-#: and the route sends it as X-Decimal-Route-Budget so the platform waits to match.
+#: value. The route sends it as X-Decimal-Route-Budget so the platform waits to
+#: match.
 _HOT_PATH_READ_ENV = "DECIMALAI_SKILL_ROUTE_TIMEOUT_S"
 #: Clamp. Below the floor the call cannot succeed even against a warm backend
 #: (healthy p95 is 1.39 s); above the ceiling we are back to holding a turn open

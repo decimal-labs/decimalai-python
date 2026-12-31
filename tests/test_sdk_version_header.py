@@ -3,13 +3,13 @@
 The incident this file exists to prevent
 ----------------------------------------
 An investigation could not answer "what SDK version produced this trace?" for
-any of 285,660 production traces. Only ONE request in the whole SDK identified
+any stored trace. Only ONE request in the whole SDK identified
 itself — the one-off ``init()`` auth-verify probe. Trace ingest went out over an
 ``httpx.Client`` that set no ``User-Agent``, so httpx supplied its own default
 and every ingested trace arrived stamped ``python-httpx/<x.y.z>``: the
 TRANSPORT's version, saying nothing about the SDK.
 
-The measured cost: the synthetic-user fleet ran 0.8.0 (published 2026-07-05)
+The measured cost: our own automated test agents ran 0.8.0 (published 2026-07-05)
 against production for six weeks while everyone believed it was current, and it
 was detectable only by grepping Cloud Run logs for that single startup probe::
 
@@ -17,7 +17,7 @@ was detectable only by grepping Cloud Run logs for that single startup probe::
     -> 1000/1000 results: decimalai-sdk/0.8.0 (init-verify)
 
 That in turn explained a separate mystery — ``skills_loaded_by_agent`` was null
-on all 285,660 traces because load-recording only shipped in 0.10.2.
+on every trace because load-recording only shipped in 0.10.2.
 
 So the tests below assert three separable things, and it matters that they are
 separate:
@@ -71,7 +71,7 @@ class TestSdkUserAgent:
 
     def test_grep_token_is_stable(self):
         """`httpRequest.userAgent:"decimalai-sdk"` is the query that found the
-        0.8.0 fleet. Renaming the product token silently breaks it."""
+        agents still on 0.8.0. Renaming the product token silently breaks it."""
         assert sdk_user_agent().startswith("decimalai-sdk/")
 
     def test_carries_python_version_and_platform(self):
@@ -166,7 +166,7 @@ class TestEveryRequestPathIdentifiesItself:
         ua = client._http.headers["user-agent"]
         assert not ua.startswith("python-httpx/"), (
             "trace ingest is advertising the TRANSPORT's version again — this is "
-            "the exact blindness that left 285,660 traces unattributable"
+            "the exact blindness that left every trace unattributable"
         )
         assert _version_from(ua) == decimalai.__version__
 

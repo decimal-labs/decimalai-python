@@ -621,8 +621,8 @@ class DecimalAIClient:
         # Built by the shared builder so trace ingest identifies the SDK. Before
         # this change the dict set no User-Agent, so httpx supplied its own default
         # and every ingested trace arrived stamped `python-httpx/<x.y.z>` — the
-        # transport's version, not the SDK's. That is why 285,660 production
-        # traces could not be attributed to an SDK version.
+        # transport's version, not the SDK's. That is why no trace stored
+        # before it could be attributed to an SDK version.
         headers = sdk_headers(api_key)
 
         self._http = httpx.Client(

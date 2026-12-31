@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List
@@ -58,6 +59,7 @@ class API(Stub):
         super().__init__([])
         self.answered: Counter = Counter()  # requests by (question, who asked)
         self.spoke = {question: threading.Event() for question in [*ON_THE_WAY, *CONVERSATION]}
+        self.dug = threading.Event()  # the first question's sub-agent has reported
 
     def decide(self, body: dict) -> Any:
         system, told = text_of(body.get("system")), text_of(body.get("messages"))
@@ -74,6 +76,8 @@ class API(Stub):
                 return [tool_use("Read", {"file_path": str(Path.cwd() / "orders.txt")})], "tool_use"
             if question in (BACKGROUND, FIRST):  # it takes longer than the agent's next turn
                 self.spoke[SECOND if question == FIRST else question].wait(20)
+                if question == FIRST:
+                    self.dug.set()
             return [text_block(FOUND)], "end_turn"
         way = ON_THE_WAY.get(question) or CONVERSATION.get(question)
         if way and not tool_turns(body):
@@ -82,6 +86,9 @@ class API(Stub):
                 given = {**given, "description": "dig", "prompt": f"{DIG}«{question}»"}
             return [tool_use(name, given)], "tool_use"
         self.spoke[question].set()
+        if question == SECOND:  # its answer comes after that report, or the report could miss its run
+            self.dug.wait(20)
+            time.sleep(1)
         waits = "Async agent launched" in told or "running in background" in told
         return [text_block(WAIT if waits and "<task-notification>" not in told else ANSWER)], "end_turn"
 
