@@ -231,7 +231,7 @@ class Run:
             _load_routing_id_ctx.reset(decision_token)
             _RUN.reset(token)
 
-    def _options(self, options: Any) -> Any:
+    def _options(self, options: Any, verbatim_prompts: bool = True) -> Any:
         from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, tool
 
         from .skill_router import LOAD_SKILL_TOOL_DESCRIPTION
@@ -266,11 +266,20 @@ class Run:
             servers[_SERVER] = create_sdk_mcp_server(_SERVER, tools=[definition])
             allowed = list(dict.fromkeys([*allowed, _TOOL]))
         resume = self._conversation._session_id if self._conversation is not None else None
+        # Claude Code attaches the file an "@path" in a prompt names, whatever tools= says, and runs a
+        # leading "/command". The message is a customer's, so it must reach the model as text.
+        # (Releases of the SDK before 0.2.158, below our floor, have no such field.)
+        as_written = {"verbatim_prompts": True} if verbatim_prompts and hasattr(options, "verbatim_prompts") else {}
         return replace(options, system_prompt=self.system, mcp_servers=servers, allowed_tools=allowed,
-                       resume=resume)
+                       resume=resume, **as_written)
 
-    async def query(self, *, options: Any = None, transport: Any = None) -> AsyncIterator[Any]:
+    async def query(self, *, options: Any = None, transport: Any = None,
+                    verbatim_prompts: bool = True) -> AsyncIterator[Any]:
         """Run the configured query once, preserving the caller's other options.
+
+        The message reaches the model as it was written. ``verbatim_prompts=False`` gives it
+        Claude Code's own reading, for a message you or your team wrote: ``@path`` puts that
+        file's contents in the prompt, with ``tools=[]`` too, and a leading ``/command`` runs.
 
         ``system_prompt`` comes from config; other MCP servers, tools, model and
         limits stay as supplied. Existing ``ClaudeAgentOptions`` is not mutated.
@@ -284,7 +293,7 @@ class Run:
 
         from .claude_agent_sdk import trace_stream
 
-        configured = self._options(options)
+        configured = self._options(options, verbatim_prompts)
         self._queried = True
         if self._conversation is not None and self._conversation._record is not None:
             for name in self._state.get("new_names", []):

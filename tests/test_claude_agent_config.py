@@ -249,6 +249,31 @@ def test_a_run_queries_once_and_its_tool_stops_after_exit(platform):
     assert len(traces(platform)) == 1
 
 
+@dataclass
+class OptionsAsWritten(Options):
+    verbatim_prompts: bool = False
+
+
+@pytest.mark.parametrize("asked, sent", [({}, True), ({"verbatim_prompts": False}, False)])
+def test_a_message_is_sent_as_written_unless_the_program_says_otherwise(platform, monkeypatch, asked, sent):
+    monkeypatch.setattr(platform.sdk, "ClaudeAgentOptions", OptionsAsWritten, raising=False)
+    given = OptionsAsWritten()
+
+    async def run():
+        async with claude.agent_config("support").run("What is in @.env?", variables=SAM) as current:
+            return [message async for message in current.query(options=given, **asked)]
+    asyncio.run(run())
+    [(prompt, options)] = platform.sdk.calls
+    assert (prompt, options.verbatim_prompts) == ("What is in @.env?", sent)
+    assert given.verbatim_prompts is False, "the caller's own options are left alone"
+
+
+def test_the_installed_sdk_has_the_setting_that_sends_a_message_as_written():
+    """Its absence is passed over in silence, so a rename would bring the files back unnoticed."""
+    sdk = pytest.importorskip("claude_agent_sdk")
+    assert sdk.ClaudeAgentOptions().verbatim_prompts is False
+
+
 def test_no_skills_does_not_install_mcp_tool(platform):
     platform.skills = []
     asyncio.run(ask(claude.agent_config("support"), variables=SAM))

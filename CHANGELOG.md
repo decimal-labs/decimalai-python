@@ -117,6 +117,11 @@ and patch releases are fixes.
   in LangChain, `{"status": "error", "error_message": …}` and `{"error": …}` in Google ADK, `function_tool(timeout=…)` in
   the OpenAI Agents SDK, and any failed tool of a LlamaIndex agent. The run itself is still a success when it answered.
   An ADK tool that is waiting for a person's approval hasn't failed.
+- Claude Agent SDK: a customer's message can no longer put a file from your machine in the prompt. Claude Code reads
+  `@.env` in a message as "attach this file", with `tools=[]` and no settings too, and a leading `/word` as a command.
+  With `agent_config()`, the message now reaches the model as it was written. For messages you write yourself,
+  `run.query(options=options, verbatim_prompts=False)` brings both back. If you call the SDK's own `query()`, set
+  `ClaudeAgentOptions(verbatim_prompts=True)`: DecimalAI doesn't change calls it only records.
 - Pydantic AI on Claude: a run's full timeline showed each model call twice, one inside the other. It shows it once.
   The number of calls, the tokens and the cost were right already.
 - A NUL character (`\x00`) in a run's text no longer loses the run. A tool that reads a binary file can return one, and

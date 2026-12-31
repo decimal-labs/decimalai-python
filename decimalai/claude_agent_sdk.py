@@ -36,6 +36,11 @@ Name the model, the tools and the settings, as above. Left out, the run takes th
 Claude Code setup: its default model, its own tools (shell and file access among them), and its
 plugins, MCP servers and hooks.
 
+The question reaches the model as it was written. Claude Code's own ``query()`` puts the file an
+``@path`` in a prompt names into it, whatever ``tools`` says, and runs a leading ``/command``:
+``run.query(options=options, verbatim_prompts=False)`` allows both, for messages you wrote. On the
+tracing-only paths below, set ``ClaudeAgentOptions(verbatim_prompts=True)`` yourself.
+
 An in-process chat uses ``support.conversation().run(question)`` instead: it
 keeps its first prompt and tool schema and resumes its own Claude session.
 
