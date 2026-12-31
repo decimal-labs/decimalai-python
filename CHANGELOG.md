@@ -6,6 +6,10 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `decimalai repair preview` now rejects `--sample-size` values outside 1–50 before contacting the API.
+
 ## [0.33.0] — 2026-12-31
 
 **What you'll see after upgrading.** There is nothing you have to change. Runs are recorded more truly, so some
