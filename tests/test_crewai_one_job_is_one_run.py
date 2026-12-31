@@ -248,3 +248,29 @@ def test_a_tool_that_logs_itself_works_and_is_on_the_run_once(pipe, caplog, monk
     assert [(step.name, step.status.value, step.output_preview) for step in trace.spans
             if step.span_type.value == "tool"] == [("look_up", "success", "on its way")]
     assert caplog.text.count("log_tool_call() added nothing here: CrewAI's tools") == 1
+
+
+class _HeardLLM(_ScriptedLLM):
+    """The span of a call holds the request, as the OpenAI instrumentor's does."""
+
+    def call(self, messages, *_: Any, **__: Any):
+        with self.tracer.start_as_current_span("ChatCompletion", attributes={
+                "openinference.span.kind": "LLM", "llm.model_name": "gpt-5.4-mini",
+                "llm.input_messages.0.message.role": "user",
+                "llm.input_messages.0.message.content": str(messages[-1]["content"])}):
+            return f"Thought: I know it\nFinal Answer: {ANSWER}"
+
+
+@pytest.mark.parametrize("start", [
+    lambda crew: crew.kickoff(),
+    lambda crew: asyncio.run(crew.kickoff_async()),
+    lambda crew: asyncio.run(crew.akickoff()),
+], ids=["kickoff", "kickoff_async", "akickoff"])
+def test_a_job_with_no_inputs_shows_what_its_first_task_asked(pipe, start):
+    """kickoff_async() records an empty input, and the run's question read "{}"."""
+    harness._instrument()
+    agent = Agent(role="Support", goal="Resolve the ticket", backstory="You are terse.",
+                  llm=_HeardLLM(model="scripted-stub", tracer=pipe.other))
+    start(Crew(agents=[agent], tasks=[Task(description=QUESTION, expected_output="the fee", agent=agent)]))
+    (run,) = _runs()
+    assert QUESTION in run.user_input_preview

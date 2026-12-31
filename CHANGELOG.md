@@ -90,6 +90,8 @@ and patch releases are fixes.
 - CrewAI: one job is one run, however you start it. `akickoff()`, on a crew or an agent, was saved as a run for each
   model call, with no crew or agent in them. `Crew(stream=True)` was saved twice, once with nothing in it. An agent's
   `kickoff()` inside an event loop had both faults. All of them now leave the run that `kickoff()` does.
+- CrewAI: a crew started with `kickoff_async()` and no inputs showed `{}` as its question. It shows what its first task
+  asked, as with `kickoff()`.
 - CrewAI on Claude: `pip install "crewai[anthropic]"` installs an `anthropic` package too old to be recorded, so runs
   were saved without their model calls, tokens and cost. The warning now names the fix: `pip install -U anthropic`.
 - An agent you write as a loop on OpenAI's, Anthropic's or Gemini's client has its own tools on its run. The run showed the

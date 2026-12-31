@@ -1860,7 +1860,8 @@ class DecimalSpanExporter:
                     agent_name = _extract_service_name(otel_span) or name
                 # Prefer the root span's own input/output for the trace-level
                 # previews — the root span is the agent's overall turn.
-                asked["top"] = _question(attrs)
+                # CrewAI's kickoff_async() records "{}" for a job given no inputs: no question.
+                asked["top"] = _question(attrs) if attrs.get("input.value") != "{}" else None
                 answered["top"] = _answer(attrs)
 
             # Did the run fail? What ends a run reaches its top step. A failure further down
