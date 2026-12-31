@@ -710,6 +710,9 @@ def _held_back(span: Any, exporter: Any) -> bool:
 #: The run span's attribute naming the conversation it belongs to; the exporter
 #: files it as the trace's ``session_id`` so a chat's turns group together.
 SESSION_ID_ATTRIBUTE = "decimal.session_id"
+#: Beside it when the framework had that id (Pydantic AI's ``conversation_id``) and not DecimalAI
+#: (``RunTrace._framework_session_id``).
+FRAMEWORK_SESSION_ATTRIBUTE = "decimal.framework_session"
 
 
 class _AgentNameStamper:
@@ -1428,6 +1431,7 @@ class DecimalSpanExporter:
                 root_attrs = getattr(root, "attributes", None) or {}
                 if not run_trace.session_id:
                     run_trace.session_id = session_id_of(root_attrs.get(SESSION_ID_ATTRIBUTE))
+                    run_trace._framework_session_id = bool(root_attrs.get(FRAMEWORK_SESSION_ATTRIBUTE))
                 if any((getattr(span, "attributes", None) or {}).get("decimal.prompt.source")
                        for span in group):
                     # A agent_config() run: its prompt is saved in DecimalAI already, and the

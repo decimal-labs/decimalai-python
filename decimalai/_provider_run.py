@@ -22,6 +22,8 @@ import threading
 import time
 from typing import Any, List, Optional, Tuple
 
+from ._session_ids import FrameworkId
+
 logger = logging.getLogger("decimalai")
 
 #: How long a closed run's trace waits for a routing decision still in flight.
@@ -93,6 +95,8 @@ def open_run_span(provider: Optional[str], agent_name: str, session_id: str, *,
             otel._GENAI_OPERATION: otel._INVOKE_AGENT, otel._GENAI_AGENT_NAME: agent_name,
             otel._DECIMAL_AGENT_NAME: agent_name, otel.SESSION_ID_ATTRIBUTE: session_id,
         }
+        if isinstance(session_id, FrameworkId):
+            attributes[otel.FRAMEWORK_SESSION_ATTRIBUTE] = True
         # A new root, not a child of whatever is open (a web server's request
         # span, another run): one run, one trace.
         span = tracer_provider.get_tracer(otel.RUN_TRACER).start_span(

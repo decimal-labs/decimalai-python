@@ -283,6 +283,25 @@ def test_a_conversations_runs_share_its_session(traced):
     assert one.session_id and one.session_id == two.session_id == first.conversation_id
 
 
+def test_with_send_text_off_the_conversation_id_is_sent_as_its_hash(traced, monkeypatch):
+    """People use an email address as the id of a chat."""
+    import hashlib
+
+    import decimalai._config as cfg
+    from decimalai._client import _outgoing_trace
+
+    _provider, sent, _spans = traced
+    agent_with(pai.agent_config("support"), Model("answer")).run_sync(
+        "Hi", deps=SAM, conversation_id="jo@example.com")
+    (trace,) = sent
+    assert trace.session_id == "jo@example.com"
+    assert _outgoing_trace(trace.model_dump(mode="json"), trace)["session_id"] == "jo@example.com"
+    monkeypatch.setattr(cfg._config, "send_text", False)
+    left = _outgoing_trace(trace.model_dump(mode="json"), trace)
+    assert left["session_id"] == hashlib.sha256(b"jo@example.com").hexdigest()
+    assert "jo@example.com" not in str(left)
+
+
 def test_a_later_runs_late_routing_decision_lands_on_its_own_trace(platform, traced, monkeypatch):
     """A later run shows the local copy at once and routes in the background. Its trace waits
     for that decision (off the run's path, as the Anthropic and OpenAI runs do), so the

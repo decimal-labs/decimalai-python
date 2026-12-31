@@ -136,7 +136,7 @@ class RunTrace(BaseModel):
     #: ``init(send_text=False)``, and in this process it keeps them.
     _keeps_text_out: bool = PrivateAttr(default=False)
     #: ``session_id`` is one the program gave its framework (a LangGraph ``thread_id``, an OpenAI
-    #: Agents SDK ``group_id``, a Google ADK session), not DecimalAI. A run sent without its texts
+    #: Agents SDK ``group_id``, a Google ADK session, a Pydantic AI ``conversation_id``), not DecimalAI. A run sent without its texts
     #: carries the id's hash.
     _framework_session_id: bool = PrivateAttr(default=False)
 

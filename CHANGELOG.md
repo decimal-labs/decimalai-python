@@ -45,7 +45,8 @@ and patch releases are fixes.
 - The messages of one chat are kept together. A run now goes under its LangGraph `thread_id`, its OpenAI Agents SDK
   `RunConfig(group_id=...)` or its Google ADK session, as plain OpenAI and Anthropic runs already did with
   `conversation()`. A `session_id` you give the LangChain handler, or the `start_trace()` around the run, comes first.
-  With `init(send_text=False)` DecimalAI gets a hash of the framework's id, since it can be an email address.
+  With `init(send_text=False)` DecimalAI gets a hash of the framework's id, since it can be an email address. The
+  same goes for Pydantic AI's `conversation_id`, which was sent as it is.
 
 ### Fixed
 

@@ -341,12 +341,13 @@ class _RunTrace:
 
     def __init__(self, agent_name: str, conversation_id: Optional[str], on_trace: Any = None) -> None:
         from ._provider_run import _enclosing_trace_id, open_run_span
+        from ._session_ids import framework_session_id
 
         self._lock = threading.Lock()
         self._ended = False
         self._exit_ns: Optional[int] = None
         self._span, _context, self._tokens = open_run_span(
-            None, agent_name, conversation_id or "", tracer_provider=_run_tracer_provider)
+            None, agent_name, framework_session_id(conversation_id) or "", tracer_provider=_run_tracer_provider)
         try:
             trace_id = self._span.get_span_context().trace_id if self._span is not None else 0
             parent = _enclosing_trace_id()
