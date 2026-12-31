@@ -611,7 +611,7 @@ def _warn_too_long(name: str, text: Optional[str], *, yours: bool) -> None:
     length = _keyless.too_long(text)
     if length:
         fix = ("Make it shorter, or split it in two." if yours else
-               "To use it, shorten a copy of your own (Fork a copy, on its page).")
+               "To use it, shorten a copy of your own (Make a copy, on its page).")
         click.echo(f"  ⚠ {_keyless.too_long_to_load(name, length)} {fix}", err=True)
 
 

@@ -346,7 +346,7 @@ def test_a_registry_skill_that_no_run_can_load_is_said_to_be(project, registry, 
         connect(project, url=registry.url)
     fix = warned(run("add", "acme/refund-rules", key=OWNER_KEY, url=registry.url), "acme/refund-rules")
     assert fix == ("Make it shorter, or split it in two." if where == "on the agent" else
-                   "To use it, shorten a copy of your own (Fork a copy, on its page).")
+                   "To use it, shorten a copy of your own (Make a copy, on its page).")
 
 
 def test_the_length_is_of_the_version_that_is_added(project, registry, platform):
@@ -354,7 +354,7 @@ def test_the_length_is_of_the_version_that_is_added(project, registry, platform)
     connect(project, url=registry.url)
     assert warned(run("add", "acme/refund-rules@1", key=OWNER_KEY, url=registry.url), "acme/refund-rules") is None
     fix = warned(run("add", "acme/refund-rules", key=OWNER_KEY, url=registry.url), "acme/refund-rules")
-    assert fix == "To use it, shorten a copy of your own (Fork a copy, on its page).", "someone else's skill"
+    assert fix == "To use it, shorten a copy of your own (Make a copy, on its page).", "someone else's skill"
     assert all("/bundle" not in r.path for r in registry.requests), "nothing was downloaded to find out"
 
 

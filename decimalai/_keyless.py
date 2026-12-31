@@ -1185,7 +1185,7 @@ def _say_edited(project: Any, agent_name: str, wanted: Mapping[str, _Wanted]) ->
             text = f"v{version}" if isinstance(version, int) else "version"
             _say(f"{name} was edited in {project.rel(project.skill_dir(folder))}, but agent "
                  f"{agent_name!r} uses the registry's {text}: the edit does not carry over. To "
-                 "keep it, fork the skill on DecimalAI (Fork a copy, on its page) and give the "
+                 "keep it, fork the skill on DecimalAI (Make a copy, on its page) and give the "
                  "fork to the agent.")
 
 
