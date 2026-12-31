@@ -70,6 +70,7 @@ def test_langchain(client, way, status, later):
     from langchain_core.language_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage
 
+    from decimalai._langchain_config import _ASYNC_RUN_LOSES_ITS_CALLS
     from decimalai.langchain import CallbackHandler
 
     class Scripted(GenericFakeChatModel):
@@ -81,7 +82,8 @@ def test_langchain(client, way, status, later):
                          tools=[_langchain_tool(way)])
     given = {"messages": [("user", "Where is A1?")]}, {"callbacks": [CallbackHandler(agent_name="support")]}
     asyncio.run(agent.ainvoke(*given)) if later else agent.invoke(*given)
-    assert _tools(client) == ([status], [status])
+    # Below Python 3.11 LangChain reports no model call of an async run, so there is no call to mark.
+    assert _tools(client) == ([status], [] if later and _ASYNC_RUN_LOSES_ITS_CALLS else [status])
 
 
 def test_langgraphs_tool_node_that_catches_the_error(client):
