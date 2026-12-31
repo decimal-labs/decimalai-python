@@ -6,6 +6,17 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+## [0.33.0] — 2026-12-31
+
+**What you'll see after upgrading.** There is nothing you have to change. Runs are recorded more truly, so some
+numbers move: a tool that hands its error to the model counts as failed, a CrewAI job started with `akickoff()` or
+with streaming is one run, cached Claude calls through OpenRouter show fewer tokens and a lower cost, and the runs
+of one chat go under one session.
+
+One thing works differently with a Claude agent from `agent_config()`: `@file` and `/command` in a message are sent
+as text, so a customer's message can't open a file. If you write such messages yourself, the entry under Fixed has
+the switch that brings it back.
+
 ### Added
 
 - A run in your terminal that opened a skill now ends with a line that says so. With an API key it links to the run:
