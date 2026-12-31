@@ -2871,7 +2871,7 @@ def skills_push(results_file, skill_name, api_key, base_url):
 
     \b
     Example:
-        $ skillevaluation run ./skills/gdpr-pii-classifier --model claude-haiku-4-5
+        $ skillevaluation run ./skills/gdpr-pii-classifier --model claude-haiku-5-5
         $ decimalai skills push results.json
     """
     import json as _json
