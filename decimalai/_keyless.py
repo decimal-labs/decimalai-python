@@ -786,6 +786,13 @@ def say_created(agent_name: str) -> None:
     _say(f"created agent {agent_name!r} in your DecimalAI workspace.")
 
 
+def say_no_prompt(agent_name: str) -> None:
+    """This run created the agent and has no prompt for it: what a misspelt name comes to."""
+    _say(f"agent {agent_name!r} is new in your DecimalAI workspace and has no saved prompt, so it runs without one. "
+         "If you meant an agent you already have, check the spelling. If not, save a prompt on the agent's page or "
+         "pass fallback= to agent_config().")
+
+
 def _identity(client: Any) -> Optional[Dict[str, Optional[str]]]:
     """Who the key is: its organization (``GET /api/v1/org``) and workspace
     (``GET /api/v1/auth/verify``, None for an organization-wide key). None when the

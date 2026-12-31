@@ -495,7 +495,8 @@ def _open_prompt(agent_name: str, fallback: Optional[str],
 
     Keyless (no key, no ``init()``): refuses in a project ``.decimal/link.toml``
     says is connected, else says once that the agent runs keyless. With a key: an
-    agent the workspace does not have is created rather than refused, and the
+    agent the workspace does not have is created rather than refused (with no ``fallback``,
+    one line says it has no prompt: the name may be misspelt), and the
     project is connected for it on its first keyed run (`decimalai._keyless.connect`).
 
     ``last_known`` (checked): with no key, the agent runs on that copy instead, in a
@@ -541,7 +542,9 @@ def _open_prompt(agent_name: str, fallback: Optional[str],
         prompt = read_prompt(agent_name, fallback=fallback, **copy_kwargs)
     told = (not _disabled_by_init() and not prompt.is_fallback
             and keyless.connect(prompt.agent_name, router=_get_skill_router, created=created))
-    if created and not told:
+    if created and fallback is None and prompt.system_prompt is None:
+        keyless.say_no_prompt(prompt.agent_name)
+    elif created and not told:
         keyless.say_created(prompt.agent_name)
     return prompt
 

@@ -47,6 +47,9 @@ from tests.fakes.fake_registry import FakeRegistry
 
 MESSAGE = "My package arrived damaged, can I get a refund?"
 FALLBACK = "You help customers with their orders."
+NO_PROMPT = ("decimalai: agent {0!r} is new in your DecimalAI workspace and has no saved prompt, so it runs without one. "
+             "If you meant an agent you already have, check the spelling. If not, save a prompt on the agent's page or "
+             "pass fallback= to agent_config().")
 POLICY_BODY = "# Refund policy\n\nRefund a damaged item in full within 30 days."
 TONE = ("---\nname: refund-tone\ndescription: How Acme words a refund reply.\n---\n\n"
         "# Refund tone\n\nApologize once, state the refund, give the date it lands.\n")
@@ -605,7 +608,7 @@ def test_outside_a_git_checkout_the_run_that_creates_the_agent_says_its_skills_s
     workspace = Workspace()
     with_key(monkeypatch, workspace)
     capsys.readouterr()
-    decimalai.agent_config("order-support")
+    decimalai.agent_config("order-support", fallback=FALLBACK)
     said = capsys.readouterr().err
     assert workspace.assigned == []
     assert said == ("decimalai: created agent 'order-support' in your DecimalAI workspace, without "
@@ -688,9 +691,35 @@ def test_a_container_of_a_connected_project_has_nothing_to_say(world, monkeypatc
 def test_outside_a_git_checkout_a_project_without_skills_has_nothing_to_say(world, monkeypatch, capsys):
     (world.project / ".git").rmdir()
     with_key(monkeypatch, Workspace())
-    decimalai.agent_config("order-support")
+    decimalai.agent_config("order-support", fallback=FALLBACK)
     assert capsys.readouterr().err == "decimalai: created agent 'order-support' in your DecimalAI workspace.\n"
     assert started_again(capsys) == ""
+
+
+def test_a_new_name_without_a_prompt_or_a_fallback_is_said_to_have_none(world, monkeypatch, capsys):
+    """A misspelt name is a new agent, so it ran with no prompt at all and nothing said so."""
+    with_key(monkeypatch, Workspace("order-support"))
+    support = decimalai.agent_config("ordr-support")
+    assert (support.run(MESSAGE).system, support.prompt_source) == ("", "fallback (none saved)"), "it still runs"
+    connected_line, line = capsys.readouterr().err.splitlines()
+    assert connected_line.startswith("decimalai: connected agent 'ordr-support'")
+    assert line == NO_PROMPT.format("ordr-support")
+
+
+def test_outside_a_git_checkout_a_new_name_without_a_prompt_is_said_in_one_line(world, monkeypatch, capsys):
+    (world.project / ".git").rmdir()
+    with_key(monkeypatch, Workspace("order-support"))
+    decimalai.agent_config("ordr-support")
+    assert capsys.readouterr().err == NO_PROMPT.format("ordr-support") + "\n"
+
+
+@pytest.mark.parametrize("name, fallback", [("order-support", None), ("ordr-support", FALLBACK)],
+                         ids=["an agent the workspace has", "a new name with a fallback"])
+def test_nothing_is_said_about_a_prompt_where_there_is_one_or_the_agent_is_not_new(
+        world, monkeypatch, capsys, name, fallback):
+    with_key(monkeypatch, Workspace("order-support"))
+    decimalai.agent_config(name, fallback=fallback)
+    assert "saved prompt" not in capsys.readouterr().err
 
 
 def test_a_platform_that_does_not_answer_connects_nothing_and_the_next_run_tries_again(world, monkeypatch):

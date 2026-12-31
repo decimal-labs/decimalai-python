@@ -119,6 +119,11 @@ and patch releases are fixes.
   An ADK tool that is waiting for a person's approval hasn't failed.
 - Pydantic AI on Claude: a run's full timeline showed each model call twice, one inside the other. It shows it once.
   The number of calls, the tokens and the cost were right already.
+- A NUL character (`\x00`) in a run's text no longer loses the run. A tool that reads a binary file can return one, and
+  DecimalAI refused the whole run, or left it out of a batch without an error. The character is taken out before the
+  run is sent, and also from a score's reason.
+- `agent_config()` with a misspelt name and no `fallback=` ran the agent with no prompt, and nothing told you: a name
+  DecimalAI hasn't seen is a new agent. It still is, and a line now says the name is new and has no saved prompt.
 
 ## [0.32.0] — 2026-12-26
 
