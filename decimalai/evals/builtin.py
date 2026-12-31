@@ -32,18 +32,25 @@ def _check_tool_compliance(trace: TraceData) -> bool:
     return all(tc.result is not None for tc in trace.tool_calls)
 
 
+# DecimalAI's own limits: its scores under these names replace the ones sent with a run. They are
+# there to catch a call that hung or a context that kept growing, so they grow with the run.
+_SECONDS_PER_STEP = 60
+_TOKENS_PER_MODEL_CALL = 100_000
+
+
 def _check_latency(trace: TraceData) -> float:
-    """Score based on response latency. Linear decay: 0ms=1.0, 10s+=0.0."""
+    """1.0 up to 60 seconds for each model call and tool call, otherwise 0.0."""
     if trace.latency_ms is None:
         return 1.0  # Unknown latency — assume ok
-    return max(0.0, 1.0 - trace.latency_ms / 10000)
+    steps = max(len(trace.llm_calls), 1) + len(trace.tool_calls)
+    return 1.0 if trace.latency_ms <= _SECONDS_PER_STEP * 1000 * steps else 0.0
 
 
 def _check_token_efficiency(trace: TraceData) -> float:
-    """Score based on total token usage. Linear decay: 0=1.0, 5000+=0.0."""
+    """1.0 up to 100,000 tokens for each model call, otherwise 0.0."""
     if trace.total_tokens is None:
         return 1.0  # Unknown tokens — assume ok
-    return max(0.0, 1.0 - trace.total_tokens / 5000)
+    return 1.0 if trace.total_tokens <= _TOKENS_PER_MODEL_CALL * max(len(trace.llm_calls), 1) else 0.0
 
 
 # ── Create DecimalEval wrappers ──────────────────────────────────

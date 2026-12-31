@@ -47,6 +47,9 @@ and patch releases are fixes.
   `conversation()`. A `session_id` you give the LangChain handler, or the `start_trace()` around the run, comes first.
   With `init(send_text=False)` DecimalAI gets a hash of the framework's id, since it can be an email address. The
   same goes for Pydantic AI's `conversation_id`, which was sent as it is.
+- The built-in `latency` and `token_efficiency` checks use the dashboard's new limits: 1.0 up to 60 seconds for each
+  model or tool call, and up to 100,000 tokens for each model call, otherwise 0.0. They fell to 0.0 at 10 seconds and
+  5,000 tokens, which most agents with tools pass on a good run.
 
 ### Fixed
 
