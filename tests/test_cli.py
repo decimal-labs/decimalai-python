@@ -87,6 +87,33 @@ class TestRepairCli:
         assert result.exit_code == 0
         assert "--old-manifest-id" in result.output
         assert "--new-manifest-id" in result.output
+        assert "1-50" in result.output
+
+    @pytest.mark.parametrize("size", ["0", "51", "500"])
+    def test_repair_preview_rejects_invalid_sample_size_before_client_setup(self, size):
+        from unittest.mock import patch
+
+        args = ["repair", "preview", "--old-manifest-id", "m1", "--new-manifest-id", "m2"]
+        with patch("decimalai.cli.main._make_client") as make_client:
+            result = CliRunner().invoke(cli, [*args, "--sample-size", size])
+        assert result.exit_code == 2
+        assert "--sample-size" in result.output
+        assert "1<=x<=50" in result.output
+        make_client.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "options, expected", [([], 5), (["--sample-size", "1"], 1), (["--sample-size", "50"], 50)]
+    )
+    def test_repair_preview_passes_default_and_boundary_sample_sizes(self, options, expected):
+        from unittest.mock import patch
+
+        args = ["repair", "preview", "--old-manifest-id", "m1", "--new-manifest-id", "m2"]
+        with patch("decimalai.cli.main._make_client") as make_client:
+            preview = make_client.return_value.repair_preview
+            preview.return_value = {"rules": []}
+            result = CliRunner().invoke(cli, [*args, *options])
+        assert result.exit_code == 0, result.output
+        preview.assert_called_once_with("m1", "m2", sample_size=expected)
 
     def test_repair_preview_requires_manifest_ids(self):
         result = CliRunner().invoke(cli, ["repair", "preview"])

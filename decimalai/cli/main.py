@@ -3539,7 +3539,7 @@ def repair():
 @repair.command("preview")
 @click.option("--old-manifest-id", required=True, help="Manifest the traces were captured against")
 @click.option("--new-manifest-id", required=True, help="Manifest to migrate the traces to")
-@click.option("--sample-size", default=5, type=int, help="How many traces to preview (1-50)")
+@click.option("--sample-size", default=5, type=click.IntRange(1, 50), help="How many traces to preview (1-50)")
 @click.option("--format", "fmt", default="table", type=click.Choice(["table", "json"]), help="Output format")
 @common_options
 def repair_preview_cmd(old_manifest_id, new_manifest_id, sample_size, fmt, api_key, base_url):
