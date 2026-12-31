@@ -28,8 +28,11 @@ def client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 def test_opentelemetry_also_for_a_provider_an_earlier_call_made(client, monkeypatch):
     """OpenTelemetry keeps a program's first provider, so ``init(otel=True)`` first would have hidden the function."""
     pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry import trace as trace_api
+
     import decimalai.otel as otel
 
+    monkeypatch.setattr(trace_api, "set_tracer_provider", lambda provider: None)  # it would stay for the next tests
     monkeypatch.setattr(otel, "_on_trace", None)
     seen: List[Any] = []
     first = otel.instrument(agent_name="support")

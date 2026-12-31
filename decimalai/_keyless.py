@@ -841,7 +841,7 @@ def connect(agent_name: str, *, router: Any, created: bool = False) -> bool:
         linked = link.get("agents") if isinstance(link, dict) else None
         if isinstance(linked, list) and agent_name in linked:
             _check(project, agent_name, link)
-            _say_too_long(project, _record_of(project, link, agent_name))
+            _say_too_long(project, _record_of(project, link or {}, agent_name))
         elif _is_manifest_only():
             listed = sorted({*_wanted(project), *_own(project)})
             if listed and _once("step", agent_name):

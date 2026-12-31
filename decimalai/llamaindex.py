@@ -442,7 +442,7 @@ class DecimalSpanHandler:
         if span_data["tool_name"] and getattr(result, "is_error", None) is True:
             span_data["status"] = "error"  # a ToolOutput that says so: nothing was raised
         call_id, said = getattr(result, "tool_id", None), getattr(result, "tool_output", None)
-        if isinstance(call_id, str) and isinstance(getattr(said, "is_error", None), bool):
+        if said is not None and isinstance(call_id, str) and isinstance(getattr(said, "is_error", None), bool):
             span_data["came_of_it"] = (call_id, str(said.content)[:_TOOL_RESULT_MAX_CHARS], said.is_error)
 
         # Extract LLM response metadata
