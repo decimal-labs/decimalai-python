@@ -54,7 +54,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import UUID, uuid4
 
 from ._provider_run import _enclosing_trace_id
-from ._usage import anthropic_cache_split
+from ._usage import anthropic_cache_split, counts_as_claude
 from .schema.trace import (
     FINAL_OUTPUT_MAX_CHARS,
     RunTrace,
@@ -1743,13 +1743,12 @@ def _token_count(usage: Any, *names: str) -> Optional[int]:
 def _is_claude(model_name: Any, raw: Any) -> bool:
     """Whether the call went to a Claude model — the span's model, else the response's.
 
-    The platform prices a ``claude-*`` model with Anthropic's cache convention
-    (backend pricing keys off the model name, after stripping a provider
-    prefix such as ``anthropic/``), so that is the test here too, whatever
+    The platform prices a Claude model with Anthropic's cache convention and tells
+    one by its name, so that is the test here too (``counts_as_claude``), whatever
     binding or proxy carried the call.
     """
     for name in (model_name, _field(raw, "model")):
-        if isinstance(name, str) and "claude" in name.lower():
+        if counts_as_claude(name):
             return True
     return False
 

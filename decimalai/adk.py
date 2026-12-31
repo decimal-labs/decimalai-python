@@ -106,7 +106,7 @@ from ._error_message import exception_message
 from ._native import Load, NativeLoads, record
 from ._session_ids import FrameworkId, enclosing_session_id, framework_session_id
 from ._skill_witness import copy_delivered_versions
-from ._usage import anthropic_cache_split
+from ._usage import anthropic_cache_split, counts_as_claude
 from .schema.common import CallRole, FinishReason, SpanType, Status, source_of_a_run
 from .schema.manifest import ManifestTracker
 from .schema.trace import LlmCallRecord, RunTrace, ToolCallRecord, TraceSpan
@@ -1350,9 +1350,9 @@ def _plugin_class() -> Any:
             if usage is not None:
                 rec.input_tokens = getattr(usage, "prompt_token_count", None)
                 rec.output_tokens = _output_tokens(usage)
-                # Part of the prompt count for every provider but Anthropic, so the input stays whole.
+                # Part of the prompt count for every model but Claude, so the input stays whole.
                 rec.cache_read_tokens = _usage_int(usage, "cached_content_token_count")
-                if rec.provider == "anthropic":
+                if counts_as_claude(rec.model_name):
                     # ADK's AnthropicLlm folds the cache into prompt_token_count; it keeps the
                     # read as cached_content_token_count and the write as
                     # cache_creation_input_tokens. A Claude call keeps Anthropic's split.

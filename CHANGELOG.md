@@ -131,6 +131,11 @@ and patch releases are fixes.
   run is sent, and also from a score's reason.
 - `agent_config()` with a misspelt name and no `fallback=` ran the agent with no prompt, and nothing told you: a name
   DecimalAI hasn't seen is a new agent. It still is, and a line now says the name is new and has no saved prompt.
+- Claude through OpenRouter, with OpenAI's client, the OpenAI Agents SDK or Pydantic AI: the part of a prompt read from
+  the cache was counted twice, so a run with a long cached prompt showed about twice its tokens and many times its cost.
+  Every integration now knows a Claude call by the model's name, however Bedrock, Vertex, LiteLLM or a router writes
+  it, and keeps the cached part apart from the input. The OpenAI Agents SDK's runs on Claude also record cache writes.
+- Another maker's model called through Anthropic's API keeps its cached tokens. They were missing from the run's total.
 
 ## [0.32.0] — 2026-12-26
 

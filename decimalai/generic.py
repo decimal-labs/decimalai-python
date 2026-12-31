@@ -213,6 +213,9 @@ class TraceContext:
                        ``cache_read_tokens``. This is a SUBSET of
                        ``prompt_tokens``; leave ``cache_creation_tokens``
                        unset (the auto-cache reports no creation step).
+            Claude through OpenRouter or LiteLLM: their ``prompt_tokens``
+                       includes both cache counts. Take them out of
+                       ``input_tokens``, since a Claude model's are added to it.
 
         Leave a field UNSET when the provider did not report it. ``None`` and
         ``0`` are stored as different facts all the way into the platform:

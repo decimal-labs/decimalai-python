@@ -58,7 +58,7 @@ from ._session_ids import (
     framework_session_id,
     session_id_of,
 )
-from ._usage import anthropic_cache_split
+from ._usage import anthropic_cache_split, counts_as_claude
 from .integrations._lc_compat import (
     declared_model,
     declared_tools_and_output,
@@ -2561,8 +2561,7 @@ class CallbackHandler(_CallbackBase):
         # kept, with the cached part named beside it; a Claude call keeps Anthropic's split.
         cache_read, cache_creation = extract_cache_usage(response)
         call.cache_read_tokens = cache_read
-        if ("anthropic" in str(call.provider or "").lower()
-                or str(call.model_name or "").lower().startswith(("claude-", "anthropic/claude-"))):
+        if counts_as_claude(call.model_name):
             input_tokens, call.cache_read_tokens, call.cache_creation_tokens = (
                 anthropic_cache_split(input_tokens, cache_read, cache_creation))
         call.input_tokens = input_tokens

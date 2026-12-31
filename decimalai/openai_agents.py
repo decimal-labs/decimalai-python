@@ -81,6 +81,7 @@ from ._native import record as _record_native_load
 from ._provider_run import _enclosing_trace_id
 from ._session_ids import FrameworkId, enclosing_session_id, framework_session_id
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
+from ._usage import anthropic_cache_split, counts_as_claude
 
 
 def _coerce_span_id(raw: Any) -> Optional[UUID]:
@@ -2628,9 +2629,10 @@ class DecimalTracingProcessor:
 
         # Parse token usage. Every model the SDK ships (chat completions,
         # LiteLLM, any-llm) writes the Responses-style keys onto the span.
-        input_tokens = usage.get("input_tokens")
         output_tokens = usage.get("output_tokens")
-        cache_read_tokens = _span_usage_cached_tokens(usage)
+        input_tokens, cache_read_tokens, cache_creation_tokens = _split_input(
+            model, usage.get("input_tokens"), _span_usage_cached_tokens(usage),
+            _span_usage_cached_tokens(usage, "cache_write_tokens"))
 
         # Latency
         latency_ms = None
@@ -2667,6 +2669,7 @@ class DecimalTracingProcessor:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
             latency_ms=latency_ms,
             finish_reason=finish_reason,
             status=status,
@@ -2858,6 +2861,7 @@ class DecimalTracingProcessor:
         input_tokens = None
         output_tokens = None
         cache_read_tokens = None
+        cache_write_tokens = None
         temperature = None
         max_output_tokens = None
         if response_obj is not None:
@@ -2871,6 +2875,7 @@ class DecimalTracingProcessor:
                 input_tokens = _in if isinstance(_in, int) else None
                 output_tokens = _out if isinstance(_out, int) else None
                 cache_read_tokens = _reported_cached_tokens(usage)
+                cache_write_tokens = _reported_cached_tokens(usage, "cache_write_tokens")
             _temp = getattr(response_obj, "temperature", None)
             temperature = _temp if isinstance(_temp, (int, float)) else None
             _max = getattr(response_obj, "max_output_tokens", None)
@@ -2885,6 +2890,7 @@ class DecimalTracingProcessor:
                 input_tokens = _in if isinstance(_in, int) else None
                 output_tokens = _out if isinstance(_out, int) else None
                 cache_read_tokens = _span_usage_cached_tokens(usage_dict)
+                cache_write_tokens = _span_usage_cached_tokens(usage_dict, "cache_write_tokens")
 
         own = not acc.is_a_helpers(span)
         # Accumulate model info for manifest auto-detection
@@ -2967,6 +2973,8 @@ class DecimalTracingProcessor:
         answered = response_obj is not None or input_tokens is not None
         call_model = model or acc.declared_model_name
         if response_obj is not None or ((span_error or answered) and call_model):
+            input_tokens, cache_read_tokens, cache_creation_tokens = _split_input(
+                call_model, input_tokens, cache_read_tokens, cache_write_tokens)
             call = LlmCallRecord(
                 id=uuid4(),
                 span_id=parent_id,
@@ -2980,6 +2988,7 @@ class DecimalTracingProcessor:
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 cache_read_tokens=cache_read_tokens,
+                cache_creation_tokens=cache_creation_tokens,
                 latency_ms=latency_ms,
                 finish_reason=finish_reason,
                 status=status,
@@ -3546,17 +3555,31 @@ def _count(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _reported_cached_tokens(usage: Any) -> Optional[int]:
+def _split_input(
+    model: Optional[str], input_tokens: Optional[int], cached: Optional[int], written: Optional[int],
+) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    """``(input_tokens, cache_read_tokens, cache_creation_tokens)`` for one model call.
+
+    Claude gets here through LiteLLM, any-llm or OpenRouter, which count the cache inside the input.
+    Its record keeps the read and the write apart. Any other model's stays whole, and a cache
+    write is not recorded for it.
+    """
+    if not counts_as_claude(model):
+        return input_tokens, cached, None
+    return anthropic_cache_split(input_tokens, cached, written)
+
+
+def _reported_cached_tokens(usage: Any, field: str = "cached_tokens") -> Optional[int]:
     """The cached-input count a Responses API ``ResponseUsage`` reports, 0 included.
 
     OpenAI's ``cached_tokens`` is a SUBSET of ``input_tokens`` (see
     ``LlmCallRecord.cache_read_tokens``). None when the response carried no
     ``input_tokens_details``: not reported is not a cache miss.
     """
-    return _count(getattr(getattr(usage, "input_tokens_details", None), "cached_tokens", None))
+    return _count(getattr(getattr(usage, "input_tokens_details", None), field, None))
 
 
-def _span_usage_cached_tokens(usage: Any) -> Optional[int]:
+def _span_usage_cached_tokens(usage: Any, field: str = "cached_tokens") -> Optional[int]:
     """The cached-input count from a span's usage dict, when it can be told from a default.
 
     ``openai-agents`` writes ``input_tokens_details`` with zeros when the
@@ -3566,7 +3589,7 @@ def _span_usage_cached_tokens(usage: Any) -> Optional[int]:
     a cold cache nobody measured.
     """
     details = usage.get("input_tokens_details") if isinstance(usage, dict) else None
-    cached = _count(details.get("cached_tokens")) if isinstance(details, dict) else None
+    cached = _count(details.get(field)) if isinstance(details, dict) else None
     return cached if cached else None
 
 

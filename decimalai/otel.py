@@ -51,7 +51,7 @@ from uuid import UUID, uuid4
 
 from ._session_ids import session_id_of
 from ._skill_witness import copy_delivered_versions, merge_delivered_versions
-from ._usage import anthropic_cache_split
+from ._usage import split_cached_input
 from .schema.common import FinishReason, SourceType, SpanType, Status, source_of_a_run
 from .schema.manifest import (
     OWN_TOOLS,
@@ -141,7 +141,8 @@ _ALT_OUTPUT_TOKEN_KEYS = (
 # so a provider-blind sum double-counts OpenAI. The spans themselves put the
 # cache INSIDE the prompt count for both (OpenInference's anthropic
 # instrumentor adds it in; semconv defines it as part of input_tokens), so a
-# Claude call's input comes out of `anthropic_cache_split`.
+# Claude call's input comes out of `split_cached_input`, by the model's name:
+# a Claude call through a router or Bedrock names another provider.
 _CACHE_READ_TOKEN_KEYS = (
     "llm.token_count.prompt_details.cache_read",
     "gen_ai.usage.cache_read.input_tokens",
@@ -2158,9 +2159,8 @@ class DecimalSpanExporter:
         # keys off `is not None`, not truthiness, so the zero survives.
         cache_read_tokens = _get_int(attrs, *_CACHE_READ_TOKEN_KEYS)
         cache_creation_tokens = _get_int(attrs, *_CACHE_CREATION_TOKEN_KEYS)
-        if str(provider or "").lower() == "anthropic":
-            input_tokens, cache_read_tokens, cache_creation_tokens = anthropic_cache_split(
-                input_tokens, cache_read_tokens, cache_creation_tokens)
+        input_tokens, cache_read_tokens, cache_creation_tokens = split_cached_input(
+            model, input_tokens, cache_read_tokens, cache_creation_tokens)
 
         latency_ms = None
         if started_at and ended_at:

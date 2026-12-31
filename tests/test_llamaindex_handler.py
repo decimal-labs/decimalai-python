@@ -667,6 +667,15 @@ class TestPromptCacheCounts:
             264, 8, cached_tokens=200, model="anthropic/claude-haiku-5-5"))
         assert _prompt_counts(got) == (64, 200, None)
 
+    @pytest.mark.parametrize("model, kept", [
+        ("openrouter/anthropic/claude-haiku-4.5", 64),
+        # Not counted as Claude's by DecimalAI yet, so nothing would add its cached tokens back.
+        ("databricks-claude-sonnet-4-5", 264),
+    ])
+    def test_a_wrapped_claude_name_is_read_as_decimalai_reads_it(self, model, kept):
+        got = _extract(_openai_chat_response(264, 8, cached_tokens=200, model=model))
+        assert _prompt_counts(got) == (kept, 200, None)
+
 
 # ── A bare streamed call: held until its end event ───────────────────
 #

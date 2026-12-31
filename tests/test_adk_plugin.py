@@ -269,6 +269,20 @@ def test_a_claude_calls_input_keeps_anthropics_cache_split(client):
             call.output_tokens) == (4, 2865, 13, 4)
 
 
+@pytest.mark.parametrize("model, kept", [
+    ("bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", 200),
+    # Not counted as Claude's by DecimalAI yet, so nothing would add its cached tokens back.
+    ("databricks/databricks-claude-sonnet-4-5", 1000),
+])
+def test_a_wrapped_claude_name_is_read_as_decimalai_reads_it(client, model, kept):
+    from google.genai import types
+
+    call = _traced_call(client, _answer(types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=1000, cached_content_token_count=800, candidates_token_count=7,
+        total_token_count=1007)), model=model)
+    assert (call.input_tokens, call.cache_read_tokens) == (kept, 800)
+
+
 def test_a_gemini_calls_prompt_stays_whole(client):
     """Gemini's cached tokens are part of its prompt count, which the record keeps whole, with
     the cached part beside it (0.32.0 dropped it, so the call was priced as if none were cached)."""

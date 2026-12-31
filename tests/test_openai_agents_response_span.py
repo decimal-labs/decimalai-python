@@ -272,15 +272,7 @@ class TestResponseSpanLlmCall:
         cfg._client.register_manifest.assert_called_once()
 
 
-class TestCachedInputTokens:
-    """OpenAI's cached-input count lands on `cache_read_tokens` (2026-10-20).
-
-    It never did: every OpenAI Agents trace stored null, so the trace's
-    `total_cache_read_tokens` was null even when OpenAI reported the count
-    (the tutorial's runs reported 0). None and 0 stay different facts: None is
-    "not reported", 0 is "reported, a cache miss" (`LlmCallRecord`).
-    """
-
+class _CachedInput:
     def _call(self, *spans_data):
         from decimalai.openai_agents import DecimalTracingProcessor
 
@@ -295,6 +287,16 @@ class TestCachedInputTokens:
             "response", input="hi", usage=span_usage,
             response=_SyntheticResponse(usage=usage, output=[_OutputMessage(_OutputText("ok"))]),
         )
+
+
+class TestCachedInputTokens(_CachedInput):
+    """OpenAI's cached-input count lands on `cache_read_tokens` (2026-10-20).
+
+    It never did: every OpenAI Agents trace stored null, so the trace's
+    `total_cache_read_tokens` was null even when OpenAI reported the count
+    (the tutorial's runs reported 0). None and 0 stay different facts: None is
+    "not reported", 0 is "reported, a cache miss" (`LlmCallRecord`).
+    """
 
     def test_the_responses_api_count_is_recorded(self):
         call = self._call(self._response(_Usage(1200, 40, cached_tokens=1024)))
@@ -329,6 +331,54 @@ class TestCachedInputTokens:
             input=[{"role": "user", "content": "hi"}], output=[{"role": "assistant", "content": "ok"}],
         ))
         assert call.cache_read_tokens == recorded
+
+
+class TestClaudesCachedInputTokens(_CachedInput):
+    """Claude in the OpenAI Agents SDK comes through LiteLLM, any-llm or OpenRouter, which all count
+    the cache inside the input. DecimalAI adds it back for a Claude call, by the model's name, so it
+    was counted twice."""
+
+    USAGE = {"input_tokens": 10_339, "output_tokens": 60,
+             "input_tokens_details": {"cached_tokens": 10_300, "cache_write_tokens": 18}}
+
+    def _generation(self, model, usage):
+        return self._call(_MockSpanData(
+            "generation", model=model, model_config={}, usage=usage,
+            input=[{"role": "user", "content": "hi"}], output=[{"role": "assistant", "content": "ok"}],
+        ))
+
+    @pytest.mark.parametrize("model", [
+        "anthropic/claude-haiku-4.5", "openrouter/anthropic/claude-haiku-4.5",
+        "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", "vertex_ai/claude-haiku-4-5@20251001",
+    ])
+    def test_a_chat_completions_call_keeps_anthropics_split(self, model):
+        call = self._generation(model, self.USAGE)
+        assert (call.input_tokens, call.cache_read_tokens, call.cache_creation_tokens) == (21, 10_300, 18)
+
+    def test_a_cache_write_nobody_reported_stays_unknown(self):
+        call = self._generation("anthropic/claude-haiku-4.5", {
+            "input_tokens": 700, "output_tokens": 9,
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}})
+        assert (call.input_tokens, call.cache_read_tokens, call.cache_creation_tokens) == (700, None, None)
+
+    def test_a_responses_call_keeps_anthropics_split(self):
+        """OpenRouter has the Responses API too. The Response names the model."""
+        usage = _Usage(10_339, 60, cached_tokens=10_300)
+        usage.input_tokens_details.cache_write_tokens = 18
+        data = self._response(usage)
+        data.response.model = "anthropic/claude-haiku-4.5"
+        call = self._call(data)
+        assert (call.input_tokens, call.cache_read_tokens, call.cache_creation_tokens) == (21, 10_300, 18)
+
+    def test_the_streaming_fallback_keeps_anthropics_split(self):
+        data = self._response(None, self.USAGE)
+        data.response.model = "anthropic/claude-haiku-4.5"
+        call = self._call(data)
+        assert (call.input_tokens, call.cache_read_tokens, call.cache_creation_tokens) == (21, 10_300, 18)
+
+    def test_another_makers_cache_write_is_still_not_recorded(self):
+        call = self._generation("gpt-5.4-mini", self.USAGE)
+        assert (call.input_tokens, call.cache_read_tokens, call.cache_creation_tokens) == (10_339, 10_300, None)
 
 
 class TestResponseSpanFinalOutputPreview:

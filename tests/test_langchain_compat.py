@@ -571,3 +571,16 @@ class TestClaudeCacheSplit:
             "input_tokens": 2115, "output_tokens": 300, "total_tokens": 2415,
             "input_token_details": {"cache_read": 2048}})
         assert (call.input_tokens, call.cache_read_tokens) == (67, 2048)
+
+    @pytest.mark.parametrize("params", [
+        {"_type": "amazon_bedrock_converse_chat", "model": "us.anthropic.claude-haiku-4-5-20251001-v1:0"},
+        {"_type": "litellm-chat", "model": "bedrock/global.anthropic.claude-opus-5-6"},
+        {"_type": "litellm-chat", "model": "openrouter/anthropic/claude-haiku-4.5"},
+        {"_type": "litellm-chat", "model": "vertex_ai/claude-haiku-4-5@20251001"},
+    ])
+    def test_claude_on_a_cloud_or_a_router_keeps_its_split(self, params):
+        """ChatBedrockConverse and ChatLiteLLM count the cache inside the input as well."""
+        call = self._record(params, {
+            "input_tokens": 2115, "output_tokens": 300, "total_tokens": 2415,
+            "input_token_details": {"cache_read": 2000, "cache_creation": 48}})
+        assert (call.input_tokens, call.cache_read_tokens, call.cache_creation_tokens) == (67, 2000, 48)
