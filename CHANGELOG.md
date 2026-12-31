@@ -119,8 +119,10 @@ and patch releases are fixes.
   An ADK tool that is waiting for a person's approval hasn't failed.
 - Claude Agent SDK: a customer's message can no longer put a file from your machine in the prompt. Claude Code reads
   `@.env` in a message as "attach this file", with `tools=[]` and no settings too, and a leading `/word` as a command.
-  With `agent_config()`, the message now reaches the model as it was written. For messages you write yourself,
-  `run.query(options=options, verbatim_prompts=False)` brings both back. If you call the SDK's own `query()`, set
+  With `agent_config()`, the message now reaches the model as it was written. Two smaller things go with it:
+  `@agent-name` in a message no longer tells the model to use that sub-agent, and Claude Code's note of how many tokens
+  are left isn't added to the message. For messages you write yourself,
+  `run.query(options=options, verbatim_prompts=False)` brings all of it back. If you call the SDK's own `query()`, set
   `ClaudeAgentOptions(verbatim_prompts=True)`: DecimalAI doesn't change calls it only records.
 - Pydantic AI on Claude: a run's full timeline showed each model call twice, one inside the other. It shows it once.
   The number of calls, the tokens and the cost were right already.

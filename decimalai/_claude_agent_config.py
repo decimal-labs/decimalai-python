@@ -279,7 +279,9 @@ class Run:
 
         The message reaches the model as it was written. ``verbatim_prompts=False`` gives it
         Claude Code's own reading, for a message you or your team wrote: ``@path`` puts that
-        file's contents in the prompt, with ``tools=[]`` too, and a leading ``/command`` runs.
+        file's contents in the prompt, with ``tools=[]`` too, a leading ``/command`` runs,
+        ``@agent-name`` points the model at that sub-agent, and Claude Code adds its note of
+        how many tokens are left.
 
         ``system_prompt`` comes from config; other MCP servers, tools, model and
         limits stay as supplied. Existing ``ClaudeAgentOptions`` is not mutated.
