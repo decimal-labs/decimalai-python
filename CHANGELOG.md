@@ -6,6 +6,13 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
+### Added
+
+- `decimalai skills pull <slug> --version N` copies that published version instead of the latest, for
+  reproducing a result or comparing two versions. Without `--version` it still pulls the latest, and the
+  skill's `eval.yaml` test suite is now fetched at the same pinned version. When a version is pinned, the
+  latest-only quality line (SkillScore) is left out, along with the registry's page slug it carried.
+
 ## [0.33.1] — 2027-01-01
 
 ### Fixed

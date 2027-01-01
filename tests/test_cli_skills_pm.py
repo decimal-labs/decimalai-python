@@ -1572,6 +1572,83 @@ class TestPull:
         assert result.stdout == _served(env, skill)["SKILL.md"].decode("utf-8")
         assert list(here.iterdir()) == []
 
+    def test_version_pulls_that_version_and_default_stays_latest(self, env, tmp_path):
+        env.skill(versions=2)
+        pinned = tmp_path / "pinned"
+        result = _pull(env, REFUND, "--out", str(pinned), "--no-evals", "--version", "1")
+        assert result.exit_code == 0, result.output
+        assert "Step 1:" in (pinned / REFUND_DIR / "SKILL.md").read_text(encoding="utf-8")
+        assert "Pulled acme/refund-policy v1" in result.output
+        assert env.registry.calls("registry_bundle")[-1].query["version"] == "1"
+
+        latest = tmp_path / "latest"
+        result = _pull(env, REFUND, "--out", str(latest), "--no-evals")
+        assert result.exit_code == 0, result.output
+        assert "Step 2:" in (latest / REFUND_DIR / "SKILL.md").read_text(encoding="utf-8")
+        assert "Pulled acme/refund-policy v2" in result.output
+        assert "version" not in env.registry.calls("registry_bundle")[-1].query
+
+    def test_version_stdout_prints_that_versions_skill_md(self, env):
+        env.skill(versions=2)
+        result = _pull(env, REFUND, "--stdout", "--version", "1")
+        assert result.exit_code == 0, result.output
+        assert "Step 1:" in result.stdout and "Step 2:" not in result.stdout
+
+    def test_version_pins_the_eval_suite_to_the_same_version(self, env, tmp_path):
+        """--version 1 must not pair version 1's SKILL.md with the latest version's tests."""
+        env.skill(versions=2)
+        env.registry.fault("other", _eval_answer(), _eval_answer())
+        pinned = tmp_path / "pinned"
+        result = _pull(env, REFUND, "--out", str(pinned), "--version", "1")
+        assert result.exit_code == 0, result.output
+        assert (pinned / REFUND_DIR / "eval.yaml").is_file()
+        evals = [r for r in env.registry.requests if r.path.endswith("/eval")]
+        assert evals[-1].query == {"version": "1"}
+
+        latest = tmp_path / "latest"
+        result = _pull(env, REFUND, "--out", str(latest))
+        assert result.exit_code == 0, result.output
+        evals = [r for r in env.registry.requests if r.path.endswith("/eval")]
+        assert "version" not in evals[-1].query
+
+    def test_version_leaves_out_the_latest_only_quality_line(self, env, tmp_path):
+        """The SkillScore line describes the latest version, so a pinned pull does not print it."""
+        skill = env.skill(versions=2)
+        detail = f"/api/v1/registry/skills/{skill.skill_id}"
+        pinned = tmp_path / "pinned"
+        result = _pull(env, REFUND, "--out", str(pinned), "--no-evals", "--version", "1")
+        assert result.exit_code == 0, result.output
+        assert "SkillScore" not in result.output
+        assert not [r for r in env.registry.requests if r.path.rstrip("/") == detail]
+
+        latest = tmp_path / "latest"
+        result = _pull(env, REFUND, "--out", str(latest), "--no-evals")
+        assert result.exit_code == 0, result.output
+        assert [r for r in env.registry.requests if r.path.rstrip("/") == detail]
+
+    def test_version_that_does_not_exist_is_7_and_writes_nothing(self, env, tmp_path):
+        env.skill(versions=2)
+        out = tmp_path / "out"
+        out.mkdir()
+        result = _pull(env, REFUND, "--out", str(out), "--no-evals", "--version", "9")
+        assert result.exit_code == 7, result.output
+        assert "has no version 9" in result.output
+        assert list(out.iterdir()) == []
+
+    @pytest.mark.parametrize("bad", ["0", "abc", "v2"])
+    def test_version_that_is_not_a_version_number_is_2(self, env, tmp_path, bad):
+        env.skill(versions=2)
+        result = _pull(env, REFUND, "--out", str(tmp_path), "--no-evals", "--version", bad)
+        assert result.exit_code == 2, result.output
+        assert "a version is `latest` or a number from 1" in result.output
+        assert not env.registry.calls("registry_bundle")
+
+    def test_help_documents_version(self):
+        result = CliRunner().invoke(cli, ["skills", "pull", "--help"])
+        assert result.exit_code == 0
+        assert "--version" in result.output
+        assert "decimalai skills pull playwright-cli --version 2" in result.output
+
     def test_not_found_is_7(self, env, tmp_path):
         out = tmp_path / "out"
         out.mkdir()

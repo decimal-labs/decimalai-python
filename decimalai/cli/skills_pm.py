@@ -1429,6 +1429,8 @@ def _pull_get(url, **kwargs):
 
 @click.command("pull")
 @click.argument("ref")
+@click.option("--version", "-v", "version_spec", default=None, metavar="VERSION",
+              help="Version to pull: a version number (for example 2) or 'latest' (default).")
 @click.option("--out", "out_dir", default=None,
               help="Write the skill to OUT/<install-name>/. Default: the current directory.")
 @click.option("--base-url", envvar=["DECIMAL_BASE_URL", "DECIMALAI_BASE_URL"],
@@ -1440,7 +1442,7 @@ def _pull_get(url, **kwargs):
 @click.option("--force", is_flag=True, default=False,
               help="Overwrite a folder that holds different files. Files that are not part "
                    "of the skill are left in place.")
-def skills_pull(ref, out_dir, base_url, no_evals, to_stdout, force):
+def skills_pull(ref, out_dir, base_url, no_evals, to_stdout, force, version_spec):
     """Copy a public registry skill to disk — no signup, no API key.
 
     Writes the registry's own files for the skill (SKILL.md and its bundled files) to
@@ -1448,12 +1450,18 @@ def skills_pull(ref, out_dir, base_url, no_evals, to_stdout, force):
     copy: no lock records it and nothing updates it. To manage a skill in a project
     (locked, updatable, installed in CI), use `decimalai skills add`.
 
+    By default the latest published version is written; --version N writes version N
+    instead, for reproducing a result or comparing two versions.
+
     A folder that already holds different files is left alone (exit 5) unless --force.
 
     \b
     Examples:
         # Write ./playwright-cli/SKILL.md
         $ decimalai skills pull playwright-cli
+    \b
+        # Write version 2 of the skill
+        $ decimalai skills pull playwright-cli --version 2
     \b
         # Write to a specific path
         $ decimalai skills pull playwright-cli --out ./agents/skills/
@@ -1467,7 +1475,7 @@ def skills_pull(ref, out_dir, base_url, no_evals, to_stdout, force):
 
     try:
         with RegistryClient.from_env(base_url=base_url, anonymous=True, channel="cli") as client:
-            bundle = client.fetch_registry_bundle(ref, purpose="pull")
+            bundle = client.fetch_registry_bundle(ref, version=version_spec, purpose="pull")
     except SkillpkgError as exc:
         click.echo(f"  ✗ {exc}", err=True)
         raise SystemExit(int(exc.exit_code))
@@ -1491,7 +1499,7 @@ def skills_pull(ref, out_dir, base_url, no_evals, to_stdout, force):
     planned: Dict[str, Tuple[bytes, int]] = {f.path: (f.content, f.mode) for f in bundle.files}
     eval_cases = None
     if not no_evals and skill_id:
-        evals = _fetch_eval(f"{registry}/{skill_id}/eval")
+        evals = _fetch_eval(f"{registry}/{skill_id}/eval", version=version_spec)
         if evals is not None:
             planned["eval.yaml"] = (evals[0].encode("utf-8"), 0o644)
             eval_cases = evals[1]
@@ -1535,7 +1543,11 @@ def skills_pull(ref, out_dir, base_url, no_evals, to_stdout, force):
     for note in _fold_tool_notes(bundle.policy_notes):
         click.echo(f"    note: {note}")
 
-    slug = _print_quality(f"{registry}/{skill_id}") if skill_id else None
+    # The quality line and the page slug come from the skill's detail route, which describes
+    # the latest version only: leave them out when a version is pinned, so they never
+    # describe a different version than the files just written.
+    pinned = version_spec not in (None, "latest")
+    slug = _print_quality(f"{registry}/{skill_id}") if skill_id and not pinned else None
 
     click.echo("")
     click.echo("    A loose copy: no lock records it and nothing updates it. To manage it in a")
@@ -1582,12 +1594,17 @@ def _refuse_managed_root(target: Path, install_name: str, ref: str) -> None:
         raise SystemExit(int(ExitCode.LOCAL_CHANGES))
 
 
-def _fetch_eval(url: str) -> Optional[Tuple[str, Any]]:
-    """``(eval.yaml text, case count)`` from the registry, or None (no suite, or it failed)."""
+def _fetch_eval(url: str, version: Optional[str] = None) -> Optional[Tuple[str, Any]]:
+    """``(eval.yaml text, case count)`` from the registry, or None (no suite, or it failed).
+
+    ``version`` pins the suite to the same version as the SKILL.md: ``--version N`` must not
+    pair version N's SKILL.md with the latest version's tests.
+    """
     import httpx
 
+    params = {"version": version} if version and version != "latest" else None
     try:
-        resp = _pull_get(url)
+        resp = _pull_get(url, params=params)
     except httpx.HTTPError as exc:
         click.echo(f"  ⚠ eval.yaml fetch failed: {exc} — skipping", err=True)
         return None
