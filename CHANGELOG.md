@@ -6,20 +6,15 @@ and patch releases are fixes.
 
 ## [Unreleased]
 
-## [0.33.1] — 2027-01-01
+### Added
+
+- `decimalai skills pull <slug> --version N` copies that published version instead of the latest, for
+  reproducing a result or comparing two versions. Without `--version` it still pulls the latest, and the
+  skill's `eval.yaml` test suite is now fetched at the same pinned version. When a version is pinned, the
+  latest-only quality line (SkillScore) is left out, along with the registry's page slug it carried.
 
 ### Fixed
 
-- LangChain and LangGraph on Claude: streaming with a tool no longer prints `Error in CallbackHandler.on_llm_end
-  callback: TypeError('sequence item 0: expected str instance, list found')`. It came whenever Claude asked for the
-  tool without a word first. An agent's run was still saved, but a call to the model outside an agent was lost. Now
-  that call is saved too, with its tokens.
-- A run of Claude's Tool Runner that gave its answer is no longer shown as failed because Anthropic had lost the
-  conversation on the way. Anthropic then answers 404, "No thread state was found for the requested
-  `previous_message_id`", which can happen after any tool, quick or slow, and the Tool Runner sends the whole
-  conversation again by itself. The same goes for the two other errors it recovers from in that way. The refused call
-  is still shown as a failed step. A run that ends on such an error is still failed, and any other failed call counts
-  as it did.
 - `decimalai repair preview` now rejects `--sample-size` values outside 1–50 before contacting the API.
 
 ## [0.33.0] — 2026-12-31

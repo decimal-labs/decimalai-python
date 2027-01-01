@@ -13,8 +13,8 @@ Two ways to reach us, either is fine:
 
 - **GitHub private vulnerability reporting** — **Security → Report a vulnerability** on this
   repository. Only maintainers can see what you send.
-- **Email** — [hello@decimal.ai](mailto:hello@decimal.ai). We do not publish a PGP key. If you would
-  rather not send details in cleartext, use the form above.
+- **Email** — [hello@decimal.ai](mailto:hello@decimal.ai). A PGP key is available on request if you
+  would rather not send details in cleartext.
 
 Include what you have: what you found, how to reproduce it, the `decimalai` version and which extras
 were installed, and what an attacker could actually do with it. If the problem is that the SDK sent
@@ -37,10 +37,8 @@ and `scripts/`. The parts most worth your attention:
   into your project. A skill name or payload that escapes the target directory, overwrites a file
   outside it, or clobbers something the CLI did not create is in scope.
 - **What the SDK reads from your project.** It scans per-runtime skill directories for `SKILL.md`
-  files. Reading beyond those documented directories — into `~` or into source files — is in scope,
-  as is `include_global` behaving as if it were opted in. Importing the SDK also loads a `.env` file
-  from the folder you start in, or one above it, into the environment. That is documented; any value
-  from it leaving your machine, other than your DecimalAI key as the credential, is in scope.
+  files. Reading beyond those documented directories — into `~`, into source files, into `.env` —
+  is in scope, as is `include_global` behaving as if it were opted in.
 - **Untrusted responses.** Anything in a server response that leads to code execution, arbitrary
   deserialization, or a filesystem write.
 - **Transport.** TLS verification being skippable, downgraded, or off by default.

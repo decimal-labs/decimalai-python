@@ -607,7 +607,7 @@ cells = [
         "  own pricing, in the direction that discourages exactly the people this registry is\n"
         "  for.\n"
         "\n"
-        "Sign up at **[app.decimal.ai](https://app.decimal.ai/sign-up)**, then add the key as a Colab\n"
+        "Sign up at **[app.decimal.ai](https://app.decimal.ai)**, then add the key as a Colab\n"
         "secret named `DECIMAL_API_KEY` (🔑 in the left sidebar → *Add new secret* → toggle\n"
         "*Notebook access*) and re-run this cell. Skipping is fine — everything below prints\n"
         "what it would have done."
