@@ -485,7 +485,7 @@ for q in QUERIES:
 ### The same thing, with an account
 
 **Needs a key.** With one, the six traces above are stored against their manifest,
-and **[your dashboard](https://app.decimal.ai)** -> **Agents -> support-agent**
+and **[your dashboard](https://app.decimal.ai/agents)** -> **Agents -> support-agent**
 turns the diff you just printed into an **Impact Report** over every trace you have
 ever recorded for this agent — not only the six in this session:
 
@@ -528,7 +528,7 @@ wrote was `@decimalai.tool` and `@decimalai.trace()`.
 - [LangChain Quickstart](./quickstart_langchain.ipynb) — Instrument a real LangChain agent
 - [OpenAI Agents Quickstart](./quickstart_openai_agents.ipynb) — Instrument an OpenAI Agents app
 - [Concepts](https://docs.decimal.ai/concepts) — Understand manifests, traces, and datasets
-- [Dashboard](https://app.decimal.ai) — Explore your traces (needs a free account)
+- [Dashboard](https://app.decimal.ai/agents) — Explore your traces (needs a free account)
 '''),
 ]
 
@@ -814,7 +814,7 @@ else:
 
 - 📖 [Main Quickstart](./quickstart.ipynb) — See the version-aware manifest loop (runs with no keys at all)
 - 📖 [Concepts](https://docs.decimal.ai/concepts) — Understand manifests, traces, and datasets
-- 📖 [Dashboard](https://app.decimal.ai) — Explore your traces
+- 📖 [Dashboard](https://app.decimal.ai/agents) — Explore your traces
 '''),
 ]
 

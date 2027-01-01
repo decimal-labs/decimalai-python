@@ -1829,6 +1829,7 @@ class DecimalSpanExporter:
         frameworks_tools: Set[Any] = set()  # the steps of tools a framework ran and recorded
         by_id = {_get_span_id(span): span for span in otel_spans}
         others = _steps_of_others(by_id, llm_span_ids)
+        sent_again = _sent_again(by_id, llm_span_ids, others)
 
         for otel_span in otel_spans:
             attrs = _get_attributes(otel_span)
@@ -1867,11 +1868,13 @@ class DecimalSpanExporter:
 
             # Did the run fail? What ends a run reaches its top step. A failure further down
             # is the run's when its agent's own step failed, not when a tool did or somebody
-            # the agent asked: it was told, and went on.
+            # the agent asked: it was told, and went on. Nor when Claude had lost the conversation
+            # and was sent it again.
             span_status = _status_of(otel_span)
             failure = _why_it_failed(otel_span) if span_status == Status.ERROR else None
             is_top = parent_id not in by_id
-            if span_status == Status.ERROR and (is_top or (its_own and not _runs_a_tool(attrs))):
+            if (span_status == Status.ERROR and span_id_str not in sent_again
+                    and (is_top or (its_own and not _runs_a_tool(attrs)))):
                 trace_status = Status.ERROR
                 if is_top or error_message is None:
                     error_message = failure or error_message
@@ -2937,6 +2940,33 @@ def _steps_of_others(by_id: Dict[Any, Any], model_calls: set) -> set:
     asking = {agents[call][0] for call in model_calls if agents.get(call)}
     return {span_id for span_id, span in by_id.items()
             if _inside_a_tool(span, by_id) or asking.intersection(agents[span_id][1:])}
+
+
+#: The errors after which Anthropic's library sends the whole conversation again by itself
+#: (``ReplayErrorCode`` in its ``lib/threads/_thread_state.py``, read in 2.25.0). Only the first has
+#: been seen in a real run.
+_SENT_AGAIN_CODES = ("thread_not_found", "thread_already_continued", "thread_continue_in_flight")
+
+
+def _sent_again(by_id: Dict[Any, Any], model_calls: set, others: set) -> set:
+    """The ids of the calls that failed because Anthropic couldn't go on with the message thread, when a
+    later call of the run's agent answered.
+
+    It can happen after any tool, quick or slow. The Tool Runner sends the whole conversation again by
+    itself, and the program gets its answer without hearing of it. Any other failed call still fails the
+    run, and so does this one when no call after it answered. Known by the error's code: Anthropic says
+    its words can change.
+    """
+    last_answer = max((getattr(by_id[call], "start_time", None) or 0 for call in model_calls - others
+                       if _status_of(by_id[call]) != Status.ERROR), default=-1)
+    again = set()
+    for call in model_calls:
+        # The SDK's own span of a call says only that it failed. OpenInference's, around it, says why.
+        around = _get_parent_span_id(by_id[call])
+        why = _why_it_failed(by_id[call]) or (_why_it_failed(by_id[around]) if around in model_calls else None)
+        if any(code in (why or "") for code in _SENT_AGAIN_CODES) and (getattr(by_id[call], "end_time", None) or 0) <= last_answer:
+            again.add(call)
+    return again
 
 
 def _inside_a_tool(span: Any, by_id: Dict[Any, Any]) -> bool:

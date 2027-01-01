@@ -953,6 +953,16 @@ def _get_skill_router() -> Any:
         return None
 
 
+def _streamed_text(piece: Any) -> str:
+    """The words in one piece of a streamed answer: most models stream strings, and Claude, once it is given
+    tools, lists of blocks (``[{"type": "text", "text": "Hi"}]``, or a part of a tool call, which has no words)."""
+    if isinstance(piece, str):
+        return piece
+    words = (block.get("text") if isinstance(block, dict) and block.get("type") == "text" else block
+             for block in (piece if isinstance(piece, list) else ()))
+    return "".join(word for word in words if isinstance(word, str))
+
+
 def _content_text(content: Any) -> Optional[str]:
     """The routable text of a message's content, string or content blocks.
 
@@ -1518,7 +1528,7 @@ class _RunState:
         self.own_step: str = ""
         #: The saved prompt of the run's ``agent_config()``, as written.
         self.config_template: Optional[str] = None
-        self.streaming_buffers: Dict[UUID, List[str]] = {}  # token buffers
+        self.streaming_buffers: Dict[UUID, List[Any]] = {}  # token buffers
         # Skill activation tracking
         self.active_skills: Dict[str, Optional[str]] = {}
         # Skill Rater discovery telemetry. `skills_offered_in_prompt` is
@@ -2317,7 +2327,7 @@ class CallbackHandler(_CallbackBase):
 
     # ── LLM lifecycle ──────────────────────────────────────
 
-    def on_llm_new_token(self, token: str, *, run_id: Optional[UUID] = None, **kwargs: Any) -> None:
+    def on_llm_new_token(self, token: Any, *, run_id: Optional[UUID] = None, **kwargs: Any) -> None:
         """Buffer streaming tokens per LLM call."""
         if run_id is None:
             return
@@ -2576,7 +2586,7 @@ class CallbackHandler(_CallbackBase):
                 # If output wasn't set from response, use joined tokens
                 if not call.output or not call.output.get("content"):
                     call.output = call.output or {}
-                    call.output["streaming_content"] = "".join(tokens)
+                    call.output["streaming_content"] = "".join(map(_streamed_text, tokens))
 
         self._close_if_leaf_root(state, call_id)
 

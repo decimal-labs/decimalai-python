@@ -291,3 +291,71 @@ def test_the_threads_kept_are_bounded(sent, monkeypatch):
     assert list(otel._thread_turns) == ["msg_1", "msg_2"]
     exporter.export([*_second_turn(5, previous="msg_0", reply_id="msg_5"), _root(5)])
     assert _thread_record(sent[-1], 0)["earlier_turns"] == "not_seen"
+
+
+# ── a thread Anthropic no longer has ─────────────────────────────────────────
+# The Tool Runner now and then gets a 404 for its next turn, after a quick tool or a slow one, and sends the
+# whole conversation again. Copied from runs on claude-haiku-5-5 (2027-01-01): anthropic 2.25.0 and 2.3.0 word
+# the error differently, and with 2.3.0 the SDK's own span is inside OpenInference's and gives no reason.
+
+_LOST = {
+    "2.25.0": "404 No thread state was found for the requested `previous_message_id`. Replay the full "
+              "conversation with `thread: {\"type\": \"create\"}` to start a new Thread. (error_code: "
+              "thread_not_found, request_id: req_1, path: /v1/messages, type: not_found_error)",
+    "2.3.0": "Error code: 404 - {'type': 'error', 'error': {'type': 'not_found_error', 'message': 'No thread "
+             "state was found for the requested `previous_message_id`.', 'details': {'error_code': "
+             "'thread_not_found'}}, 'request_id': 'req_1'}",
+}
+_OVERLOADED = "Error code: 529 - {'type': 'error', 'error': {'type': 'overloaded_error', 'message': 'Overloaded'}}"
+
+
+def _refused(n, why, *, sdk_span=True):
+    spans = _turn(1, n, None, _TOOL_RESULT, {}, {"type": "continue", "previous_message_id": "msg_1"},
+                  sdk_span=sdk_span)
+    for span in spans:
+        span.status = _Status()
+        span.status.status_code = "ERROR"
+    spans[-1].status.description = why
+    return spans
+
+
+def _run_of(sent, *turns):
+    """The run whose model calls were ``turns``, one after the other."""
+    root = _root(1)
+    for n, turn in enumerate(turns):
+        for span in turn:
+            span.start_time = root.start_time + n * 1_000_000_000
+            span.end_time = span.start_time + 500_000_000
+    _exporter().export([*(span for turn in turns for span in turn), root])
+    return sent.pop()
+
+
+def _sent_whole():
+    return _turn(1, 3, "msg_3", _WHOLE_SECOND_REQUEST, _ANSWERS, {"type": "create"})
+
+
+@pytest.mark.parametrize("code", ["thread_already_continued", "thread_continue_in_flight"])
+def test_the_other_errors_the_tool_runner_recovers_from(sent, code):
+    """Anthropic's library sends the conversation again after these two as well. Not seen in a real run."""
+    why = _LOST["2.25.0"].replace("thread_not_found", code)
+    assert _run_of(sent, _first_turn(1), _refused(2, why), _sent_whole()).status == "success"
+    assert _run_of(sent, _first_turn(1), _refused(2, why)).status == "error"
+
+
+@pytest.mark.parametrize("version, sdk_span", [("2.25.0", False), ("2.3.0", True)])
+def test_a_lost_thread_does_not_fail_the_run_that_went_on(sent, version, sdk_span):
+    trace = _run_of(sent, _first_turn(1), _refused(2, _LOST[version], sdk_span=sdk_span), _sent_whole())
+    assert (trace.status, trace.error_message, trace.final_output) == ("success", None, "Shipped.")
+    refused = trace.llm_calls[1]
+    assert [call.status for call in trace.llm_calls] == ["success", "error", "success"]
+    assert next(s for s in trace.spans if s.id == refused.span_id).status == "error", "still a step that failed"
+
+
+@pytest.mark.parametrize("turns", [
+    pytest.param(lambda: [_first_turn(1), _refused(2, _LOST["2.3.0"])], id="nothing answered after it"),
+    pytest.param(lambda: [_first_turn(1), _refused(2, _OVERLOADED), _sent_whole()], id="another error"),
+])
+def test_any_other_failed_call_still_fails_the_run(sent, turns):
+    trace = _run_of(sent, *turns())
+    assert trace.status == "error"
+    assert trace.error_message == (_LOST["2.3.0"] if len(trace.llm_calls) == 2 else _OVERLOADED)
